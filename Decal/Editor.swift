@@ -400,7 +400,7 @@ final class Editor: ObservableObject {
         depthMap = DepthModel.Depth(values: v, width: w, height: h)
         corners = defaultCorners()
         center = CGPoint(x: 0.5, y: 0.5)
-        hu = 0.40
+        hu = 0.30        // 和默认值一致，截图才能和不开 warp 的那张直接比
         rot = 0
         rebuild()
         rebuildWarp()
