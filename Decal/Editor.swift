@@ -380,6 +380,32 @@ final class Editor: ObservableObject {
         occlEnabled = true
         invalidate()
     }
+
+    /// 合成一张圆柱深度图并强制生成 LUT。
+    ///
+    /// 为什么必须单独造：probe 照片是纯色的，深度模型给它什么值不可控，
+    /// 大概率被判成平面 → warpTex 恒为 nil → 绑的是 2×1 斜坡。
+    /// 那样「r32 纹理上传 + shader 查表」这条链路一次都没被跑过，
+    /// 格式写错、行列反了都不会被发现，只有真机贴到瓶子上才崩。
+    func setProbeWarp() {
+        guard hasPhoto, imgW > 0, imgH > 0 else { return }
+        let w = 64, h = 64
+        var v = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let nx = 2.0 * Double(x) / Double(w - 1) - 1
+                v[y * w + x] = Float(0.80 - 0.35 * nx * nx)   // 圆柱截面
+            }
+        }
+        depthMap = DepthModel.Depth(values: v, width: w, height: h)
+        corners = defaultCorners()
+        center = CGPoint(x: 0.5, y: 0.5)
+        hu = 0.40
+        rot = 0
+        rebuild()
+        rebuildWarp()
+        if warpTex == nil { toast = "探针没生成 LUT" }
+    }
     #endif
 
     /// 纹理统一走 TextureIO：显式按 RGBA8 画一遍再上传。

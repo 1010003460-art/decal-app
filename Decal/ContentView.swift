@@ -44,6 +44,12 @@ struct ContentView: View {
             if has, ProcessInfo.processInfo.arguments.contains("-probe-occlusion") {
                 ed.setProbeOcclusion()
             }
+            // 深度跑完才有 depthMap，所以 warf 探针也要等 hasPhoto 之后；
+            // setPhoto 里 applyPhoto 是同步设 hasPhoto 的，深度再晚一点点就绪 ——
+            // 用一个小延迟兜住，反正 UI 测试本来就 sleep 3 秒
+            if has, ProcessInfo.processInfo.arguments.contains("-probe-warp") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { ed.setProbeWarp() }
+            }
             #endif
         }
         // UI 测试：-probe-photo 直接灌一张已知颜色的图，用来截屏核对通道与行序

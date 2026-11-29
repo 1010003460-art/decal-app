@@ -130,6 +130,64 @@ final class ButtonSmokeTests: XCTestCase {
         return (total, left)
     }
 
+    /// 弧长扭曲的运行时链路：r32 LUT 上传 + shader 查表。
+    ///
+    /// 数学正确性由 `test/WarpCheck.swift` 保证（平面不扭、圆柱单调）。这里只验
+    /// 「纹理绑对了、行列没反」—— 这是编译和纯数学都覆盖不到的那一段。
+    ///
+    /// 判据用贴花探针中间那个**透明洞**：LUT 采样恒 0（格式或绑定错了）时，
+    /// 整张贴花会被采成最左一列，橙底铺满、洞消失。洞还在就说明查表拿到了真的位置。
+    func testProbeWarpKeepsDecalHole() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-probe-photo", "-probe-decal", "-probe-warp"]
+        app.launch()
+
+        _ = app.buttons["保存"].waitForExistence(timeout: 20)
+        Thread.sleep(forTimeInterval: 5.0)   // 探针有 1.5s 延迟，再给渲染一点时间
+        let shot = saveShot("probe-warp")
+
+        XCTAssertFalse(app.staticTexts["探针没生成 LUT"].exists,
+                       "Warp.lut 返回了 nil —— 合成深度图没被当成曲面（查 flatGate / span）")
+
+        guard let cg = shot.image.cgImage else { return XCTFail("截不出图") }
+        let (total, _) = Self.countOrange(cg)
+        XCTAssertGreaterThan(total, 500, "贴花没画出来 —— 先排除 shader 早退")
+
+        let hole = Self.countNonOrangeNearCenter(cg)
+        XCTAssertGreaterThan(hole, 200,
+                             "贴花中间的透明洞没了（非橙像素只有 \(hole)）—— "
+                             + "LUT 把整张贴花采成同一列了，查 r32 纹理格式和行列顺序")
+    }
+
+    /// 屏幕中心区（±12%）的非橙色像素数量。贴花探针的洞正好在这里，
+    /// 洞被弧长重映射横向拉开之后仍然落在这个框内。
+    private static func countNonOrangeNearCenter(_ cg: CGImage) -> Int {
+        let w = cg.width, h = cg.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return 0
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let x0 = Int(Double(w) * 0.38), x1 = Int(Double(w) * 0.62)
+        let y0 = Int(Double(h) * 0.38), y1 = Int(Double(h) * 0.62)
+        var n = 0
+        buf.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: UInt8.self)
+            for y in stride(from: y0, to: y1, by: 2) {
+                for x in stride(from: x0, to: x1, by: 2) {
+                    let i = (y * w + x) * 4
+                    let r = Int(p[i]), g = Int(p[i + 1]), b = Int(p[i + 2])
+                    let isOrange = r > 180 && g > 90 && b < 80 && g > b + 60
+                    if !isOrange { n += 1 }
+                }
+            }
+        }
+        return n
+    }
+
     /// 深度预览：点「深度」后画面应该从「左红右蓝」变成灰度。
     ///
     /// 判据是**照片区域内的饱和色像素**比例大幅下降 —— 深度图是单通道转出来的灰度，
