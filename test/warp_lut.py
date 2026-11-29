@@ -54,20 +54,16 @@ def bilin(tex, x, y):
 
 
 def smooth1d(a, sigma=0.0):
-    """5 点二项式打底；sigma>0 再叠一个高斯。
-    深度图是 8bit，1/255 的量化噪声除以深度跨度后被放大成「每列几个百分点」，
-    乘 gain 再乘 cols 就是十几倍的假斜率 —— 不平滑的话红线会抖成锯齿。"""
-    k = np.array([1, 4, 6, 4, 1], np.float64)
-    k /= k.sum()
-    pad = np.pad(a, 2, mode="edge")
-    out = sum(pad[i:i + a.size] * k[i] for i in range(5))
-    if sigma > 0:
-        r = int(np.ceil(sigma * 3))
-        x = np.arange(-r, r + 1)
-        g = np.exp(-x * x / (2 * sigma * sigma))
-        g /= g.sum()
-        out = np.convolve(np.pad(out, r, mode="edge"), g, "valid")
-    return out
+    """高斯平滑。必须和 Warp.swift 的 gaussKernel 逐字对应：
+    同样的 3σ 截断、同样的归一化 —— 两边口径一分裂，同一个 gain 会算出不同的弧长，
+    视觉调参就变成对着两套数字猜。"""
+    if sigma <= 0:
+        return np.asarray(a, np.float64)
+    r = int(np.ceil(sigma * 3))
+    x = np.arange(-r, r + 1)
+    g = np.exp(-x * x / (2 * sigma * sigma))
+    g /= g.sum()
+    return np.convolve(np.pad(a, r, mode="edge"), g, "valid")
 
 
 def build_lut(dep, Hm, center, half, rot, imgW, imgH, gain=0.7, flat_gate=0.02, sigma=2.0):

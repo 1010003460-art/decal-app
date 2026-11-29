@@ -136,7 +136,9 @@ enum Warp {
     }
 
     private static func gaussKernel(_ sigma: Double) -> [Double] {
-        let n = max(1, Int((sigma * 2).rounded()))
+        // 3σ 截断（核半宽 = 3σ）。test/warp_lut.py 的参照实现用同一个截断 ——
+        // 两边截到不同的地方，同一个 gain 会算出差 3% 的弧长，以后对不上账。
+        let n = max(1, Int((sigma * 3).rounded()))
         var k = (0...(n * 2)).map { i -> Double in
             let x = Double(i - n)
             return exp(-x * x / (2 * sigma * sigma))
