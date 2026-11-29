@@ -33,6 +33,15 @@ jobs:
       - name: Light layer check
         run: python3 test/light_check.py
 
+      # 弧长扭曲的数学：平面必须不扭（含深度量化噪声）、圆柱必须扭且中间压缩，
+      # 这两条是「自动判断曲面/平面」的全部依据。真源码直编，五秒。
+      - name: Warp check
+        run: |
+          set -euo pipefail
+          swiftc -O Decal/DepthModel.swift Decal/Homography.swift Decal/Warp.swift \
+                 test/WarpCheck.swift -o /tmp/wchk
+          /tmp/wchk
+
       # 深度模型 ~50MB，本地 HF 不通、也不该入库，CI 下载一次后走缓存
       - name: Cache depth model
         id: cache-depth-model

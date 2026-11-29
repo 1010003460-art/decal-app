@@ -76,6 +76,30 @@ enum TextureIO {
         return t
     }
 
+    /// 单通道 float 纹理（弧长 LUT）。用 r32Float 而不是 r8Unorm：
+    /// LUT 存的是「这个像素该采贴花的哪个位置」，r8 的 1/255 量化在 1024px 贴花上
+    /// 就是 4px 的横向错位，边缘会被切出台阶。33×16×4 = 2KB，不值得为省这点内存失精度。
+    static func r32(_ v: [Float], width: Int, height: Int, device: MTLDevice) -> MTLTexture? {
+        guard width > 0, height > 0, v.count >= width * height else { return nil }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float,
+                                                         width: width, height: height,
+                                                         mipmapped: false)
+        d.usage = .shaderRead
+        guard let t = device.makeTexture(descriptor: d) else { return nil }
+        v.withUnsafeBytes { raw in
+            t.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                      withBytes: raw.baseAddress!, bytesPerRow: width * 4)
+        }
+        return t
+    }
+
+    /// 2×1 的斜坡纹理 [0, 1]。
+    /// 「没有深度图」时的恒等 LUT：按 u 采样它就是 u 本身，贴花照原样摊平。
+    /// 1×1 做不到这件事 —— 恒等映射的值依赖于位置，一个常量表达不了。
+    static func ramp(device: MTLDevice) -> MTLTexture? {
+        r32([0, 1], width: 2, height: 1, device: device)
+    }
+
     /// 自己分配内存的 CGBitmapContext（data: nil 交给 CoreGraphics 管）
     static func makeContext(width: Int, height: Int,
                             space: CGColorSpace, info: UInt32) -> CGContext? {

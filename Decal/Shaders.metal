@@ -43,6 +43,9 @@ fragment float4 fs_main(VOut in [[stage_in]],
                         texture2d<float> ocl   [[texture(2)]],
                         // 光照场：32px 宽的低频亮度图。同样走纹理，零 uniform 字段。
                         texture2d<float> lit   [[texture(3)]],
+                        // 弧长 LUT：贴花框内的「屏幕横向位置 → 贴花等距位置」映射。
+                        // 平面时绑 2×1 斜坡纹理（采样即恒等），曲面时绑 Warp.swift 算出的表。
+                        texture2d<float> warp  [[texture(4)]],
                         sampler smp [[sampler(0)]]) {
     const float3 BG   = float3(0.043, 0.047, 0.055);
     const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
@@ -84,10 +87,22 @@ fragment float4 fs_main(VOut in [[stage_in]],
     float2 d = uv - u.center;
     float c = cos(u.rot), s = sin(u.rot);
     float2 e = float2(c * d.x + s * d.y, -s * d.x + c * d.y);
-    float2 n = e / u.halfSize;
-    float m = max(fabs(n.x), fabs(n.y));
+    float2 n0 = e / u.halfSize;
 
-    float aa = max(FW(n.x), FW(n.y));
+    // ---- 弧长重映射 ----
+    // 平面单应把贴花当成刚性板：曲面上一段弧长硬塞进屏幕的弦长，中间被压扁两侧被拉长，
+    // 看起来就是「浮着的一块卡片」。真实贴纸按弧长等距贴在表面上，所以屏幕上的贴花
+    // 应该中间稀、两侧密。LUT 里存的就是这个分配（平面时退化成恒等，见 Warp.swift）。
+    float tw = warp.sample(smp, saturate(float2(n0.x * 0.5 + 0.5, n0.y * 0.5 + 0.5))).r;
+    float2 n = float2(tw * 2.0 - 1.0, n0.y);
+
+    // 边界必须用**未重映射**的 n0：重映射后的值恒在 [-1,1]，拿它判边界等于永不裁剪，
+    // 贴花会横向糊到背景上（第一版就踩了）。
+    float m = max(fabs(n0.x), fabs(n0.y));
+
+    // AA 带宽用 n0 的屏幕导数：边界是几何位置，跟贴花内容怎么分配无关。
+    // 换成 n 的话，曲面边缘那一小段 FW 会爆大数，贴花边缘被糊成一条渐变带。
+    float aa = max(FW(n0.x), FW(n0.y));
     float cov = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, m)) * planeFade;
 
     // ---- 接触阴影：贴花外侧一圈极窄的暗带 ----

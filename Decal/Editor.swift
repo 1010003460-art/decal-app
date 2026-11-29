@@ -109,6 +109,15 @@ final class Editor: ObservableObject {
         showingDepth ? (decalBlank ?? decalTex) : decalTex
     }
 
+    // ---- 弧长 LUT（texture(4)）----
+    /// 贴在曲面上时贴花要「卷起来」的映射表，见 Warp.swift。
+    /// 纯平面 / 没有深度图时为 nil，改绑下面那张恒等斜坡。
+    private var warpTex: MTLTexture?
+    /// 2×1 的 [0,1] 斜坡：按 u 采样它就是 u，贴花照原样摊平。
+    /// 用纹理而不是 uniform 开关，理由和遮挡、光照场一样：112 字节一个字段都不能多。
+    private var warpRamp: MTLTexture?
+    private var warpOn: MTLTexture? { warpTex ?? warpRamp }
+
     // ---- 几何 ----
     private(set) var imgW: Double = 0
     private(set) var imgH: Double = 0
@@ -184,6 +193,8 @@ final class Editor: ObservableObject {
         if occlOnes == nil { initError = "遮挡用的默认纹理创建失败" }
         lightFallback = TextureIO.solid(51, device: dev)   // 0.2 → kk 恒为 1
         decalBlank = TextureIO.transparent(device: dev)
+        warpRamp = TextureIO.ramp(device: dev)
+        if warpRamp == nil { initError = "弧长用的恒等纹理创建失败" }
 
         if let def = Editor.makeDefaultDecal() { setDecalCG(def) }
     }
@@ -253,6 +264,7 @@ final class Editor: ObservableObject {
         hasPhoto = true
         layout()
         rebuild()
+        rebuildWarp()
         // 自动找到平面就直接进「拖贴花」：用户选完照片下一步一定是摆贴花，
         // 停在「四点」模式里拖哪儿都没反应，看起来就像整个 App 卡死了
         if quad != nil {
@@ -423,6 +435,7 @@ final class Editor: ObservableObject {
         hu = 0.30
         rot = 0
         rebuild()
+        rebuildWarp()
         impact.impactOccurred()
         toast = "已重置"
     }
@@ -576,6 +589,19 @@ final class Editor: ObservableObject {
         depthPreview = t
     }
 
+    /// 重建弧长 LUT。几何或深度变了才需要重建，拖动过程中不算 ——
+    /// 一来 33×16 次深度采样在每帧都跑没必要，二来 LUT 一变整张贴花的疏密就在动，
+    /// 手还没松贴纸自己在「呼吸」。和 anchor 一样：松手才结算。
+    private func rebuildWarp() {
+        warpTex = nil
+        defer { invalidate() }
+        guard let device, let depth = depthMap, let hMat, hasPhoto else { return }
+        let (a, b) = decalHalf()
+        guard let lut = Warp.lut(depth: depth, hMat: hMat, center: center,
+                                 half: (a, b), rot: rot, imgW: imgW, imgH: imgH) else { return }
+        warpTex = TextureIO.r32(lut, width: Warp.cols, height: Warp.rows, device: device)
+    }
+
     /// 锚点处的局部平均亮度 —— 与 Web 版 `recomputeAnchor` 取同一个量：模糊图上的单点。
     /// 必须读 `lowBlur`（模糊后）而不是 `lowLum`（原始 32px）：shader 的 surf 采样的是
     /// lightTex，也就是模糊后的值。两边口径不一致时，贴花中心处的 kk 不等于 1，
@@ -726,7 +752,7 @@ final class Editor: ObservableObject {
         pinchBase = nil
         pinching = false
         // 松手才定锚点，避免拖动时整张贴花亮度跳
-        if hasPhoto, hMat != nil { recomputeAnchor(); invalidate() }
+        if hasPhoto, hMat != nil { recomputeAnchor(); rebuildWarp() }
     }
 
     private func pointInPoly(_ p: CGPoint, _ poly: [CGPoint]) -> Bool {
@@ -754,7 +780,8 @@ final class Editor: ObservableObject {
               let cb = queue.makeCommandBuffer(),
               let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else { return }
 
-        if let photoTex, let hInv, let occl = occlTex, let light = lightOn, imgW > 0 {
+        if let photoTex, let hInv, let occl = occlTex, let light = lightOn,
+           let warp = warpOn, imgW > 0 {
             let cs = view.contentScaleFactor
             let (hu2, hv2) = decalHalf()
             var u = Uniforms(
@@ -779,6 +806,7 @@ final class Editor: ObservableObject {
             enc.setFragmentTexture(decalBinding, index: 1)
             enc.setFragmentTexture(occl, index: 2)
             enc.setFragmentTexture(light, index: 3)
+            enc.setFragmentTexture(warp, index: 4)
             if let s = sampler { enc.setFragmentSamplerState(s, index: 0) }
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
@@ -791,7 +819,8 @@ final class Editor: ObservableObject {
     // ---------------------------------------------------------------- 导出
 
     func exportImage() -> UIImage? {
-        guard let photoTex, let hInv, let occl = occlTex, let light = lightOn, imgW > 0,
+        guard let photoTex, let hInv, let occl = occlTex, let light = lightOn,
+              let warp = warpOn, imgW > 0,
               let device, let queue, let pipeline else { return nil }
 
         var w = Int(imgW), h = Int(imgH)
@@ -838,6 +867,7 @@ final class Editor: ObservableObject {
         enc.setFragmentTexture(decalTex, index: 1)
         enc.setFragmentTexture(occl, index: 2)
         enc.setFragmentTexture(light, index: 3)
+        enc.setFragmentTexture(warp, index: 4)
         if let s = sampler { enc.setFragmentSamplerState(s, index: 0) }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         enc.endEncoding()
