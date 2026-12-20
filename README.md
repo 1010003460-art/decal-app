@@ -181,6 +181,8 @@ adb shell am start -n com.wancai.decal/.MainActivity \
 `--ez probe_occl_on true` 开真模型（MediaPipe）的遮挡，与点「遮挡」chip 同路。
 换图回归探针：`--ez probe_decal_mode true` 首图进「贴花」模式，`--es probe_photo2 <path>`
 再换一张图（换图保留模式，贴花仍可拖动）。
+角点探针：`--es probe_corners "x1,y1,x2,y2,x3,y3,x4,y4"` 直接给四个图像像素角点（左上→逆时针），
+用来在固定位置看透视/曲面效果。
 
 ## 许可提醒
 
