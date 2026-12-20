@@ -61,7 +61,7 @@ const readState = () => (fs.existsSync(STATE) ? fs.readFileSync(STATE, 'utf8').t
     try { if (git(`git cat-file -t ${baseSha}`).trim() === 'commit') prev = baseSha; } catch (_) {}
   }
   if (!prev) throw new Error('没有上次推送记录（.git/api_pushed_head），远端 main 本地也没有；先 fetch 再推');
-  const prevTree = git(`git rev-parse ${prev}^{tree}`).trim();
+  const prevTree = git(`git log -1 --format=%T ${prev}`).trim();
 
   const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
   if (baseCommit.tree.sha !== prevTree) {
@@ -92,7 +92,7 @@ const readState = () => (fs.existsSync(STATE) ? fs.readFileSync(STATE, 'utf8').t
     base_tree: baseCommit.tree.sha, tree,
   });
   console.log('tree =', newTree.sha.slice(0, 7));
-  const localTree = git('git rev-parse HEAD^{tree}').trim();
+  const localTree = git('git log -1 --format=%T HEAD').trim();
   if (newTree.sha !== localTree) console.warn(`WARN: 远端 tree 与本地 HEAD tree 不同（${localTree.slice(0, 7)}），可能漏文件`);
 
   const MSG = (process.env.CI_MSG || git(`git log --format=%B ${prev}..${head}`)).trim();
