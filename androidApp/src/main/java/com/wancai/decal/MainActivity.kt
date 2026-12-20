@@ -77,6 +77,8 @@ class MainActivity : ComponentActivity() {
     private var pendingPhoto2: String? = null
     /** 探针：首图就绪后按 "x1,y1,x2,y2,x3,y3,x4,y4" 摆四角。 */
     private var pendingCorners: String? = null
+    /** 探针：把深度模型原始输出落盘（files/depth_dump.bin），给离线折角识别原型用。 */
+    private var pendingDumpDepth = false
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -167,6 +169,7 @@ class MainActivity : ComponentActivity() {
                 pendingDecalMode = intent.getBooleanExtra("probe_decal_mode", false)
                 pendingPhoto2 = intent.getStringExtra("probe_photo2")
                 pendingCorners = intent.getStringExtra("probe_corners")
+                pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> model.setDecalFromFile(path) }
@@ -254,6 +257,22 @@ class MainActivity : ComponentActivity() {
         if (pendingDepth && !model.busy) {
             pendingDepth = false
             model.toggleDepth()
+        }
+        if (pendingDumpDepth && !model.busy) {
+            pendingDumpDepth = false
+            val d = state.depth
+            if (d != null) try {
+                java.io.DataOutputStream(
+                    java.io.FileOutputStream(java.io.File(filesDir, "depth_dump.bin"))
+                ).use { o ->
+                    o.writeInt(d.width)
+                    o.writeInt(d.height)
+                    for (v in d.values) o.writeFloat(v)
+                }
+                android.util.Log.i("Decal", "depth dumped ${d.width}x${d.height}")
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "depth dump failed", e)
+            }
         }
         if (pendingAutoSave && !model.busy) {
             pendingAutoSave = false
