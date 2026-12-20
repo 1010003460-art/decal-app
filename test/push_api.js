@@ -44,6 +44,13 @@ function api(method, p, body) {
   });
 }
 
+// API 落出来的提交本地 git 里没有对象，所以「上次推了本地哪个 HEAD」记在 .git/api_pushed_head，
+// 下次拿它算 diff；再核对远端 main 的 tree 与它一致（防止别人改过远端）。
+const STATE = path.join(ROOT, '.git', 'api_pushed_head');
+const STATE_TREE = path.join(ROOT, '.git', 'api_pushed_tree');
+const readState = () => (fs.existsSync(STATE) ? fs.readFileSync(STATE, 'utf8').trim() : '');
+const readTreeState = () => (fs.existsSync(STATE_TREE) ? fs.readFileSync(STATE_TREE, 'utf8').trim() : '');
+
 (async () => {
   const head = git('git rev-parse HEAD').trim();
   const ref = await api('GET', `/repos/${REPO}/git/ref/heads/main`);
@@ -51,10 +58,20 @@ function api(method, p, body) {
   console.log('base =', baseSha.slice(0, 7), ' head =', head.slice(0, 7));
   if (baseSha === head) { console.log('already up to date'); return; }
 
-  try { if (git(`git cat-file -t ${baseSha}`).trim() !== 'commit') throw 0; }
-  catch (_) { throw new Error(`远端 main ${baseSha.slice(0, 7)} 本地没有，先 fetch 再推`); }
+  let prev = readState();
+  if (!prev) {
+    try { if (git(`git cat-file -t ${baseSha}`).trim() === 'commit') prev = baseSha; } catch (_) {}
+  }
+  if (!prev) throw new Error('没有上次推送记录（.git/api_pushed_head），远端 main 本地也没有；先 fetch 再推');
 
-  const diff = git(`git diff --name-status --no-renames ${baseSha} ${head}`);
+  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
+  // 上次推送后远端应有的 tree：优先用记下来的（worktree 换行差异会让本地 tree 与远端差个别的文件）
+  const expectedTree = readTreeState() || git(`git log -1 --format=%T ${prev}`).trim();
+  if (baseCommit.tree.sha !== expectedTree) {
+    throw new Error(`远端 main 的 tree ${baseCommit.tree.sha.slice(0, 7)} 与上次推送的 ${expectedTree.slice(0, 7)} 不一致，远端被改过，先人工核对`);
+  }
+
+  const diff = git(`git diff --name-status --no-renames ${prev} ${head}`);
   const tree = [];
   for (const line of diff.split('\n').filter(Boolean)) {
     const [st, f] = line.split('\t');
@@ -63,28 +80,34 @@ function api(method, p, body) {
       console.log(`  del  ${f}`);
       continue;
     }
-    // 可执行位从本地 index 取（Windows 没 filemode，靠 git update-index --chmod=+x）
-    const mode = (git(`git ls-files -s -- "${f}"`).trim().split(/\s+/)[0]) || '100644';
-    const buf = fs.readFileSync(path.join(ROOT, f));
+    // 内容与 mode 都取本地 git 对象库（HEAD 的 blob），不读工作区：
+    // Windows 工作区可能被 autocrlf 改过换行，读盘会和仓库内容对不上
+    const m = git(`git ls-tree HEAD -- "${f}"`).match(/^(\d+) blob ([0-9a-f]+)\t/);
+    if (!m) throw new Error(`local blob not found: ${f}`);
+    const buf = execSync(`git cat-file blob ${m[2]}`, { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
     const blob = await api('POST', `/repos/${REPO}/git/blobs`, {
       content: buf.toString('base64'), encoding: 'base64',
     });
-    tree.push({ path: f, mode, type: 'blob', sha: blob.sha });
-    console.log(`  blob ${f}  ${buf.length}B  ${mode}`);
+    tree.push({ path: f, mode: m[1], type: 'blob', sha: blob.sha });
+    console.log(`  blob ${f}  ${buf.length}B  ${m[1]}`);
   }
+  if (!tree.length) { console.log('no file changes'); return; }
 
-  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
   const newTree = await api('POST', `/repos/${REPO}/git/trees`, {
     base_tree: baseCommit.tree.sha, tree,
   });
   console.log('tree =', newTree.sha.slice(0, 7));
+  const localTree = git('git log -1 --format=%T HEAD').trim();
+  if (newTree.sha !== localTree) console.warn(`WARN: 远端 tree 与本地 HEAD tree 不同（${localTree.slice(0, 7)}），可能漏文件`);
 
-  const MSG = (process.env.CI_MSG || git(`git log --format=%B ${baseSha}..${head}`)).trim();
+  const MSG = (process.env.CI_MSG || git(`git log --format=%B ${prev}..${head}`)).trim();
   const commit = await api('POST', `/repos/${REPO}/git/commits`, {
     message: MSG, tree: newTree.sha, parents: [baseSha],
   });
   console.log('commit =', commit.sha.slice(0, 7));
 
   await api('PATCH', `/repos/${REPO}/git/refs/heads/main`, { sha: commit.sha, force: false });
+  fs.writeFileSync(STATE, head + '\n');
+  fs.writeFileSync(STATE_TREE, newTree.sha + '\n');
   console.log('main 已更新 ->', commit.sha);
 })().catch(e => { console.error('ERR', e.message); process.exit(1); });
