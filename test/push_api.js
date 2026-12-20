@@ -44,6 +44,11 @@ function api(method, p, body) {
   });
 }
 
+// API 落出来的提交本地 git 里没有对象，所以「上次推了本地哪个 HEAD」记在 .git/api_pushed_head，
+// 下次拿它算 diff；再核对远端 main 的 tree 与它一致（防止别人改过远端）。
+const STATE = path.join(ROOT, '.git', 'api_pushed_head');
+const readState = () => (fs.existsSync(STATE) ? fs.readFileSync(STATE, 'utf8').trim() : '');
+
 (async () => {
   const head = git('git rev-parse HEAD').trim();
   const ref = await api('GET', `/repos/${REPO}/git/ref/heads/main`);
@@ -51,10 +56,19 @@ function api(method, p, body) {
   console.log('base =', baseSha.slice(0, 7), ' head =', head.slice(0, 7));
   if (baseSha === head) { console.log('already up to date'); return; }
 
-  try { if (git(`git cat-file -t ${baseSha}`).trim() !== 'commit') throw 0; }
-  catch (_) { throw new Error(`远端 main ${baseSha.slice(0, 7)} 本地没有，先 fetch 再推`); }
+  let prev = readState();
+  if (!prev) {
+    try { if (git(`git cat-file -t ${baseSha}`).trim() === 'commit') prev = baseSha; } catch (_) {}
+  }
+  if (!prev) throw new Error('没有上次推送记录（.git/api_pushed_head），远端 main 本地也没有；先 fetch 再推');
+  const prevTree = git(`git rev-parse ${prev}^{tree}`).trim();
 
-  const diff = git(`git diff --name-status --no-renames ${baseSha} ${head}`);
+  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
+  if (baseCommit.tree.sha !== prevTree) {
+    throw new Error(`远端 main 的 tree ${baseCommit.tree.sha.slice(0, 7)} 与上次推送的 ${prevTree.slice(0, 7)} 不一致，远端被改过，先人工核对`);
+  }
+
+  const diff = git(`git diff --name-status --no-renames ${prev} ${head}`);
   const tree = [];
   for (const line of diff.split('\n').filter(Boolean)) {
     const [st, f] = line.split('\t');
@@ -72,19 +86,22 @@ function api(method, p, body) {
     tree.push({ path: f, mode, type: 'blob', sha: blob.sha });
     console.log(`  blob ${f}  ${buf.length}B  ${mode}`);
   }
+  if (!tree.length) { console.log('no file changes'); return; }
 
-  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
   const newTree = await api('POST', `/repos/${REPO}/git/trees`, {
     base_tree: baseCommit.tree.sha, tree,
   });
   console.log('tree =', newTree.sha.slice(0, 7));
+  const localTree = git('git rev-parse HEAD^{tree}').trim();
+  if (newTree.sha !== localTree) console.warn(`WARN: 远端 tree 与本地 HEAD tree 不同（${localTree.slice(0, 7)}），可能漏文件`);
 
-  const MSG = (process.env.CI_MSG || git(`git log --format=%B ${baseSha}..${head}`)).trim();
+  const MSG = (process.env.CI_MSG || git(`git log --format=%B ${prev}..${head}`)).trim();
   const commit = await api('POST', `/repos/${REPO}/git/commits`, {
     message: MSG, tree: newTree.sha, parents: [baseSha],
   });
   console.log('commit =', commit.sha.slice(0, 7));
 
   await api('PATCH', `/repos/${REPO}/git/refs/heads/main`, { sha: commit.sha, force: false });
+  fs.writeFileSync(STATE, head + '\n');
   console.log('main 已更新 ->', commit.sha);
 })().catch(e => { console.error('ERR', e.message); process.exit(1); });
