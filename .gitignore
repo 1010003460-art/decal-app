@@ -64,3 +64,10 @@ dist2/
 .workbuddy/
 dl3/
 dl4/
+
+# 折角识别原型：深度转储与可视化产物不进库（脚本保留可复现）
+test/fold_proto/*.bin
+test/fold_proto/*.png
+
+# Python cache
+test/fold_proto/__pycache__/
