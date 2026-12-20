@@ -51,7 +51,7 @@ function api(method, p, body) {
   console.log('base =', baseSha.slice(0, 7), ' head =', head.slice(0, 7));
   if (baseSha === head) { console.log('already up to date'); return; }
 
-  try { git(`git cat-file -e ${baseSha}^{commit}`); }
+  try { if (git(`git cat-file -t ${baseSha}`).trim() !== 'commit') throw 0; }
   catch (_) { throw new Error(`远端 main ${baseSha.slice(0, 7)} 本地没有，先 fetch 再推`); }
 
   const diff = git(`git diff --name-status --no-renames ${baseSha} ${head}`);
