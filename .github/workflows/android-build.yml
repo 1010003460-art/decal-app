@@ -1,0 +1,58 @@
+name: Android Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # 模型 27.7MB 不入库（见 .gitignore）；缓存命中就不重复下载。脚本自带 sha256 校验
+      - name: Cache depth model
+        id: cache-depth-model
+        uses: actions/cache@v4
+        with:
+          path: androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
+          key: android-depth-anything-v2-small-wi8-afp32-v1
+
+      - name: Download depth model
+        if: steps.cache-depth-model.outputs.cache-hit != 'true'
+        run: bash test/fetch_android_model.sh
+
+      # shared 是纯算法（Homography / Warp / LightField），jvm 目标跑的就是 Android 用的同一份 commonTest
+      - name: Shared math tests
+        run: ./gradlew :shared:jvmTest --no-daemon --console=plain
+
+      - name: Assemble debug APK
+        run: ./gradlew :androidApp:assembleDebug --no-daemon --console=plain
+
+      # 和 iOS 的产物校验同口径：模型与着色器必须在包里，网页参考版不该被打进去
+      - name: Verify APK contents
+        run: |
+          set -euo pipefail
+          APK=androidApp/build/outputs/apk/debug/androidApp-debug.apk
+          unzip -l "$APK" > /tmp/apk.txt
+          grep -q 'assets/depth_anything_v2_small_wi8_afp32.tflite' /tmp/apk.txt || { echo 'depth model missing'; exit 1; }
+          grep -q 'assets/decal.frag' /tmp/apk.txt || { echo 'decal.frag missing'; exit 1; }
+          grep -q 'assets/decal.vert' /tmp/apk.txt || { echo 'decal.vert missing'; exit 1; }
+          if grep -q 'decal.html' /tmp/apk.txt; then echo 'decal.html should not be packaged'; exit 1; fi
+          ls -lh "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Decal-android-debug-apk
+          path: androidApp/build/outputs/apk/debug/androidApp-debug.apk
+          retention-days: 14

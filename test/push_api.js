@@ -1,5 +1,8 @@
-// github.com:443 当前不通（api 正常），走 Git Data API 直接落一个提交。
+// github.com:443 当前不通（api 正常），走 Git Data API 直接落提交：
+// 把本地 HEAD 相对远端 main 的全部改动推上去（新增 / 修改 / 删除 / 可执行位都保留）。
 // 不打印令牌；所有请求都带 Authorization。
+//   node test/push_api.js            # 提交说明取 base..HEAD 的 git log
+//   CI_MSG='...' node test/push_api.js
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
@@ -7,6 +10,7 @@ const { execSync } = require('child_process');
 
 const REPO = '1010003460-art/decal-app';
 const ROOT = path.resolve(__dirname, '..');
+const git = (cmd) => execSync(cmd, { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 
 const TOK = execSync(
   `printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill`,
@@ -40,50 +44,42 @@ function api(method, p, body) {
   });
 }
 
-const ARGV = process.argv.slice(2);
-const MODIFIED = ARGV.length ? ARGV : ['.gitignore', 'Decal/ContentView.swift', 'Decal/DecalApp.swift', 'README.md', 'project.yml'];
-const ADDED = ARGV.length ? [] : ['Decal/decal.html', 'test/drag.js', 'test/ref_check.py', 'test/run.js', 'test/shoot_png.js', 'diag/repro_overlay.py'];
-const DELETED = ARGV.length ? [] : ['Decal/Homography.swift', 'Decal/Perspective.swift', 'Decal/PhotoPicker.swift', 'Decal/RectDetector.swift'];
-
-const MSG = process.env.CI_MSG || (ARGV.length ? `fix: 表面融合改用原像素亮度（模糊版把纹理抹平，看着像没生效）
-
-- 着色器不再采样低频模糊图，直接用该像素亮度；省掉一张纹理和一次采样
-- 三档实测：贴花区域平均亮度 0.479(0%) / 0.427(75%) / 0.409(100%)` : `feat: 换成四点单应的 WebGL 着色器渲染（WKWebView 外壳）
-
-- 新增 Decal/decal.html：全屏着色器做逐像素逆采样，四点单应精确贴合平面
-  · 只覆盖贴花自身像素，原图其余部分不再被重采样
-  · 表面融合（低频亮度）+ 接触阴影，默认 75% / 50%
-  · 导出走离屏缓冲，4096 上限，单张约 21ms
-- ContentView 改为 WKWebView + 存相册桥，删掉 Vision/CoreImage 那套 CPU 管线
-- 与 numpy SVD-DLT 独立实现逐像素比对：内部区域最大差 0.49/255
-- 真实指针拖拽验证：拖角 134.2 期望 / 134.0 实际`);
-
 (async () => {
+  const head = git('git rev-parse HEAD').trim();
   const ref = await api('GET', `/repos/${REPO}/git/ref/heads/main`);
   const baseSha = ref.object.sha;
-  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
-  console.log('base =', baseSha.slice(0, 7));
+  console.log('base =', baseSha.slice(0, 7), ' head =', head.slice(0, 7));
+  if (baseSha === head) { console.log('already up to date'); return; }
 
+  try { if (git(`git cat-file -t ${baseSha}`).trim() !== 'commit') throw 0; }
+  catch (_) { throw new Error(`远端 main ${baseSha.slice(0, 7)} 本地没有，先 fetch 再推`); }
+
+  const diff = git(`git diff --name-status --no-renames ${baseSha} ${head}`);
   const tree = [];
-  for (const f of [...MODIFIED, ...ADDED]) {
-    const full = path.join(ROOT, f.replace(/\//g, '\\'));
-    const buf = fs.readFileSync(full);
+  for (const line of diff.split('\n').filter(Boolean)) {
+    const [st, f] = line.split('\t');
+    if (st === 'D') {
+      tree.push({ path: f, mode: '100644', type: 'blob', sha: null });
+      console.log(`  del  ${f}`);
+      continue;
+    }
+    // 可执行位从本地 index 取（Windows 没 filemode，靠 git update-index --chmod=+x）
+    const mode = (git(`git ls-files -s -- "${f}"`).trim().split(/\s+/)[0]) || '100644';
+    const buf = fs.readFileSync(path.join(ROOT, f));
     const blob = await api('POST', `/repos/${REPO}/git/blobs`, {
       content: buf.toString('base64'), encoding: 'base64',
     });
-    tree.push({ path: f, mode: '100644', type: 'blob', sha: blob.sha });
-    console.log(`  blob ${f}  ${buf.length}B`);
-  }
-  for (const f of DELETED) {
-    tree.push({ path: f, mode: '100644', type: 'blob', sha: null });
-    console.log(`  del  ${f}`);
+    tree.push({ path: f, mode, type: 'blob', sha: blob.sha });
+    console.log(`  blob ${f}  ${buf.length}B  ${mode}`);
   }
 
+  const baseCommit = await api('GET', `/repos/${REPO}/git/commits/${baseSha}`);
   const newTree = await api('POST', `/repos/${REPO}/git/trees`, {
     base_tree: baseCommit.tree.sha, tree,
   });
   console.log('tree =', newTree.sha.slice(0, 7));
 
+  const MSG = (process.env.CI_MSG || git(`git log --format=%B ${baseSha}..${head}`)).trim();
   const commit = await api('POST', `/repos/${REPO}/git/commits`, {
     message: MSG, tree: newTree.sha, parents: [baseSha],
   });
