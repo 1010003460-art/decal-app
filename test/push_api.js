@@ -77,14 +77,16 @@ const readState = () => (fs.existsSync(STATE) ? fs.readFileSync(STATE, 'utf8').t
       console.log(`  del  ${f}`);
       continue;
     }
-    // 可执行位从本地 index 取（Windows 没 filemode，靠 git update-index --chmod=+x）
-    const mode = (git(`git ls-files -s -- "${f}"`).trim().split(/\s+/)[0]) || '100644';
-    const buf = fs.readFileSync(path.join(ROOT, f));
+    // 内容与 mode 都取本地 git 对象库（HEAD 的 blob），不读工作区：
+    // Windows 工作区可能被 autocrlf 改过换行，读盘会和仓库内容对不上
+    const m = git(`git ls-tree HEAD -- "${f}"`).match(/^(\d+) blob ([0-9a-f]+)\t/);
+    if (!m) throw new Error(`local blob not found: ${f}`);
+    const buf = execSync(`git cat-file blob ${m[2]}`, { cwd: ROOT, maxBuffer: 64 * 1024 * 1024 });
     const blob = await api('POST', `/repos/${REPO}/git/blobs`, {
       content: buf.toString('base64'), encoding: 'base64',
     });
-    tree.push({ path: f, mode, type: 'blob', sha: blob.sha });
-    console.log(`  blob ${f}  ${buf.length}B  ${mode}`);
+    tree.push({ path: f, mode: m[1], type: 'blob', sha: blob.sha });
+    console.log(`  blob ${f}  ${buf.length}B  ${m[1]}`);
   }
   if (!tree.length) { console.log('no file changes'); return; }
 
