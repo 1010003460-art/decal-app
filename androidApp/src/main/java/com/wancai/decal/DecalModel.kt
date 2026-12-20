@@ -1,0 +1,627 @@
+package com.wancai.decal
+
+import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
+import com.wancai.decal.shared.DepthData
+import com.wancai.decal.shared.Homography
+import com.wancai.decal.shared.LightField
+import com.wancai.decal.shared.Pt
+import com.wancai.decal.shared.Warp
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * 主线程控制器：对应 iOS Editor.swift 中的状态变更/派生计算/手势/导出。
+ * 与平台无关的数学全部走 shared（Homography / Warp / LightField），这里只做 Bitmap 与线程胶水。
+ */
+class DecalModel(
+    private val state: DecalState,
+    private val renderer: DecalRenderer,
+    private val app: Context,
+) {
+    private val main = Handler(Looper.getMainLooper())
+
+    var onUI: (() -> Unit)? = null
+    var onToast: ((String) -> Unit)? = null
+    var requestRender: (() -> Unit)? = null
+    /** Activity 提供：把导出任务投到 GL 线程，回调在主线程。 */
+    var exportOnGl: (((Bitmap?) -> Unit) -> Unit)? = null
+
+    var busy = false
+        private set
+
+    /** 贴花半宽合法区间（与 iOS Editor.huRange 一致）。 */
+    val huMin = 0.06
+    val huMax = 0.46
+
+    /** 平面时的恒等 LUT（2×1 斜坡的 33×16 等价物：每行线性 0..1）。 */
+    private val identityWarp = FloatArray(Warp.cols * Warp.rows) {
+        (it % Warp.cols).toFloat() / (Warp.cols - 1)
+    }
+
+    private var drag: Drag? = null
+
+    /** 深度模型（首次选图时在后台线程懒加载，避免拖慢启动）。 */
+    private val depthModel by lazy { DepthModel(app) }
+    val depthAvailable: Boolean get() = depthModel.isAvailable
+    var lastDepthMs = -1L
+        private set
+
+    private data class Drag(
+        val kind: Int,       // 0 = 角点, 1 = 贴花
+        val corner: Int,
+        val uv0: Pt,
+        val c0: Pt,
+    )
+
+    init {
+        installDefaultDecal()
+        renderer.warpLut = identityWarp
+    }
+
+    // ---------------------------------------------------------------- 派生计算
+
+    fun rebuild() {
+        val s = state
+        val h = Homography.solve(s.corners)
+        s.hMat = h
+        s.hInv = h?.inverse
+        if (h != null) {
+            val (ju, jv) = Homography.jacobian(h, s.center.x, s.center.y)
+            s.jacU = ju
+            s.jacV = jv
+            recomputeHalf()
+            recomputeAnchor()
+        }
+        requestRender?.invoke()
+    }
+
+    private fun recomputeHalf() {
+        val s = state
+        val (a, b) = Homography.decalHalf(s.hu, s.jacU, s.jacV, s.decalAspect, huMax)
+        s.halfW = a
+        s.halfH = b
+    }
+
+    private fun recomputeAnchor() {
+        val s = state
+        val h = s.hMat ?: return
+        val p = h.map(s.center.x, s.center.y) ?: return
+        s.anchor = LightField.anchorAt(s.lowBlur, s.lowW, s.lowH, p, s.imgW, s.imgH)
+    }
+
+    private fun rebuildWarp() {
+        val s = state
+        val h = s.hMat
+        val d = s.depth
+        val lut = if (h != null && d != null) {
+            Warp.lut(d, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH)
+        } else null
+        renderer.warpLut = lut ?: identityWarp
+        if (lut != null) {
+            val base = (Warp.rows / 2) * Warp.cols
+            val mid = Warp.cols / 2
+            val du = (lut[base + mid + 1] - lut[base + mid]) * (Warp.cols - 1)
+            android.util.Log.i("Decal", "warp lut active, mid-row slope=%.3f (1=identity)".format(du))
+        } else {
+            android.util.Log.i("Decal", "warp identity (flat or no depth)")
+        }
+        requestRender?.invoke()
+    }
+
+    // ---------------------------------------------------------------- 参数
+
+    fun setHu(v: Double) {
+        state.hu = v.coerceIn(huMin, huMax)
+        recomputeHalf()
+        rebuildWarp()   // 贴花框大小影响 LUT 的采样范围（平面时是恒等，不重传）
+        onUI?.invoke()
+    }
+
+    /** 捏合结束：大小变了，按新 half 重算 LUT。 */
+    fun endPinch() {
+        if (!state.hasPhoto) return
+        rebuildWarp()
+        onUI?.invoke()
+    }
+
+    fun setRot(v: Double) {
+        state.rot = v.coerceIn(-60.0, 60.0)
+        rebuildWarp()   // 旋转改变了贴花框在平面上的方向 → LUT 要重算（平面时是恒等）
+        onUI?.invoke()
+    }
+
+    fun setShade(v: Double) {
+        state.shade = v.coerceIn(0.0, 1.0)
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    fun setContact(v: Double) {
+        state.contact = v.coerceIn(0.0, 1.0)
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    fun setMode(m: Tool) {
+        state.mode = m
+        onUI?.invoke()
+    }
+
+    fun reset() {
+        val s = state
+        if (!s.hasPhoto) return
+        s.corners = defaultCorners(s.imgW, s.imgH)
+        s.center = Pt(0.5, 0.5)
+        s.hu = 0.30
+        s.rot = 0.0
+        rebuild()
+        rebuildWarp()
+        onUI?.invoke()
+        toast("已重置")
+    }
+
+    private fun defaultCorners(w: Double, h: Double): List<Pt> {
+        val ix = w * 0.04
+        val iy = h * 0.04
+        return listOf(Pt(ix, iy), Pt(w - ix, iy), Pt(w - ix, h - iy), Pt(ix, h - iy))
+    }
+
+    // ---------------------------------------------------------------- 载入照片 / 贴花
+
+    fun setPhotoFromUri(uri: Uri) {
+        loadPhoto(ImageDecoder.createSource(app.contentResolver, uri))
+    }
+
+    /** 测试探针用：直接读设备上的文件。 */
+    fun setPhotoFromFile(path: String) {
+        loadPhoto(ImageDecoder.createSource(java.io.File(path)))
+    }
+
+    private fun loadPhoto(src: ImageDecoder.Source) {
+        if (busy) {
+            toast("上一张还在处理，稍等")
+            return
+        }
+        busy = true
+        onUI?.invoke()
+        Thread {
+            val bmp = try {
+                decode(src, 4096)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "photo decode failed", e)
+                null
+            }
+            if (bmp == null) {
+                main.post {
+                    busy = false
+                    toast("这张图片读不出来")
+                    onUI?.invoke()
+                }
+                return@Thread
+            }
+            val w = bmp.width
+            val h = bmp.height
+            val photoRgba = bitmapToRgba(bmp, premultiply = false)
+            val light = buildLight(bmp)
+            val tD = SystemClock.uptimeMillis()
+            val depth = depthModel.infer(bmp)
+            lastDepthMs = SystemClock.uptimeMillis() - tD
+            val stats = depth?.let { d ->
+                var mn = Float.MAX_VALUE
+                var mx = -Float.MAX_VALUE
+                var sum = 0.0
+                for (v in d.values) {
+                    if (v < mn) mn = v
+                    if (v > mx) mx = v
+                    sum += v
+                }
+                "min=%.3f max=%.3f mean=%.3f".format(mn, mx, sum / d.values.size)
+            }
+            android.util.Log.i(
+                "Decal",
+                "depth infer ${lastDepthMs}ms ok=${depth != null} $stats " +
+                    "avail=${depthModel.isAvailable} err=${depthModel.initError} " +
+                    "dims=${depth?.width}x${depth?.height}"
+            )
+            bmp.recycle()
+            main.post {
+                applyPhoto(photoRgba, w, h, light, depth)
+                busy = false
+                onUI?.invoke()
+            }
+        }.start()
+    }
+
+    private fun applyPhoto(
+        photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?,
+    ) {
+        val s = state
+        s.imgW = w.toDouble()
+        s.imgH = h.toDouble()
+        s.lowW = light.w
+        s.lowH = light.h
+        s.lowBlur = light.blur
+        renderer.photoData = ImgData(w, h, photoRgba)
+        renderer.lightData = ImgData(light.w, light.h, light.rgba)
+
+        s.corners = defaultCorners(s.imgW, s.imgH)
+        s.center = Pt(0.5, 0.5)
+        s.hu = 0.30
+        s.rot = 0.0
+        s.mode = Tool.CORNER
+        s.depth = depth
+        s.showingDepth = false   // 换图就退回照片，别让人以为照片变黑白了
+        renderer.depthPreviewData = depth?.let { buildDepthPreview(it) }
+        s.hasPhoto = true
+        rebuild()
+        rebuildWarp()
+        onUI?.invoke()
+    }
+
+    /**
+     * 深度图 → 预览灰度（只在可视化时做 min/max 拉伸；Warp 计算绝不能用拉伸后的值，
+     * 否则几乎全平的照片会被拉出满幅假曲率）。近处亮：模型 1 = 近，不用反相。
+     */
+    private fun buildDepthPreview(d: DepthData): ImgData? {
+        val n = d.width * d.height
+        if (d.width <= 0 || d.height <= 0 || d.values.size < n) return null
+        var mn = Float.MAX_VALUE
+        var mx = -Float.MAX_VALUE
+        for (i in 0 until n) {
+            val v = d.values[i]
+            if (v < mn) mn = v
+            if (v > mx) mx = v
+        }
+        val span = maxOf(mx - mn, 1e-5f)
+        val px = ByteArray(n * 4)
+        for (i in 0 until n) {
+            val g = (((d.values[i] - mn) / span) * 255f).roundToInt().coerceIn(0, 255).toByte()
+            val o = i * 4
+            px[o] = g; px[o + 1] = g; px[o + 2] = g; px[o + 3] = (-1).toByte()
+        }
+        return ImgData(d.width, d.height, px)
+    }
+
+    /** 深度可视化开关（对应 iOS Editor.toggleDepth）。 */
+    fun toggleDepth() {
+        val s = state
+        if (!s.hasPhoto) return
+        if (renderer.depthPreviewData == null) {
+            toast(
+                if (depthModel.isAvailable) "这张照片算不出深度"
+                else "深度模型加载失败：${depthModel.initError ?: "未知原因"}"
+            )
+            return
+        }
+        s.showingDepth = !s.showingDepth
+        if (s.showingDepth) toast("深度预览 · 亮＝近 暗＝远，导出时仍是正常照片")
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    fun setDecalFromUri(uri: Uri) {
+        loadDecal(ImageDecoder.createSource(app.contentResolver, uri))
+    }
+
+    fun setDecalFromFile(path: String) {
+        loadDecal(ImageDecoder.createSource(java.io.File(path)))
+    }
+
+    private fun loadDecal(src: ImageDecoder.Source) {
+        Thread {
+            val bmp = try {
+                decode(src, 2048)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "decal decode failed", e)
+                null
+            }
+            if (bmp == null) {
+                main.post { toast("这张贴图读不出来") }
+                return@Thread
+            }
+            val w = bmp.width
+            val h = bmp.height
+            val rgba = bitmapToRgba(bmp, premultiply = true)
+            bmp.recycle()
+            main.post {
+                state.decalAspect = h.toDouble() / w
+                renderer.decalData = ImgData(w, h, rgba)
+                recomputeHalf()
+                rebuildWarp()
+                requestRender?.invoke()
+                onUI?.invoke()
+                toast("贴图已替换")
+            }
+        }.start()
+    }
+
+    private fun installDefaultDecal() {
+        val w = 1024
+        val h = 340
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val pad = 8f
+        val r = 40f
+        val rect = RectF(pad, pad, w - pad, h - pad)
+        val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(245, 13, 150, 175)
+            style = Paint.Style.FILL
+        }
+        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(230, 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 7f
+        }
+        c.drawRoundRect(rect, r, r, fill)
+        c.drawRoundRect(rect, r, r, stroke)
+        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 152f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val fm = tp.fontMetrics
+        val baseline = h / 2f - (fm.ascent + fm.descent) / 2f + 8f
+        c.drawText("MAX", w / 2f, baseline, tp)
+        state.decalAspect = h.toDouble() / w
+        renderer.decalData = ImgData(w, h, bitmapToRgba(bmp, premultiply = true))
+        bmp.recycle()
+    }
+
+    // ---------------------------------------------------------------- 手势
+
+    fun touchStart(x: Double, y: Double) {
+        val s = state
+        if (!s.hasPhoto || s.hMat == null) return
+        val ip = s.toImage(x, y)
+
+        // 角点优先：手指落在角点附近就是要拖角，不管当前模式
+        var bi = -1
+        var bd = Double.MAX_VALUE
+        s.corners.forEachIndexed { i, c ->
+            val d = hypot(c.x - ip.x, c.y - ip.y)
+            if (d < bd) {
+                bd = d
+                bi = i
+            }
+        }
+        val (k, _, _) = s.layout()
+        val threshold = 44.0 * app.resources.displayMetrics.density
+        if (bd * k <= threshold) {
+            drag = Drag(0, bi, Pt(0.0, 0.0), Pt(0.0, 0.0))
+            return
+        }
+
+        // 没点中角点：只有「贴花」模式才拖贴花
+        if (s.mode == Tool.DECAL && pointInPoly(ip, s.decalQuadImage())) {
+            val uv0 = s.hInv?.map(ip.x, ip.y) ?: return
+            drag = Drag(1, -1, uv0, s.center)
+        }
+    }
+
+    fun touchMove(x: Double, y: Double) {
+        val d = drag ?: return
+        val s = state
+        val ip = s.toImage(x, y)
+
+        if (d.kind == 0) {
+            val i = d.corner
+            if (i !in s.corners.indices) return
+            val nc = Pt(ip.x.coerceIn(0.0, s.imgW), ip.y.coerceIn(0.0, s.imgH))
+            val trial = s.corners.toMutableList()
+            trial[i] = nc
+            // 两个角拖到一起/三点共线 → 单应无解 → 拒绝这次移动，角停在上一帧有效位置
+            if (Homography.solve(trial) == null) return
+            s.corners = trial
+            rebuild()
+            onUI?.invoke()
+        } else {
+            val uv1 = s.hInv?.map(ip.x, ip.y) ?: return
+            val nx = (d.c0.x + uv1.x - d.uv0.x).coerceIn(-0.2, 1.2)
+            val ny = (d.c0.y + uv1.y - d.uv0.y).coerceIn(-0.2, 1.2)
+            s.center = Pt(nx, ny)
+            val h = s.hMat ?: return
+            val (ju, jv) = Homography.jacobian(h, nx, ny)
+            s.jacU = ju
+            s.jacV = jv
+            recomputeHalf()
+            requestRender?.invoke()
+            onUI?.invoke()
+        }
+    }
+
+    fun touchEnd() {
+        if (drag == null) return
+        drag = null
+        // 松手才定锚点/重算 LUT，拖动中不算（否则整张贴花会忽明忽暗、自己「呼吸」）
+        recomputeAnchor()
+        rebuildWarp()
+        onUI?.invoke()
+    }
+
+    fun pinch(scaleFactor: Double) {
+        val s = state
+        if (!s.hasPhoto || s.hMat == null) return
+        // 捏合开始：取消单指拖动
+        if (drag != null) drag = null
+        s.hu = (s.hu * scaleFactor).coerceIn(huMin, huMax)
+        recomputeHalf()
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    private fun pointInPoly(p: Pt, poly: List<Pt>): Boolean {
+        if (poly.size < 3) return false
+        var inside = false
+        var j = poly.size - 1
+        for (i in poly.indices) {
+            val xi = poly[i].x
+            val yi = poly[i].y
+            val xj = poly[j].x
+            val yj = poly[j].y
+            if ((yi > p.y) != (yj > p.y) &&
+                p.x < (xj - xi) * (p.y - yi) / (yj - yi + 1e-12) + xi
+            ) inside = !inside
+            j = i
+        }
+        return inside
+    }
+
+    // ---------------------------------------------------------------- 导出保存
+
+    fun exportAndSave() {
+        if (busy) return
+        val s = state
+        if (!s.hasPhoto || s.hInv == null) {
+            toast("还没有照片或四个角无效")
+            return
+        }
+        val enqueue = exportOnGl
+        if (enqueue == null) {
+            toast("导出失败")
+            return
+        }
+        busy = true
+        onUI?.invoke()
+        val t0 = SystemClock.uptimeMillis()
+        enqueue { bmp ->
+            if (bmp == null) {
+                busy = false
+                toast("导出失败")
+                onUI?.invoke()
+                return@enqueue
+            }
+            Thread {
+                val ok = saveJpeg(bmp)
+                val ms = SystemClock.uptimeMillis() - t0
+                main.post {
+                    busy = false
+                    toast(if (ok) "已存入相册 · ${ms}ms" else "保存失败")
+                    onUI?.invoke()
+                }
+            }.start()
+        }
+    }
+
+    private fun saveJpeg(bmp: Bitmap): Boolean {
+        return try {
+            val resolver = app.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "decal_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Decal")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return false
+            resolver.openOutputStream(uri)?.use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: return false
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ---------------------------------------------------------------- 平台胶水
+
+    private fun toast(msg: String) {
+        onToast?.invoke(msg)
+    }
+
+    private class LightData(val rgba: ByteArray, val w: Int, val h: Int, val blur: DoubleArray)
+
+    /** 低频光照场：缩到 32px 宽 → 亮度 → 3×3 模糊 → RGBA 灰度纹理 + 模糊后数组（anchor 口径）。 */
+    private fun buildLight(bmp: Bitmap): LightData {
+        val lw = LightField.lowW
+        val lh = LightField.lowH(bmp.width.toDouble(), bmp.height.toDouble())
+        val small = Bitmap.createScaledBitmap(bmp, lw, lh, true)
+        val px = IntArray(lw * lh)
+        small.getPixels(px, 0, lw, 0, 0, lw, lh)
+        if (small !== bmp) small.recycle()
+
+        val lum = DoubleArray(lw * lh)
+        for (i in px.indices) {
+            val c = px[i]
+            lum[i] = (0.2126 * ((c ushr 16) and 0xFF) +
+                0.7152 * ((c ushr 8) and 0xFF) +
+                0.0722 * (c and 0xFF)) / 255.0
+        }
+        val blur = LightField.blur3x3(lum, lw, lh)
+        val out = ByteArray(lw * lh * 4)
+        for (i in blur.indices) {
+            val v = (blur[i] * 255.0).roundToInt().coerceIn(0, 255).toByte()
+            out[i * 4] = v
+            out[i * 4 + 1] = v
+            out[i * 4 + 2] = v
+            out[i * 4 + 3] = 255.toByte()
+        }
+        return LightData(out, lw, lh, blur)
+    }
+
+    /** ImageDecoder 解码：自动应用 EXIF 方向，最长边压到 maxPixel。 */
+    private fun decode(src: ImageDecoder.Source, maxPixel: Int): Bitmap? {
+        return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val w = info.size.width
+            val h = info.size.height
+            val mx = maxOf(w, h)
+            if (mx > maxPixel) {
+                val f = maxPixel.toFloat() / mx
+                decoder.setTargetSize(
+                    (w * f).roundToInt().coerceAtLeast(1),
+                    (h * f).roundToInt().coerceAtLeast(1)
+                )
+            }
+        }
+    }
+
+    /**
+     * Bitmap → RGBA 字节（上到下）。
+     * premultiply=true 时乘 alpha —— 与 iOS CGImage 预乘一致，shader 的 dt.rgb /= dt.a 直接复用。
+     * getPixels 返回非预乘 ARGB。
+     */
+    private fun bitmapToRgba(bmp: Bitmap, premultiply: Boolean): ByteArray {
+        val w = bmp.width
+        val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        val out = ByteArray(w * h * 4)
+        var o = 0
+        for (c in px) {
+            val a = (c ushr 24) and 0xFF
+            var r = (c ushr 16) and 0xFF
+            var g = (c ushr 8) and 0xFF
+            var b = c and 0xFF
+            if (premultiply) {
+                r = (r * a + 127) / 255
+                g = (g * a + 127) / 255
+                b = (b * a + 127) / 255
+            }
+            out[o] = r.toByte()
+            out[o + 1] = g.toByte()
+            out[o + 2] = b.toByte()
+            out[o + 3] = a.toByte()
+            o += 4
+        }
+        return out
+    }
+}

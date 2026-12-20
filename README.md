@@ -2,7 +2,9 @@
 
 把一张贴纸 / 文字 / logo 贴到照片里的**平面**上，并跟随表面的透视和明暗。
 
-iPhone 原生 App：SwiftUI 界面 + Metal 着色器，无 WebView。自签安装（Sideloadly + 免费 Apple ID，7 天）。
+双端原生 App：iOS（SwiftUI + Metal）与 Android（原生 View + GLES 3.0），都没有 WebView。
+纯算法（单应、弧长 LUT、光照场）放在 `shared/` 里用 Kotlin Multiplatform 共享，两头跑同一份数学。
+iOS 自签安装（Sideloadly + 免费 Apple ID，7 天）；Android 直接装 debug APK。
 
 ---
 
@@ -73,7 +75,20 @@ Decal/
   decal.html          Web 参考实现，**不进包**（旧版 WKWebView 外壳用的，留作对照/将来做安卓）
 Model/                深度模型占位目录（.mlmodelc 由 CI 用 coremlcompiler 现编，不入库）
 project.yml           XcodeGen 工程描述
+shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
+  Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
+  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16）
+  LightField.kt       32px 低频亮度场 + 3×3 模糊 + anchor
+  commonTest/         HomographyTest / WarpTest / LightFieldTest（12 条，`./gradlew :shared:jvmTest`）
+androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
+  java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致）+ 4096 离屏导出
+  java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
+  java/…/DecalState.kt      跨线程状态（@Volatile）
+  java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
+  assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（含 R32F 手动双线性）
+  assets/depth_anything_v2_small_wi8_afp32.tflite  由 test/fetch_android_model.sh 下载，不入库
 test/                 验证脚本（素材与产物已 gitignore）
+  fetch_android_model.sh  下载 Android 深度模型并校验 sha256
 verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 ```
 
@@ -92,6 +107,14 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
 | 弧长扭曲视觉 | `test/warp_lut.py`（Python 参照实现，出对照图） | 白墙 1.000（不扭）/ 瓶身 0.672 / 面颊 0.791 |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条） | 12/12 通过，与 Swift / Python 版同口径 |
+| Android 渲染链路 | `decal_test` 模拟器（android-35 x86_64，swiftshader）真机探针 + 导出像素采样 | 底图左红右蓝、顶白条、贴花融合与透明洞全部正确 |
+| Android 深度推理 | 同一模拟器（CPU 4 线程，LiteRT 1.4.2） | 模型加载 27.7MB 入 `filesDir`；bottle.png 推理 **2464ms**（模拟器软件 CPU），输出 686×518，值域 0.254..7.282 |
+| Android 深度预览 | 点「深度」chip（真实 adb 触摸；`--ez probe_depth true` 同效） | 瓶亮/桌渐变/背景暗；再点一次退回正常照片 + 贴花 |
+| Android 弧长扭曲 | 实测日志 `warp lut active, mid-row slope=…` | 瓶身 0.567（压缩）、纯色探针 0.990（≈恒等）、无深度时恒等 |
+
+Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~2.73s（软件 CPU，
+真机应低一个量级）；导出 JPEG 在相册 `Pictures/Decal/`。
 
 **未验证**：原生版尚未真机跑过（构建机是 Windows，没有模拟器）。
 shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节，但首跑仍可能出现
@@ -103,12 +126,15 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 |---|---|
 | **曲面只沿横向卷** | 弧长重映射只做贴花 u 方向（长边）。瓶子、栏杆这类圆柱体准；球面/脸颊这种双向弯曲只补了一半，纵向仍是平的 |
 | **强度和真实弧度有偏差** | `gain=0.7` 是按瓶身标的经验值。极粗的柱子（可见弧小于半圆）会略弱，极细的管子会略强 |
-| **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
+| **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回。**Android 端尚未接入遮挡**（槽位绑 1×1 全白 = 不做事，点「遮挡」提示暂未接入） |
+| **深度模型口径与 iOS 不同** | Android 用 LiteRT 版 `depth_anything_v2_small_wi8_afp32.tflite`（Apache-2.0，27.7MB，输入 686×518，输出相对深度实测 0.25~7.3 而非 0..1）；Warp 只看残差/跨度，不受量纲影响 |
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
 
-## 构建（不需要 Mac）
+## 构建
+
+### iOS（不需要 Mac）
 
 GitHub Actions 用 macOS runner 编译，产出未签名 ipa：
 
@@ -118,6 +144,33 @@ push → Actions「iOS Build」→ Artifacts「Decal-unsigned-ipa」
 
 本地真机安装用 Sideloadly + 免费 Apple ID（7 天有效）。iOS 17 必须先打开
 「设置 → 隐私与安全性 → 开发者模式」并重启，否则装了会闪退。
+
+### Android
+
+```
+push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
+```
+
+跑 `:shared:jvmTest` → `:androidApp:assembleDebug` → 校验 APK 内含模型与着色器、不含 `decal.html`。
+模型 27.7MB 不入库，CI 用 `test/fetch_android_model.sh` 现下并缓存。
+
+本地构建（Windows / macOS / Linux 均可，需 JDK 17+ 与 Android SDK）：
+
+```bash
+bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校验）
+./gradlew :shared:jvmTest                 # 共享数学 12 条
+./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
+adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
+```
+
+Debug 包支持启动探针（和 iOS `-probe-photo` 同链路，仅 debuggable 生效）：
+
+```bash
+adb shell am start -n com.wancai.decal/.MainActivity \
+  --es probe_photo /data/user/0/com.wancai.decal/files/bottle.png \
+  --es probe_decal /data/user/0/com.wancai.decal/files/decal.png \
+  --ez probe_depth true --ez probe_save true
+```
 
 ## 许可提醒
 

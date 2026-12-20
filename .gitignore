@@ -6,6 +6,23 @@ Decal/Info.plist
 build/
 DerivedData/
 *.xcuserstate
+*.apk
+*.aab
+
+# Android / Gradle
+.gradle/
+.kotlin/
+local.properties
+*.iml
+androidApp/build/
+shared/build/
+
+# Android 深度模型：27.7MB，不入库。`bash test/fetch_android_model.sh` 或 CI 现下（带 sha256 校验）
+androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
+androidApp/src/main/assets/*.part
+
+# Android 模拟器探针素材与截图（本地验证用）
+test/android_probe/
 
 # 系统
 .DS_Store
