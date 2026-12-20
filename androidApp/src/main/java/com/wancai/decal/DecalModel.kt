@@ -167,6 +167,21 @@ class DecalModel(
         onUI?.invoke()
     }
 
+    /** 探针用：直接给四个图像像素角点（顺序 左上/右上/右下/左下），走与手拖相同的校验与重算。 */
+    fun setProbeCorners(list: List<Pt>) {
+        val s = state
+        if (!s.hasPhoto || list.size != 4) return
+        val trial = list.map { Pt(it.x.coerceIn(0.0, s.imgW), it.y.coerceIn(0.0, s.imgH)) }
+        if (Homography.solve(trial) == null) {
+            toast("探针角点无效")
+            return
+        }
+        s.corners = trial
+        rebuild()
+        rebuildWarp()
+        onUI?.invoke()
+    }
+
     fun reset() {
         val s = state
         if (!s.hasPhoto) return

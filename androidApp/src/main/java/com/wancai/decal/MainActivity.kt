@@ -75,6 +75,8 @@ class MainActivity : ComponentActivity() {
     /** 探针：首图就绪后切到贴花模式 / 再换一张图（回归「换图后拖不动贴花」）。 */
     private var pendingDecalMode = false
     private var pendingPhoto2: String? = null
+    /** 探针：首图就绪后按 "x1,y1,x2,y2,x3,y3,x4,y4" 摆四角。 */
+    private var pendingCorners: String? = null
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -164,6 +166,7 @@ class MainActivity : ComponentActivity() {
                 pendingOcclOn = intent.getBooleanExtra("probe_occl_on", false)
                 pendingDecalMode = intent.getBooleanExtra("probe_decal_mode", false)
                 pendingPhoto2 = intent.getStringExtra("probe_photo2")
+                pendingCorners = intent.getStringExtra("probe_corners")
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> model.setDecalFromFile(path) }
@@ -229,6 +232,19 @@ class MainActivity : ComponentActivity() {
         if (pendingDecalMode && !model.busy) {
             pendingDecalMode = false
             model.setMode(Tool.DECAL)
+        }
+        if (pendingCorners != null && !model.busy) {
+            val raw = pendingCorners!!
+            pendingCorners = null
+            val v = raw.split(",").mapNotNull { it.trim().toDoubleOrNull() }
+            if (v.size == 8) {
+                model.setProbeCorners(listOf(
+                    com.wancai.decal.shared.Pt(v[0], v[1]),
+                    com.wancai.decal.shared.Pt(v[2], v[3]),
+                    com.wancai.decal.shared.Pt(v[4], v[5]),
+                    com.wancai.decal.shared.Pt(v[6], v[7]),
+                ))
+            }
         }
         if (pendingPhoto2 != null && !model.busy) {
             val p2 = pendingPhoto2!!
