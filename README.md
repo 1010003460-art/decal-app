@@ -179,6 +179,8 @@ adb shell am start -n com.wancai.decal/.MainActivity \
 
 遮挡探针：`--ez probe_occl true` 用合成 mask（左半黑右半白）只验 shader 那一段；
 `--ez probe_occl_on true` 开真模型（MediaPipe）的遮挡，与点「遮挡」chip 同路。
+换图回归探针：`--ez probe_decal_mode true` 首图进「贴花」模式，`--es probe_photo2 <path>`
+再换一张图（换图保留模式，贴花仍可拖动）。
 
 ## 许可提醒
 
