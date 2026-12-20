@@ -55,6 +55,10 @@ class DecalState {
     /** 深度预览开关：只影响预览，导出始终是正常贴花照片。 */
     @Volatile var showingDepth = false
 
+    // ---- 遮挡（MediaPipe 前景分割）----
+    /** 默认关：分割可能把贴花要贴的主体本身判成前景，那时贴花会被自己挡掉，必须能一键退回。 */
+    @Volatile var occlEnabled = false
+
     /** 返回 (k, ox, oy)：图像像素 → 画布像素的缩放与居中偏移。与 Metal 版布局公式一致。 */
     fun layout(): Triple<Double, Double, Double> {
         if (imgW <= 0 || imgH <= 0 || stageW <= 1 || stageH <= 1) return Triple(1.0, 0.0, 0.0)

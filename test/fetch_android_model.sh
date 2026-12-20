@@ -1,35 +1,59 @@
 #!/usr/bin/env bash
-# 下载 Android 端深度模型：Depth Anything V2 Small（wi8_afp32，Apache-2.0，27.7MB）。
-# 模型体积大、不该入库：本地构建前跑一次；CI 里由 android-build.yml 调同一脚本并缓存。
-#   bash test/fetch_android_model.sh [目标路径]
+# 下载 Android 端模型（都不入库；本地构建前跑一次，CI 由 android-build.yml 调同一脚本并缓存）：
+#   1) depth_anything_v2_small_wi8_afp32.tflite  深度 27.7MB  litert-community/depth-anything-v2-small  Apache-2.0
+#   2) deeplab_v3.tflite                         前景分割 2.78MB  MediaPipe image_segmenter (VOC 20 类)      Apache-2.0
+#   bash test/fetch_android_model.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="${1:-$ROOT/androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite}"
-SHA="f74509422e4a9270a354b249a9193abdd4903354be63701262238a7f4b869611"
-NAME="tflite/depth_anything_v2_small_wi8_afp32.tflite"
+ASSETS="$ROOT/androidApp/src/main/assets"
 
-# 官方不通时走镜像（国内网络）
-for HOST in https://huggingface.co https://hf-mirror.com; do
-  echo "downloading from $HOST ..."
-  if curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
-      "$HOST/litert-community/depth-anything-v2-small/resolve/main/$NAME" -o "$DEST.part"; then
-    break
+sha_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
+
+# 已有且校验通过返回 1（不用下），缺/不对返回 0
+missing() { [ ! -s "$2" ] || [ "$(sha_of "$2")" != "$3" ]; }
+
+# ------------------------------------------------------------------ 深度
+D_NAME="depth_anything_v2_small_wi8_afp32.tflite"
+D_DEST="$ASSETS/$D_NAME"
+D_SHA="f74509422e4a9270a354b249a9193abdd4903354be63701262238a7f4b869611"
+if missing depth "$D_DEST" "$D_SHA"; then
+  rm -f "$D_DEST.part"
+  ok=0
+  # 官方不通时走镜像（国内网络）
+  for HOST in https://huggingface.co https://hf-mirror.com; do
+    echo "downloading depth from $HOST ..."
+    if curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+        "$HOST/litert-community/depth-anything-v2-small/resolve/main/tflite/$D_NAME" -o "$D_DEST.part"; then
+      ok=1; break
+    fi
+  done
+  [ "$ok" = 1 ] && [ -s "$D_DEST.part" ] || { echo "depth download failed" >&2; exit 1; }
+  GOT="$(sha_of "$D_DEST.part")"
+  if [ "$GOT" != "$D_SHA" ]; then
+    echo "depth sha256 mismatch: got $GOT want $D_SHA" >&2; rm -f "$D_DEST.part"; exit 1
   fi
-done
-
-if [ ! -s "$DEST.part" ]; then
-  echo "download failed" >&2; exit 1
+  mv "$D_DEST.part" "$D_DEST"
 fi
+echo "ok: $D_DEST ($(wc -c < "$D_DEST") bytes)"
 
-if command -v sha256sum >/dev/null 2>&1; then
-  GOT="$(sha256sum "$DEST.part" | awk '{print $1}')"
-else
-  GOT="$(shasum -a 256 "$DEST.part" | awk '{print $1}')"
+# ------------------------------------------------------------------ 前景分割
+O_NAME="deeplab_v3.tflite"
+O_DEST="$ASSETS/$O_NAME"
+O_SHA="ff36e24d40547fe9e645e2f4e8745d1876d6e38b332d39a82f0bf0f5d1d561b3"
+if missing occl "$O_DEST" "$O_SHA"; then
+  rm -f "$O_DEST.part"
+  echo "downloading deeplab_v3 ..."
+  curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+    "https://storage.googleapis.com/mediapipe-models/image_segmenter/deeplab_v3/float32/latest/$O_NAME" \
+    -o "$O_DEST.part"
+  GOT="$(sha_of "$O_DEST.part")"
+  if [ "$GOT" != "$O_SHA" ]; then
+    echo "deeplab_v3 sha256 mismatch: got $GOT want $O_SHA" >&2; rm -f "$O_DEST.part"; exit 1
+  fi
+  mv "$O_DEST.part" "$O_DEST"
 fi
-if [ "$GOT" != "$SHA" ]; then
-  echo "sha256 mismatch: got $GOT want $SHA" >&2; rm -f "$DEST.part"; exit 1
-fi
-
-mv "$DEST.part" "$DEST"
-echo "ok: $DEST ($(wc -c < "$DEST") bytes)"
+echo "ok: $O_DEST ($(wc -c < "$O_DEST") bytes)"

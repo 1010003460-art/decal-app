@@ -31,16 +31,18 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # 模型 27.7MB 不入库（见 .gitignore）；缓存命中就不重复下载。脚本自带 sha256 校验
-      - name: Cache depth model
-        id: cache-depth-model
+      # 模型不入库（见 .gitignore）：深度 27.7MB + DeepLab 2.78MB；缓存命中就不重复下。脚本自带 sha256 校验
+      - name: Cache models
+        id: cache-models
         uses: actions/cache@v4
         with:
-          path: androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
-          key: android-depth-anything-v2-small-wi8-afp32-v1
+          path: |
+            androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
+            androidApp/src/main/assets/deeplab_v3.tflite
+          key: android-models-depth-v2-small-wi8-v1-deeplab-v3
 
-      - name: Download depth model
-        if: steps.cache-depth-model.outputs.cache-hit != 'true'
+      - name: Download models
+        if: steps.cache-models.outputs.cache-hit != 'true'
         run: bash test/fetch_android_model.sh
 
       # shared 是纯算法（Homography / Warp / LightField），jvm 目标跑的就是 Android 用的同一份 commonTest
@@ -57,6 +59,8 @@ jobs:
           APK=androidApp/build/outputs/apk/debug/androidApp-debug.apk
           unzip -l "$APK" > /tmp/apk.txt
           grep -q 'assets/depth_anything_v2_small_wi8_afp32.tflite' /tmp/apk.txt || { echo 'depth model missing'; exit 1; }
+          grep -q 'assets/deeplab_v3.tflite' /tmp/apk.txt || { echo 'deeplab model missing'; exit 1; }
+          grep -q 'lib/arm64-v8a/libmediapipe_tasks_jni.so' /tmp/apk.txt || { echo 'mediapipe native lib missing'; exit 1; }
           grep -q 'assets/decal.frag' /tmp/apk.txt || { echo 'decal.frag missing'; exit 1; }
           grep -q 'assets/decal.vert' /tmp/apk.txt || { echo 'decal.vert missing'; exit 1; }
           if grep -q 'decal.html' /tmp/apk.txt; then echo 'decal.html should not be packaged'; exit 1; fi

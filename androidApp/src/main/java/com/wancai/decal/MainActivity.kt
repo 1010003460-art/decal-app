@@ -63,12 +63,15 @@ class MainActivity : ComponentActivity() {
     private var tvContact: TextView? = null
 
     private var chipDecal: TextView? = null
+    private var chipOccl: TextView? = null
     private var chipDepth: TextView? = null
     private var btnSave: TextView? = null
 
     private var camUri: Uri? = null
     private var pendingAutoSave = false
     private var pendingDepth = false
+    private var pendingOcclProbe = false
+    private var pendingOcclOn = false
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -154,6 +157,8 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra("probe_photo")?.let { path ->
                 pendingAutoSave = intent.getBooleanExtra("probe_save", false)
                 pendingDepth = intent.getBooleanExtra("probe_depth", false)
+                pendingOcclProbe = intent.getBooleanExtra("probe_occl", false)
+                pendingOcclOn = intent.getBooleanExtra("probe_occl_on", false)
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> model.setDecalFromFile(path) }
@@ -204,9 +209,18 @@ class MainActivity : ComponentActivity() {
         sbContact?.progress = (s.contact * 100).roundToInt().coerceIn(0, 100)
         tvContact?.text = "${(s.contact * 100).roundToInt()}%"
         chipDecal?.let { setChipOn(it, s.mode == Tool.DECAL) }
+        chipOccl?.let { setChipOn(it, s.occlEnabled) }
         chipDepth?.let { setChipOn(it, s.showingDepth) }
         btnSave?.text = if (model.busy) "…" else "保存"
 
+        if (pendingOcclProbe && !model.busy) {
+            pendingOcclProbe = false
+            model.setProbeOcclusion()
+        }
+        if (pendingOcclOn && !model.busy) {
+            pendingOcclOn = false
+            model.toggleOcclusion()
+        }
         if (pendingDepth && !model.busy) {
             pendingDepth = false
             model.toggleDepth()
@@ -343,9 +357,9 @@ class MainActivity : ComponentActivity() {
         }
         chipDecal = decal
         row4.addView(decal, chipParams())
-        row4.addView(makeChip("遮挡") {
-            Toast.makeText(this, "Android 版暂未接入遮挡（下一步）", Toast.LENGTH_SHORT).show()
-        }, chipParams())
+        val occlChip = makeChip("遮挡") { model.toggleOcclusion() }
+        chipOccl = occlChip
+        row4.addView(occlChip, chipParams())
         val depthChip = makeChip("深度") { model.toggleDepth() }
         chipDepth = depthChip
         row4.addView(depthChip, chipParams())
