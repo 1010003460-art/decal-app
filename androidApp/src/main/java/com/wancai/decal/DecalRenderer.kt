@@ -17,7 +17,7 @@ class ImgData(val w: Int, val h: Int, val rgba: ByteArray)
  * GLES 3.0 渲染器：对应 iOS 的 Editor.draw / exportImage。
  *
  * 纹理槽位契约与 Shaders.metal 一致：0 照片 / 1 贴花 / 2 遮挡 / 3 光照场 / 4 弧长 LUT。
- * 遮挡 Android 版暂未接分割 → 固定绑 1×1 全白（采样恒为 1，等于不做事）。
+ * 遮挡未启用（或这张图没分前景）时槽 2 绑 1×1 全白（采样恒为 1，等于不做事）。
  */
 class DecalRenderer(
     private val state: DecalState,
@@ -30,6 +30,8 @@ class DecalRenderer(
     @Volatile var lightData: ImgData? = null
     /** 深度预览灰度图（模型自身尺寸，归一化 uv 采样与照片对齐）。 */
     @Volatile var depthPreviewData: ImgData? = null
+    /** 遮挡 mask（1=可画 / 0=被前景挡；归一化 uv 采样与照片对齐）。null = 没分出来。 */
+    @Volatile var occlData: ImgData? = null
 
     /** 弧长 LUT（33×16 行主序）；平面时由 model 写恒等表。null 表示尚未设置。 */
     @Volatile var warpLut: FloatArray? = null
@@ -47,6 +49,7 @@ class DecalRenderer(
     private var warpTex = 0
     private var depthTex = 0
     private var transparentTex = 0
+    private var occlTex = 0
 
     private var uPhoto = 0
     private var uDecal = 0
@@ -72,6 +75,7 @@ class DecalRenderer(
     private var uploadedLight: ImgData? = null
     private var uploadedWarp: FloatArray? = null
     private var uploadedDepth: ImgData? = null
+    private var uploadedOccl: ImgData? = null
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -81,6 +85,7 @@ class DecalRenderer(
         uploadedLight = null
         uploadedWarp = null
         uploadedDepth = null
+        uploadedOccl = null
         try {
             initGl()
             glReady = true
@@ -149,6 +154,7 @@ class DecalRenderer(
         warpTex = newTex(GL_NEAREST)    // 手动双线性，纹理本身用最近邻
         depthTex = newTex(GL_LINEAR)
         transparentTex = newTex(GL_LINEAR)
+        occlTex = newTex(GL_LINEAR)
 
         // 1×1 全白：遮挡未启用时的占位（shader 采样恒为 1）
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, whiteTex)
@@ -275,6 +281,11 @@ class DecalRenderer(
             uploadRgba(depthTex, dp)
             uploadedDepth = dp
         }
+        val oc = occlData
+        if (oc != null && oc !== uploadedOccl) {
+            uploadRgba(occlTex, oc)
+            uploadedOccl = oc
+        }
     }
 
     // ---------------------------------------------------------------- 绘制
@@ -291,7 +302,7 @@ class DecalRenderer(
         GLES20.glUseProgram(prog)
         bindTex(0, if (depthOn) depthTex else photoTex, uPhoto)
         bindTex(1, if (depthOn) transparentTex else decalTex, uDecal)
-        bindTex(2, whiteTex, uOccl)
+        bindTex(2, if (state.occlEnabled && occlData != null) occlTex else whiteTex, uOccl)
         bindTex(3, lightTex, uLight)
         bindTex(4, warpTex, uWarp)
 

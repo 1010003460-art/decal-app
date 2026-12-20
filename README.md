@@ -85,10 +85,12 @@ androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
   java/…/DecalState.kt      跨线程状态（@Volatile）
   java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
+  java/…/Occlusion.kt       MediaPipe ImageSegmenter + DeepLab-V3 前景分割 → 遮挡 mask（模型不入库）
   assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（含 R32F 手动双线性）
   assets/depth_anything_v2_small_wi8_afp32.tflite  由 test/fetch_android_model.sh 下载，不入库
+  assets/deeplab_v3.tflite  同上（前景分割，2.78MB，Apache-2.0）
 test/                 验证脚本（素材与产物已 gitignore）
-  fetch_android_model.sh  下载 Android 深度模型并校验 sha256
+  fetch_android_model.sh  下载 Android 两个模型（深度 + DeepLab-V3）并校验 sha256
 verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 ```
 
@@ -112,9 +114,11 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | Android 深度推理 | 同一模拟器（CPU 4 线程，LiteRT 1.4.2） | 模型加载 27.7MB 入 `filesDir`；bottle.png 推理 **2464ms**（模拟器软件 CPU），输出 686×518，值域 0.254..7.282 |
 | Android 深度预览 | 点「深度」chip（真实 adb 触摸；`--ez probe_depth true` 同效） | 瓶亮/桌渐变/背景暗；再点一次退回正常照片 + 贴花 |
 | Android 弧长扭曲 | 实测日志 `warp lut active, mid-row slope=…` | 瓶身 0.567（压缩）、纯色探针 0.990（≈恒等）、无深度时恒等 |
+| Android 遮挡（shader 路径） | `--ez probe_occl true` 合成 mask（左半黑/右半白）+ 导出像素采样 | 贴花橙色像素左半 **0** 个（未开 30110），边界正好落在中线，右半保留 |
+| Android 遮挡（真模型） | `--ez probe_occl_on true`（MediaPipe DeepLab-V3，512 长边） | face.png fgPct 67.4% → 脸部贴花完全挡住，只露两侧背景上的端头；bottle.png fgPct 18.9% → 瓶身当 'bottle' 前景挡住（见边界） |
 
-Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~2.73s（软件 CPU，
-真机应低一个量级）；导出 JPEG 在相册 `Pictures/Decal/`。
+Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~3.4s、遮挡 infer 1.46~1.7s
+（软件 CPU，真机应低一个量级）；导出 JPEG 在相册 `Pictures/Decal/`。
 
 **未验证**：原生版尚未真机跑过（构建机是 Windows，没有模拟器）。
 shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节，但首跑仍可能出现
@@ -126,7 +130,8 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 |---|---|
 | **曲面只沿横向卷** | 弧长重映射只做贴花 u 方向（长边）。瓶子、栏杆这类圆柱体准；球面/脸颊这种双向弯曲只补了一半，纵向仍是平的 |
 | **强度和真实弧度有偏差** | `gain=0.7` 是按瓶身标的经验值。极粗的柱子（可见弧小于半圆）会略弱，极细的管子会略强 |
-| **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回。**Android 端尚未接入遮挡**（槽位绑 1×1 全白 = 不做事，点「遮挡」提示暂未接入） |
+| **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
+| **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |
 | **深度模型口径与 iOS 不同** | Android 用 LiteRT 版 `depth_anything_v2_small_wi8_afp32.tflite`（Apache-2.0，27.7MB，输入 686×518，输出相对深度实测 0.25~7.3 而非 0..1）；Warp 只看残差/跨度，不受量纲影响 |
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
@@ -151,8 +156,8 @@ push → Actions「iOS Build」→ Artifacts「Decal-unsigned-ipa」
 push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
 ```
 
-跑 `:shared:jvmTest` → `:androidApp:assembleDebug` → 校验 APK 内含模型与着色器、不含 `decal.html`。
-模型 27.7MB 不入库，CI 用 `test/fetch_android_model.sh` 现下并缓存。
+跑 `:shared:jvmTest` → `:androidApp:assembleDebug` → 校验 APK 内含模型、着色器与 MediaPipe 原生库，不含 `decal.html`。
+模型不入库（深度 27.7MB + DeepLab-V3 2.78MB），CI 用 `test/fetch_android_model.sh` 现下并缓存。
 
 本地构建（Windows / macOS / Linux 均可，需 JDK 17+ 与 Android SDK）：
 
@@ -171,6 +176,9 @@ adb shell am start -n com.wancai.decal/.MainActivity \
   --es probe_decal /data/user/0/com.wancai.decal/files/decal.png \
   --ez probe_depth true --ez probe_save true
 ```
+
+遮挡探针：`--ez probe_occl true` 用合成 mask（左半黑右半白）只验 shader 那一段；
+`--ez probe_occl_on true` 开真模型（MediaPipe）的遮挡，与点「遮挡」chip 同路。
 
 ## 许可提醒
 

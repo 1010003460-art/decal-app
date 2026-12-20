@@ -61,6 +61,11 @@ class DecalModel(
     var lastDepthMs = -1L
         private set
 
+    /** 前景分割遮挡（MediaPipe DeepLab-V3，同样首次用时懒加载）。 */
+    private val occlusion by lazy { Occlusion(app) }
+    var lastOcclMs = -1L
+        private set
+
     private data class Drag(
         val kind: Int,       // 0 = 角点, 1 = 贴花
         val corner: Int,
@@ -218,6 +223,21 @@ class DecalModel(
             val h = bmp.height
             val photoRgba = bitmapToRgba(bmp, premultiply = false)
             val light = buildLight(bmp)
+            // 遮挡分割跟深度一样用这张解码后的图，不额外解码一遍
+            val tO = SystemClock.uptimeMillis()
+            val occl = try {
+                occlusion.mask(bmp)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "occl failed", e)
+                null
+            }
+            lastOcclMs = SystemClock.uptimeMillis() - tO
+            android.util.Log.i(
+                "Decal",
+                "occl infer ${lastOcclMs}ms ok=${occl != null} " +
+                    "avail=${occlusion.isAvailable} err=${occlusion.initError} " +
+                    "dims=${occl?.w}x${occl?.h}"
+            )
             val tD = SystemClock.uptimeMillis()
             val depth = depthModel.infer(bmp)
             lastDepthMs = SystemClock.uptimeMillis() - tD
@@ -240,7 +260,7 @@ class DecalModel(
             )
             bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth)
+                applyPhoto(photoRgba, w, h, light, depth, occl)
                 busy = false
                 onUI?.invoke()
             }
@@ -248,7 +268,7 @@ class DecalModel(
     }
 
     private fun applyPhoto(
-        photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?,
+        photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
     ) {
         val s = state
         s.imgW = w.toDouble()
@@ -258,6 +278,7 @@ class DecalModel(
         s.lowBlur = light.blur
         renderer.photoData = ImgData(w, h, photoRgba)
         renderer.lightData = ImgData(light.w, light.h, light.rgba)
+        renderer.occlData = occl
 
         s.corners = defaultCorners(s.imgW, s.imgH)
         s.center = Pt(0.5, 0.5)
@@ -270,6 +291,47 @@ class DecalModel(
         s.hasPhoto = true
         rebuild()
         rebuildWarp()
+        // 开着遮挡换图但分割没结果 → 明确说一声，否则「开了没效果」看起来像 bug
+        if (s.occlEnabled && occl == null) toast("这张照片没分出前景，遮挡暂时不生效")
+        onUI?.invoke()
+    }
+
+    /** 遮挡开关（对应 iOS Editor.toggleOcclusion）。没有分割结果时说清楚，否则像坏了。 */
+    fun toggleOcclusion() {
+        val s = state
+        if (!s.hasPhoto) return
+        if (renderer.occlData == null) {
+            toast(
+                if (occlusion.isAvailable) "这张照片没分出前景，遮挡用不了"
+                else "前景模型加载失败：${occlusion.initError ?: "未知原因"}"
+            )
+            return
+        }
+        s.occlEnabled = !s.occlEnabled
+        if (s.occlEnabled) toast("遮挡已开 · 被前景挡住的部分不画")
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    /**
+     * 探针用合成遮挡 mask（对应 iOS Editor.setProbeOcclusion）：
+     * 左半全黑（挡住）、右半全白（可画）。真模型的 mask 不可控，用它单独验 shader 那段逻辑。
+     */
+    fun setProbeOcclusion() {
+        val w = 64
+        val h = 64
+        val px = ByteArray(w * h * 4)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = if (x < w / 2) 0 else 255
+                val o = (y * w + x) * 4
+                px[o] = v.toByte(); px[o + 1] = v.toByte(); px[o + 2] = v.toByte()
+                px[o + 3] = (-1).toByte()
+            }
+        }
+        renderer.occlData = ImgData(w, h, px)
+        state.occlEnabled = true
+        requestRender?.invoke()
         onUI?.invoke()
     }
 

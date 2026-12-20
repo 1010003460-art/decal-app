@@ -17,8 +17,10 @@ local.properties
 androidApp/build/
 shared/build/
 
-# Android 深度模型：27.7MB，不入库。`bash test/fetch_android_model.sh` 或 CI 现下（带 sha256 校验）
+# Android 模型不入库（`bash test/fetch_android_model.sh` 或 CI 现下，带 sha256 校验）：
+# 深度 27.7MB + DeepLab-V3 前景分割 2.78MB
 androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
+androidApp/src/main/assets/deeplab_v3.tflite
 androidApp/src/main/assets/*.part
 
 # Android 模拟器探针素材与截图（本地验证用）
