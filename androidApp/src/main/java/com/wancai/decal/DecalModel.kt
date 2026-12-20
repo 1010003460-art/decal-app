@@ -271,6 +271,7 @@ class DecalModel(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
     ) {
         val s = state
+        val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
         s.lowW = light.w
@@ -280,11 +281,12 @@ class DecalModel(
         renderer.lightData = ImgData(light.w, light.h, light.rgba)
         renderer.occlData = occl
 
+        drag = null
         s.corners = defaultCorners(s.imgW, s.imgH)
         s.center = Pt(0.5, 0.5)
         s.hu = 0.30
         s.rot = 0.0
-        s.mode = Tool.CORNER
+        if (!wasPhoto) s.mode = Tool.CORNER
         s.depth = depth
         s.showingDepth = false   // 换图就退回照片，别让人以为照片变黑白了
         renderer.depthPreviewData = depth?.let { buildDepthPreview(it) }

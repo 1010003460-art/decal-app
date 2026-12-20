@@ -72,6 +72,9 @@ class MainActivity : ComponentActivity() {
     private var pendingDepth = false
     private var pendingOcclProbe = false
     private var pendingOcclOn = false
+    /** 探针：首图就绪后切到贴花模式 / 再换一张图（回归「换图后拖不动贴花」）。 */
+    private var pendingDecalMode = false
+    private var pendingPhoto2: String? = null
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -159,6 +162,8 @@ class MainActivity : ComponentActivity() {
                 pendingDepth = intent.getBooleanExtra("probe_depth", false)
                 pendingOcclProbe = intent.getBooleanExtra("probe_occl", false)
                 pendingOcclOn = intent.getBooleanExtra("probe_occl_on", false)
+                pendingDecalMode = intent.getBooleanExtra("probe_decal_mode", false)
+                pendingPhoto2 = intent.getStringExtra("probe_photo2")
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> model.setDecalFromFile(path) }
@@ -220,6 +225,15 @@ class MainActivity : ComponentActivity() {
         if (pendingOcclOn && !model.busy) {
             pendingOcclOn = false
             model.toggleOcclusion()
+        }
+        if (pendingDecalMode && !model.busy) {
+            pendingDecalMode = false
+            model.setMode(Tool.DECAL)
+        }
+        if (pendingPhoto2 != null && !model.busy) {
+            val p2 = pendingPhoto2!!
+            pendingPhoto2 = null
+            model.setPhotoFromFile(p2)
         }
         if (pendingDepth && !model.busy) {
             pendingDepth = false
