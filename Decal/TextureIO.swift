@@ -20,7 +20,9 @@ import Metal
 
 enum TextureIO {
 
-    static func bgra8(from cg: CGImage, device: MTLDevice) -> MTLTexture? {
+    /// `mipmapped: true` 用于贴花：1024px 贴图常被缩到 150~200px，无 mipmap 会欠采样成锯齿。
+    /// 生成失败只会退回「只有 level 0」的旧行为，不返回 nil（避免整张贴花消失）。
+    static func bgra8(from cg: CGImage, device: MTLDevice, mipmapped: Bool = false) -> MTLTexture? {
         let w = cg.width, h = cg.height
         guard w > 0, h > 0, let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
 
@@ -32,11 +34,18 @@ enum TextureIO {
         guard let buf = ctx.data else { return nil }
 
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
-                                                         width: w, height: h, mipmapped: false)
+                                                         width: w, height: h, mipmapped: mipmapped)
         d.usage = .shaderRead
         guard let t = device.makeTexture(descriptor: d) else { return nil }
         t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
                   withBytes: buf, bytesPerRow: w * 4)
+        if mipmapped, let q = device.makeCommandQueue(), let cb = q.makeCommandBuffer(),
+           let blit = cb.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: t)
+            blit.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
         return t
     }
 

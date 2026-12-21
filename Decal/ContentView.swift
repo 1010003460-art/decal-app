@@ -305,17 +305,6 @@ private struct Handles: View {
             plane.closeSubpath()
             ctx.stroke(plane, with: .color(cAccent2.opacity(0.92)), lineWidth: 1.6)
 
-            if ed.mode == .decal {
-                let q = ed.decalQuadScreen()
-                if q.count == 4 {
-                    var p2 = Path()
-                    p2.addLines(q)
-                    p2.closeSubpath()
-                    ctx.stroke(p2, with: .color(.white.opacity(0.85)),
-                               style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                }
-            }
-
             for c in ed.corners {
                 let p = ed.toScreen(c)
                 let r: CGFloat = ed.mode == .corner ? 12 : 8

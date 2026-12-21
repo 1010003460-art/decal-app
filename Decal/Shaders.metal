@@ -112,7 +112,8 @@ fragment float4 fs_main(VOut in [[stage_in]],
     base *= 1.0 - u.contact * ring * occ;   // 被前景挡住的地方不该有接触阴影
 
     // ---- 贴花 + 表面融合 ----
-    float4 dt = dtex.sample(smp, clamp(n * 0.5 + 0.5, 0.0, 1.0));
+    // 贴花必须 mipmap（否则缩小 5~9 倍欠采样出锯齿）；负 bias 拉回半级，避免纯 trilinear 发软
+    float4 dt = dtex.sample(smp, clamp(n * 0.5 + 0.5, 0.0, 1.0), bias(-1.2));
     // CoreGraphics 解码出来的位图是预乘 alpha 的，还原成直通再算
     if (dt.a > 0.002) dt.rgb /= dt.a;
 

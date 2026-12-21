@@ -263,6 +263,31 @@ class DecalRenderer(
         )
     }
 
+    /**
+     * 贴花纹理上传：必须带 mipmap。
+     * 贴花图通常 1024px 宽，贴到图上只有 150~200px（缩 5~6 倍）；无 mipmap 时
+     * texture() 只做 2×2 双线性，欠采样 → 字形边缘重锯齿/断线。GLES 3.0 支持 NPOT mipmap。
+     * 有各向异性过滤就开到 8×（斜贴的墙面更稳），不支持则跳过。
+     */
+    private fun uploadDecal(d: ImgData) {
+        uploadRgba(decalTex, d)   // 内部已绑定 decalTex
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR_MIPMAP_LINEAR
+        )
+        val ext = GLES20.glGetString(GLES20.GL_EXTENSIONS) ?: ""
+        var aniso = 1f
+        if (ext.contains("GL_EXT_texture_filter_anisotropic")) {
+            val maxA = FloatArray(1)
+            GLES20.glGetFloatv(0x84FF, maxA, 0)   // GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+            aniso = minOf(8f, maxA[0]).coerceAtLeast(1f)
+            GLES20.glTexParameterf(GLES20.GL_TEXTURE_2D, 0x84FE, aniso)
+        }
+        GLES30.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+        android.util.Log.i("Decal", "uploadDecal ${d.w}x${d.h} mipmap=on aniso=$aniso err=${GLES20.glGetError()}")
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
     private fun uploadWarp(lut: FloatArray) {
         val fb = ByteBuffer.allocateDirect(33 * 16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         fb.put(lut).position(0)
@@ -296,7 +321,7 @@ class DecalRenderer(
         }
         val d = decalData
         if (d != null && d !== uploadedDecal) {
-            uploadRgba(decalTex, d)
+            uploadDecal(d)
             uploadedDecal = d
         }
         val l = lightData

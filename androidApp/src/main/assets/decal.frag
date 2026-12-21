@@ -131,7 +131,10 @@ void main() {
     base *= 1.0 - uContact * ring * occ;
 
     // ---- 贴花 + 表面融合 ----
-    vec4 dt = texture(uDecal, clamp(n * 0.5 + 0.5, 0.0, 1.0));
+    // mipmap 必开（否则缩小 5~9 倍欠采样出锯齿），但纯 trilinear 的 LOD 偏保守：
+    // 贴花常斜贴，u/v 压缩不等比 + 模拟器无各向异性过滤时按最压缩轴选级 → 字边发软。
+    // 负 bias 拉回半级偏向细一级（真机另有 8× 各向异性兜底）。
+    vec4 dt = texture(uDecal, clamp(n * 0.5 + 0.5, 0.0, 1.0), -1.2);
     if (dt.a > 0.002) dt.rgb /= dt.a;      // 预乘 alpha → 直通
 
     float a = dt.a * cov;
