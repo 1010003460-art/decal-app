@@ -377,7 +377,7 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(10f) }
         )
         row2.addView(
-            buildSlider("接触阴影", 100, 50, { p -> model.setContact(p / 100.0) }) { b, l ->
+            buildSlider("接触阴影", 100, 0, { p -> model.setContact(p / 100.0) }) { b, l ->
                 sbContact = b; tvContact = l
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

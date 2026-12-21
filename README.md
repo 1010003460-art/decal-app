@@ -79,9 +79,11 @@ shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM �
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
   Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16）
   LightField.kt       32px 低频亮度场 + 3×3 模糊 + anchor
-  commonTest/         HomographyTest / WarpTest / LightFieldTest（12 条，`./gradlew :shared:jvmTest`）
+  Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
+  FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）
+  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest（16 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
-  java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致）+ 4096 离屏导出
+  java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
   java/…/DecalState.kt      跨线程状态（@Volatile）
   java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
@@ -109,7 +111,9 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
 | 弧长扭曲视觉 | `test/warp_lut.py`（Python 参照实现，出对照图） | 白墙 1.000（不扭）/ 瓶身 0.672 / 面颊 0.791 |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
-| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条） | 12/12 通过，与 Swift / Python 版同口径 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条 + FoldTest 4 条） | 16/16 通过，与 Swift / Python 版同口径 |
+| Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
+| Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
 | Android 渲染链路 | `decal_test` 模拟器（android-35 x86_64，swiftshader）真机探针 + 导出像素采样 | 底图左红右蓝、顶白条、贴花融合与透明洞全部正确 |
 | Android 深度推理 | 同一模拟器（CPU 4 线程，LiteRT 1.4.2） | 模型加载 27.7MB 入 `filesDir`；bottle.png 推理 **2464ms**（模拟器软件 CPU），输出 686×518，值域 0.254..7.282 |
 | Android 深度预览 | 点「深度」chip（真实 adb 触摸；`--ez probe_depth true` 同效） | 瓶亮/桌渐变/背景暗；再点一次退回正常照片 + 贴花 |
@@ -133,6 +137,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |
 | **深度模型口径与 iOS 不同** | Android 用 LiteRT 版 `depth_anything_v2_small_wi8_afp32.tflite`（Apache-2.0，27.7MB，输入 686×518，输出相对深度实测 0.25~7.3 而非 0..1）；Warp 只看残差/跨度，不受量纲影响 |
+| **自动折角只支持一条纵向折线** | 折线须穿过贴花框的上下两条边（横折/切角不折，按单平面处理）；两侧透视由深度平面决定（`f=0.8×宽` 是经验内参），两平面法线会朝吸附线「一致化」7~8° 以保证折痕处纹理不撕裂；折角模式下贴花 uv 框由平面决定（不再等于用户框四角，拖动手柄走 `FoldGeom.uvToImage`）；`FoldDetect` 目前只有 Kotlin（Android）版，iOS `Shaders.metal`/`Editor.swift` 尚未同步 |
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
