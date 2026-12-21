@@ -215,6 +215,7 @@ class MainActivity : ComponentActivity() {
         } else if (s.hasPhoto) {
             hintView.text = when {
                 s.mode == Tool.DECAL -> "拖贴花挪位置 · 四个角点也随时能拖"
+                s.autoFitted && s.fold != null -> "已按画面折角自动贴合 · 拖角点可微调"
                 s.autoFitted -> "已按画面透视自动贴合 · 拖角点可微调"
                 else -> "四个角在画面边缘，先拖到你要贴的那个平面上"
             }
