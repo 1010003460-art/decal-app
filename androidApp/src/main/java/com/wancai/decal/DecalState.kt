@@ -34,6 +34,8 @@ class DecalState {
     @Volatile var hInv: Mat3? = null
     /** 自动识别出的折角几何（null = 单平面）。只影响渲染与命中映射，四角/中心仍用原贴花框。 */
     @Volatile var fold: FoldGeom? = null
+    /** 四角框来自「按画面 3D 透视自动贴合」（PlaneFit），只用于提示文案。 */
+    @Volatile var autoFitted = false
     @Volatile var jacU = 1.0
     @Volatile var jacV = 1.0
     @Volatile var halfW = 0.30

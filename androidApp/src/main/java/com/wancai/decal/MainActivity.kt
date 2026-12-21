@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -50,6 +51,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var glView: GLSurfaceView
     private lateinit var overlay: OverlayView
     private lateinit var emptyView: View
+    private lateinit var loadingView: View
+    private lateinit var tvLoading: TextView
+    private lateinit var pbLoading: ProgressBar
     private lateinit var controlBar: View
     private lateinit var hintView: TextView
 
@@ -79,6 +83,8 @@ class MainActivity : ComponentActivity() {
     private var pendingCorners: String? = null
     /** 探针：把深度模型原始输出落盘（files/depth_dump.bin），给离线折角识别原型用。 */
     private var pendingDumpDepth = false
+    /** 探针：首图就绪后再换贴图（loadDecal 现在有 busy 守卫，不能和载图同时抢跑）。 */
+    private var pendingProbeDecal: String? = null
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -133,6 +139,15 @@ class MainActivity : ComponentActivity() {
         emptyView = buildEmpty()
         stage.addView(emptyView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+        // 载图进度（相册/拍照/换贴图）：盖在空态与画布之上，加载期间显示阶段 + 百分比
+        loadingView = buildLoading()
+        stage.addView(
+            loadingView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
         root.addView(stage, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         controlBar = buildControlBar()
@@ -172,7 +187,7 @@ class MainActivity : ComponentActivity() {
                 pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
                 model.setPhotoFromFile(path)
             }
-            intent.getStringExtra("probe_decal")?.let { path -> model.setDecalFromFile(path) }
+            intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
         }
 
         syncUI()
@@ -198,13 +213,21 @@ class MainActivity : ComponentActivity() {
         if (err != null) {
             hintView.text = err
         } else if (s.hasPhoto) {
-            hintView.text = if (s.mode == Tool.DECAL) {
-                "拖贴花挪位置 · 四个角点也随时能拖"
-            } else {
-                "四个角在画面边缘，先拖到你要贴的那个平面上"
+            hintView.text = when {
+                s.mode == Tool.DECAL -> "拖贴花挪位置 · 四个角点也随时能拖"
+                s.autoFitted -> "已按画面透视自动贴合 · 拖角点可微调"
+                else -> "四个角在画面边缘，先拖到你要贴的那个平面上"
             }
         } else {
             hintView.text = ""
+        }
+
+        if (model.busy && model.progressLabel.isNotEmpty()) {
+            loadingView.visibility = View.VISIBLE
+            tvLoading.text = "${model.progressLabel} ${model.progress}%"
+            pbLoading.progress = model.progress
+        } else {
+            loadingView.visibility = View.GONE
         }
 
         controlBar.visibility = if (s.hasPhoto) View.VISIBLE else View.GONE
@@ -227,6 +250,12 @@ class MainActivity : ComponentActivity() {
         if (pendingOcclProbe && !model.busy) {
             pendingOcclProbe = false
             model.setProbeOcclusion()
+        }
+        pendingProbeDecal?.let { path ->
+            if (!model.busy) {
+                pendingProbeDecal = null
+                model.setDecalFromFile(path)
+            }
         }
         if (pendingOcclOn && !model.busy) {
             pendingOcclOn = false
@@ -281,6 +310,41 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------------------------------------------------------------- 空态
+
+    private fun buildLoading(): View {
+        // 整块遮罩（挡点击 + 压暗底下的空态文案，免得文字透出来跟进度条叠在一起）
+        val scrim = FrameLayout(this).apply {
+            background = android.graphics.drawable.ColorDrawable(0x99000000.toInt())
+            isClickable = true
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = roundRect(0xFF1B1E23.toInt(), C_LINE, 12f)
+            setPadding(dp(20f), dp(16f), dp(20f), dp(16f))
+        }
+        tvLoading = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        }
+        box.addView(tvLoading)
+        pbLoading = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(C_ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(C_LINE)
+        }
+        box.addView(pbLoading, LinearLayout.LayoutParams(dp(200f), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10f)
+        })
+        scrim.addView(
+            box,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+            )
+        )
+        return scrim
+    }
 
     private fun buildEmpty(): View {
         val box = LinearLayout(this).apply {

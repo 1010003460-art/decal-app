@@ -75,3 +75,7 @@ test/fold_proto/*.json
 
 # Python cache
 test/fold_proto/__pycache__/
+
+# 直线门禁原型产物（MoGe 点云转储 / 叠图 / 报告，体积大；脚本保留可复现）
+test/moge_probe/
+test/line_gate/

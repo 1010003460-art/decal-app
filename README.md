@@ -81,7 +81,8 @@ shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM �
   LightField.kt       32px 低频亮度场 + 3×3 模糊 + anchor
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）
-  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest（16 条，`./gradlew :shared:jvmTest`）
+  PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
+  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest / PlaneFitTest（22 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
@@ -124,6 +125,8 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | Android 贴花采样（mipmap + LOD bias） | 模拟器 building.png 折角导出 + bottle.png 回归；日志 `uploadDecal 1024x340 mipmap=on aniso=… err=0` | 1024×340 贴花缩到 ~175px 框：无 mipmap 时字形呈虚线锯齿，加三线性 mipmap 后边缘平滑连续（模拟器 SwiftShader 无各向异性 aniso=1.0，真机支持则 8×）；纯三线性在缩 6~9 倍时发软，采样加负 bias −1.2（`texture(uDecal, uv, -1.2)` / Metal `bias(-1.2)`）拉回清晰度：边缘梯度 p99.9 71→82（导出 building）、75→85（bottle），无锯齿回潮；对比 `test/android_probe/mipmap_before_after.png`、`bias_cmp_3panel.png`、`bottle_bias_cmp_4x.png`；bottle 判折拒绝、warp slope 0.567 不变 |
 | Android 遮挡（shader 路径） | `--ez probe_occl true` 合成 mask（左半黑/右半白）+ 导出像素采样 | 贴花橙色像素左半 **0** 个（未开 30110），边界正好落在中线，右半保留 |
 | Android 遮挡（真模型） | `--ez probe_occl_on true`（MediaPipe DeepLab-V3，512 长边） | face.png fgPct 67.4% → 脸部贴花完全挡住，只露两侧背景上的端头；bottle.png fgPct 18.9% → 瓶身当 'bottle' 前景挡住（见边界） |
+| Android 自动透视贴合（PlaneFit） | `./gradlew :shared:jvmTest`（PlaneFitTest 6 条）+ 模拟器 wall_crop/bottle/building 真实深度 dump 与探针 | 判据：内点覆盖 cov≥0.45、中心窗口中心In≥0.45 且中心像素残差 ≤ max(3%跨度, 10%平面深度)、残差 rms≤0.05、倾角 2°~60°、画面四角无地平线，且必须有折角（折角优先）。wall_crop（360×290 玻璃幕墙斜拍）`auto plane ok tilt=27.3 cov=0.49 centerIn=0.51 rms=0.015` → quad=[(68.5,75),(302.4,88.2),(349.2,237.8),(56.6,266)] 贴花按透视梯形贴合；bottle 中心是瓶身前景 → `reject center-off-plane (centerIn=0.00 cRes=4.07 vs cTol=0.127)`、building 多平面 → `reject too-oblique (69.6°)`，均退回整图框不误贴；RANSAC 迭代在 ≤16k 抽样点上算（真机 ~几十 ms），内点/重拟合仍用全量 |
+| Android 载图进度条 | 模拟器探针截图 `test/android_probe/progwall_*.png`（2s 间隔抓） | 相册/拍照/换贴图统一：全屏半透明遮罩 + 居中卡片（文案 + 百分比 + 水平进度条）。阶段：读取照片 5% → 分析光照 15% → 识别前景 30% → 估算深度 55% → 匹配画面透视 82% → 准备画布 96%；换贴图 20% → 70%；结束/失败清零；导出保存不显示。遮罩挡点击并压暗底下的空态文案（`progwall_5.png` 82% 截图；换贴图后自定义 MAX 贴图按透视贴合） |
 
 Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~3.4s、遮挡 infer 1.46~1.7s
 （软件 CPU，真机应低一个量级）；导出 JPEG 在相册 `Pictures/Decal/`。
@@ -142,6 +145,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |
 | **深度模型口径与 iOS 不同** | Android 用 LiteRT 版 `depth_anything_v2_small_wi8_afp32.tflite`（Apache-2.0，27.7MB，输入 686×518，输出相对深度实测 0.25~7.3 而非 0..1）；Warp 只看残差/跨度，不受量纲影响 |
 | **自动折角只支持一条纵向折线** | 折线须穿过贴花框的上下两条边（横折/切角不折，按单平面处理）；两侧透视由深度平面决定（`f=0.8×宽` 是经验内参），两平面法线会朝吸附线「一致化」7~8° 以保证折痕处纹理不撕裂；折角模式下贴花不再画四角虚线框（折弯后四角直线框跟不上），拖动/命中按 uv 空间判定（整张 uv 矩形都在命中范围内）；`FoldDetect` 目前只有 Kotlin（Android）版，iOS `Shaders.metal`/`Editor.swift` 尚未同步 |
+| **自动透视贴合只认单主平面** | 多平面场景（建筑、街景）、中心被前景挡住（瓶子/人脸/灯柱）、曲面（圆柱/球面）都会拒绝并退回整图默认框（用户自己拖角）；只处理平面倾斜 2°~60°（正对画面不扭、掠射地平线进画面不贴）；`PlaneFit` 目前只有 Kotlin（Android）版，iOS 的自动框仍是 Vision `VNDetectRectanglesRequest` 找矩形（找不到就默认框），**iOS 尚无深度版自动透视**；Android 载图进度条 iOS 尚未同步（iOS 只有 busy `…`） |
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
@@ -172,7 +176,7 @@ push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
 
 ```bash
 bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校验）
-./gradlew :shared:jvmTest                 # 共享数学 12 条
+./gradlew :shared:jvmTest                 # 共享数学 22 条
 ./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```
@@ -192,6 +196,9 @@ adb shell am start -n com.wancai.decal/.MainActivity \
 再换一张图（换图保留模式，贴花仍可拖动）。
 角点探针：`--es probe_corners "x1,y1,x2,y2,x3,y3,x4,y4"` 直接给四个图像像素角点（左上→逆时针），
 用来在固定位置看透视/曲面效果。
+深度落盘探针：`--ez probe_dump_depth true` 把深度模型原始输出写到 `files/depth_dump.bin`
+（`adb exec-out run-as com.wancai.decal cat files/depth_dump.bin > x.bin`，必须用 exec-out，
+普通 shell 重定向在 Windows 上会按文本模式把 0x0A 改成 0D 0A 损坏二进制）。
 
 ## 许可提醒
 
