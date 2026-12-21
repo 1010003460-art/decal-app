@@ -19,6 +19,7 @@ import android.provider.MediaStore
 import com.wancai.decal.shared.DepthData
 import com.wancai.decal.shared.FoldDetect
 import com.wancai.decal.shared.FoldGeom
+import com.wancai.decal.shared.FoldVp
 import com.wancai.decal.shared.GrayImage
 import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.LightField
@@ -83,11 +84,14 @@ class DecalModel(
 
     /** 上次折角检出用的折线与两平面；拖框时沿用它们按新框重算映射，避免中途退回单应平面跳一下。 */
     private var foldPlanes: FoldPlanes? = null
-    private class FoldPlanes(val seg: List<Pt>, val c1: DoubleArray, val c2: DoubleArray)
+    private class FoldPlanes(val seg: List<Pt>, val c1: DoubleArray, val c2: DoubleArray, val vp: FoldVp? = null)
     private class FoldRun(val geom: FoldGeom?, val planes: FoldPlanes?)
 
-    /** 当前照片自动透视贴合出的四角框（PlaneFit 命中时非空；重置时恢复它）。 */
+    /** 当前照片自动透视贴合出的四角框（PlaneFit / 自动折角命中时非空；重置时恢复它）。 */
     private var autoCorners: List<Pt>? = null
+
+    /** 自动折角那一次的结果（折角几何 + 折线/两平面），reset 时连贴花一起恢复。 */
+    private var autoFold: FoldRun? = null
 
     /** 深度模型（首次选图时在后台线程懒加载，避免拖慢启动）。 */
     private val depthModel by lazy { DepthModel(app) }
@@ -243,12 +247,12 @@ class DecalModel(
         val geom = det?.let {
             FoldGeom.split(
                 corners, listOf(it.snapped.first, it.snapped.second),
-                it.c1, it.c2, w, h,
+                it.c1, it.c2, w, h, vp = it.vp,
             )
         }
         android.util.Log.i("Decal", "fold detect ${r.message} accepted=${geom != null}")
         val planes = if (geom != null && det != null) {
-            FoldPlanes(listOf(det.snapped.first, det.snapped.second), det.c1, det.c2)
+            FoldPlanes(listOf(det.snapped.first, det.snapped.second), det.c1, det.c2, det.vp)
         } else null
         return FoldRun(geom, planes)
     }
@@ -278,6 +282,23 @@ class DecalModel(
     fun reset() {
         val s = state
         if (!s.hasPhoto) return
+        val af = autoFold
+        if (af?.geom != null && autoCorners != null) {
+            // 本图自动贴合命中的是折角：四角、双单应、折线/两平面一起恢复
+            s.corners = autoCorners!!
+            s.fold = af.geom
+            foldPlanes = af.planes
+            s.autoFitted = true
+            s.center = Pt(0.5, 0.5)
+            s.hu = 0.30
+            s.rot = 0.0
+            foldGen++
+            rebuild()
+            rebuildWarp()
+            onUI?.invoke()
+            toast("已重置")
+            return
+        }
         // 复位回「本图自动贴合」的结果：有自动透视框就回它，没有就回整图默认框
         val auto = if (foldPlanes == null) autoCorners else null
         s.corners = auto ?: defaultCorners(s.imgW, s.imgH)
@@ -383,19 +404,51 @@ class DecalModel(
             )
             stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
-            val foldRun = detectFoldAt(defaultQuad, depth, grayImg, w.toDouble(), h.toDouble())
-            // 没有折角时尝试「按画面 3D 透视自动贴合」：把四角框摆成主平面的透视梯形
-            val autoQuad = if (foldRun.geom == null && depth != null) {
-                val pa = PlaneFit.detect(depth, w.toDouble(), h.toDouble(), defaultQuad)
+            val aw = w.toDouble()
+            val ah = h.toDouble()
+            var foldRun = FoldRun(null, null)
+            var autoQuad: List<Pt>? = null
+            if (depth != null && grayImg != null) {
+                // 判断链：先判折角（整图自动找真折角 → FoldGeom 双单应），没有折角再走单平面透视贴合
+                val tF = SystemClock.uptimeMillis()
+                val fa = FoldDetect.auto(depth, grayImg, aw, ah)
+                val det = fa.detection
+                val geom = det?.let {
+                    FoldGeom.split(
+                        it.quad, listOf(it.snapped.first, it.snapped.second),
+                        it.c1, it.c2, aw, ah, vp = it.vp,
+                    )
+                }
                 android.util.Log.i(
                     "Decal",
-                    "auto plane ${if (pa.fit != null) "ok" else "reject"} ${pa.message}" +
-                        (pa.fit?.quad?.joinToString(";", prefix = " quad=[", postfix = "]") {
-                            "%.1f,%.1f".format(it.x, it.y)
+                    "auto fold ${if (geom != null) "ok" else "reject"} ${fa.message} ${SystemClock.uptimeMillis() - tF}ms" +
+                        (det?.let {
+                            " quad=[%s] seg=[%.1f,%.1f;%.1f,%.1f]".format(
+                                it.quad.joinToString(";") { p -> "%.1f,%.1f".format(p.x, p.y) },
+                                it.snapped.first.x, it.snapped.first.y,
+                                it.snapped.second.x, it.snapped.second.y,
+                            )
                         } ?: "")
                 )
-                pa.fit?.quad
-            } else null
+                if (geom != null && det != null) {
+                    foldRun = FoldRun(
+                        geom,
+                        FoldPlanes(listOf(det.snapped.first, det.snapped.second), det.c1, det.c2, det.vp),
+                    )
+                    autoQuad = det.quad
+                } else {
+                    val tP = SystemClock.uptimeMillis()
+                    val pa = PlaneFit.detect(depth, aw, ah, defaultQuad)
+                    android.util.Log.i(
+                        "Decal",
+                        "auto plane ${if (pa.fit != null) "ok" else "reject"} ${pa.message} ${SystemClock.uptimeMillis() - tP}ms" +
+                            (pa.fit?.quad?.joinToString(";", prefix = " quad=[", postfix = "]") {
+                                "%.1f,%.1f".format(it.x, it.y)
+                            } ?: "")
+                    )
+                    autoQuad = pa.fit?.quad
+                }
+            }
             stage("正在准备画布…", 96)
             bmp.recycle()
             main.post {
@@ -419,6 +472,7 @@ class DecalModel(
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes
         autoCorners = autoQuad
+        autoFold = if (foldRun.geom != null && autoQuad != null) foldRun else null
         s.autoFitted = autoQuad != null
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
@@ -672,7 +726,7 @@ class DecalModel(
             s.corners = trial
             // 有已检出的折角时沿用它的折线与两平面，按新框同步重算映射 → 拖动中贴花连续折弯，
             // 不用先退回单应平面、松手再等异步识别（那会「一拖就变形跳一下」）。
-            val f = foldPlanes?.let { p -> FoldGeom.split(trial, p.seg, p.c1, p.c2, s.imgW, s.imgH) }
+            val f = foldPlanes?.let { p -> FoldGeom.split(trial, p.seg, p.c1, p.c2, s.imgW, s.imgH, vp = p.vp) }
             s.fold = f
             renderer.foldData = f?.shaderData()
             foldGen++

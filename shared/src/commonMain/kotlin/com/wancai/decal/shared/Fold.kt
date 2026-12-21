@@ -93,6 +93,14 @@ object QuadGeom {
     }
 }
 
+/** 图像线族整流信息：sideRight=true 表示右侧是「图像法线侧」（凸出体）。qv/qh 为竖向/横向消失点的相机系方向。 */
+class FoldVp(
+    val sideRight: Boolean,
+    val nImg: DoubleArray,
+    val qv: DoubleArray,
+    val qh: DoubleArray,
+)
+
 /**
  * 折角几何（平面驱动）：深度图给出左右墙面各自平面（z = c0*u + c1*v + c2），
  * 把吸附后的折线当作两平面的交线，按真实平面法线算出左右各一套「图像像素 ↔ 贴花 uv」单应。
@@ -161,9 +169,11 @@ class FoldGeom(
             cLeft: DoubleArray, cRight: DoubleArray,
             imgW: Double, imgH: Double,
             focalRatio: Double = FOCAL_RATIO,
+            vp: FoldVp? = null,
         ): FoldGeom? {
             if (corners.size != 4 || seg.size != 2) return null
             if (cLeft.size < 3 || cRight.size < 3 || imgW <= 0 || imgH <= 0) return null
+            if (vp != null) return splitVp(corners, seg, cLeft, cRight, imgW, imgH, focalRatio, vp)
             val line = QuadGeom.lineThrough(seg[0], seg[1]) ?: return null
             val top = QuadGeom.lineSegment(line, corners[0], corners[1]) ?: return null
             val bot = QuadGeom.lineSegment(line, corners[3], corners[2]) ?: return null
@@ -291,6 +301,156 @@ class FoldGeom(
             if (plUV.x > u0 || prUV.x <= u0) return null
             return g
         }
+
+        /**
+         * 视觉折角（凸出体两侧深度近似同一平面时）：图像法线侧用自己两族消失点整流，另一侧沿用深度平面
+         * 并对齐到同一条三维折线（方向 qv，过折线上的同一个锚点 X0）——折线上两侧 v 沿同一条三维直线做
+         * 同一仿射归一（A→0, B→1），因此跨折痕连续。
+         *   折线 = 吸附线中点 → qv 的像点（过竖向消失点，图像侧的 u/v 两族才能同时成立）
+         *   图像侧：u=u0+α·(lq·q)/(n·q)；v=(e·q)/(n·q)，e 满足 e⊥qh、e·A=0、e·B=n·B ⇒ v=const 线全过 qh
+         *   深度侧：nD ⟂ qv（掰到含三维折线方向）；u 用 lq·q/(nD·q)；v 沿 dD = nD×lq（∦ qv）
+         */
+        private fun splitVp(
+            corners: List<Pt>, seg: List<Pt>, cLeft: DoubleArray, cRight: DoubleArray,
+            imgW: Double, imgH: Double, focalRatio: Double, vp: FoldVp,
+        ): FoldGeom? {
+            val f = focalRatio * imgW
+            val cx = imgW * 0.5
+            val cy = imgH * 0.5
+            val qv = vp.qv
+            val qh = vp.qh
+            if (qv.size < 3 || qh.size < 3 || abs(qv[2]) < 1e-9) return null
+            val vpPix = Pt(cx + f * qv[0] / qv[2], cy + f * qv[1] / qv[2])
+            val mid0 = Pt(0.5 * (seg[0].x + seg[1].x), 0.5 * (seg[0].y + seg[1].y))
+            val line = QuadGeom.lineThrough(mid0, vpPix) ?: return null
+            val top = QuadGeom.lineSegment(line, corners[0], corners[1]) ?: return null
+            val bot = QuadGeom.lineSegment(line, corners[3], corners[2]) ?: return null
+            val uTop = QuadGeom.fractionOn(top, corners[0], corners[1]) ?: return null
+            val uBot = QuadGeom.fractionOn(bot, corners[3], corners[2]) ?: return null
+            if (uTop !in 0.02..0.98 || uBot !in 0.02..0.98) return null
+            val u0 = 0.5 * (uTop + uBot)
+            val lq = doubleArrayOf(line.a * f, line.b * f, line.c + line.a * cx + line.b * cy)
+            val rl = rowPix(lq, cx, cy, f)
+
+            val nDepth0 = normalRow(if (vp.sideRight) cLeft else cRight, f, imgW, imgH) ?: return null
+            val nI0raw = vp.nImg.copyOf()
+            if (nI0raw[2] < 0) { nI0raw[0] = -nI0raw[0]; nI0raw[1] = -nI0raw[1]; nI0raw[2] = -nI0raw[2] }
+            val nI0 = unit(nI0raw)
+            val dd = dot(nDepth0, qv)
+            val nD1raw = doubleArrayOf(
+                nDepth0[0] - dd * qv[0], nDepth0[1] - dd * qv[1], nDepth0[2] - dd * qv[2],
+            )
+            if (len(nD1raw) < 1e-6) return null
+            val nD1 = unit(nD1raw)
+
+            val mid = Pt(0.5 * (top.x + bot.x), 0.5 * (top.y + bot.y))
+            val qM = qPix(mid, cx, cy, f)
+            val nqMD = dot(nD1, qM)
+            val nqMI = dot(nI0, qM)
+            if (abs(nqMD) < 1e-9 || abs(nqMI) < 1e-9) return null
+            val X0 = doubleArrayOf(
+                0.5 * (qM[0] / nqMD + qM[0] / nqMI),
+                0.5 * (qM[1] / nqMD + qM[1] / nqMI),
+                0.5 * (qM[2] / nqMD + qM[2] / nqMI),
+            )
+            val ckD = dot(nD1, X0)
+            val ckI = dot(nI0, X0)
+            if (abs(ckD) < 1e-9 || abs(ckI) < 1e-9) return null
+            val nD = scaleRow(nD1, 1.0 / ckD)
+            val nI = scaleRow(nI0, 1.0 / ckI)
+            val qA = qPix(top, cx, cy, f)
+            val qB = qPix(bot, cx, cy, f)
+
+            // 图像侧 v 的分子 e：e·qh=0，e·A=0，e·B=nI·B
+            val e = solve3(
+                qh[0], qh[1], qh[2],
+                qA[0], qA[1], qA[2],
+                qB[0], qB[1], qB[2],
+                0.0, 0.0, dot(nI, qB),
+            ) ?: return null
+            val h3I = rowPix(nI, cx, cy, f)
+            val h2I = rowPix(e, cx, cy, f)
+
+            // 深度侧：dD = nD×lq（与 qv 同向），v 沿它归一
+            val dDraw = cross(nD, lq)
+            val dDlen = len(dDraw)
+            if (dDlen < 1e-9) return null
+            val dD = scaleRow(dDraw, 1.0 / dDlen)
+            val nqAD = dot(nD, qA)
+            val nqBD = dot(nD, qB)
+            if (abs(nqAD) < 1e-9 || abs(nqBD) < 1e-9) return null
+            val tAD = dot(dD, qA) / nqAD
+            val tBD = dot(dD, qB) / nqBD
+            if (abs(tBD - tAD) < 1e-9) return null
+            val h3D = rowPix(nD, cx, cy, f)
+            val h2D = scaleRow(subRows(rowPix(dD, cx, cy, f), scaleRow(h3D, tAD)), 1.0 / (tBD - tAD))
+
+            val PL = Pt(0.5 * (corners[0].x + corners[3].x), 0.5 * (corners[0].y + corners[3].y))
+            val PR = Pt(0.5 * (corners[1].x + corners[2].x), 0.5 * (corners[1].y + corners[2].y))
+            val qRefD = qPix(if (vp.sideRight) PL else PR, cx, cy, f)
+            val qRefI = qPix(if (vp.sideRight) PR else PL, cx, cy, f)
+            val nqRefD = dot(nD, qRefD)
+            val nqRefI = dot(nI, qRefI)
+            if (abs(nqRefD) < 1e-9 || abs(nqRefI) < 1e-9) return null
+            val SD = dot(lq, qRefD) / nqRefD
+            val SI = dot(lq, qRefI) / nqRefI
+            if (abs(SD) < 1e-9 || abs(SI) < 1e-9 || SD * SI >= 0) return null
+            val aUD: Double
+            val aUI: Double
+            if (vp.sideRight) {
+                aUD = -u0 / SD; aUI = (1.0 - u0) / SI
+            } else {
+                aUI = -u0 / SI; aUD = (1.0 - u0) / SD
+            }
+            val h1D = addRows(scaleRow(h3D, u0), scaleRow(rl, aUD))
+            val h1I = addRows(scaleRow(h3I, u0), scaleRow(rl, aUI))
+            val HD = matFromRows(h1D, h2D, h3D)
+            val HI = matFromRows(h1I, h2I, h3I)
+            val HL = if (vp.sideRight) HD else HI
+            val HR = if (vp.sideRight) HI else HD
+            val left = HL.inverse ?: return null
+            val right = HR.inverse ?: return null
+            val g = FoldGeom(u0, left, right, HL, HR, top, bot)
+
+            // 折线上两侧 uv 必须重合且 u==u0（推导上恒等，这里防退化/噪声）
+            val ul = HL.map(mid) ?: return null
+            val ur = HR.map(mid) ?: return null
+            if (abs(ul.x - ur.x) > 1e-3 || abs(ul.y - ur.y) > 1e-3) return null
+            if (abs(ul.x - u0) > 1e-3) return null
+            val plUV = g.imageToUv(PL) ?: return null
+            val prUV = g.imageToUv(PR) ?: return null
+            if (plUV.x > u0 || prUV.x <= u0) return null
+            return g
+        }
+
+        private fun unit(v: DoubleArray): DoubleArray {
+            val l = len(v)
+            return if (l < 1e-12) doubleArrayOf(0.0, 0.0, 1.0) else scaleRow(v, 1.0 / l)
+        }
+
+        /** 3×3 线性方程组（行主序 + 右端），克莱姆法则；退化返回 null。 */
+        private fun solve3(
+            a00: Double, a01: Double, a02: Double,
+            a10: Double, a11: Double, a12: Double,
+            a20: Double, a21: Double, a22: Double,
+            r0: Double, r1: Double, r2: Double,
+        ): DoubleArray? {
+            val d = det3(a00, a01, a02, a10, a11, a12, a20, a21, a22)
+            if (abs(d) < 1e-12) return null
+            return doubleArrayOf(
+                det3(r0, a01, a02, r1, a11, a12, r2, a21, a22) / d,
+                det3(a00, r0, a02, a10, r1, a12, a20, r2, a22) / d,
+                det3(a00, a01, r0, a10, a11, r1, a20, a21, r2) / d,
+            )
+        }
+
+        private fun det3(
+            a00: Double, a01: Double, a02: Double,
+            a10: Double, a11: Double, a12: Double,
+            a20: Double, a21: Double, a22: Double,
+        ): Double = a00 * (a11 * a22 - a12 * a21) -
+            a01 * (a10 * a22 - a12 * a20) +
+            a02 * (a10 * a21 - a11 * a20)
 
         private fun normalRow(c: DoubleArray, f: Double, w: Double, h: Double): DoubleArray? {
             val v = doubleArrayOf(c[0] * f / w, c[1] * f / h, c[2])

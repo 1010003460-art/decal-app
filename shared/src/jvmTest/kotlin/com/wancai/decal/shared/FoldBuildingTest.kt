@@ -104,4 +104,93 @@ class FoldBuildingTest {
 
         println("FoldBuildingTest ms=${System.currentTimeMillis() - t0} q1:${r1.message} q2:${r2.message} flat:${r3.message}")
     }
+
+    /** 整图自动判断链：building 自动找到白立方体竖棱（真折角），bottle 不误判。 */
+    @Test
+    fun autoFoldFindsCubeCrease() {
+        val bin = find("test/fold_proto/building.bin") ?: return
+        val png = find("test/building.png") ?: return
+        val depth = loadDepth(bin)
+        val gray = loadGray(png)
+        val W = gray.width.toDouble()
+        val H = gray.height.toDouble()
+        val t0 = System.currentTimeMillis()
+        val r = FoldDetect.auto(depth, gray, W, H)
+        val d = r.detection
+        println("auto building ms=${System.currentTimeMillis() - t0} msg=${r.message} quad=${d?.quad} seg=${d?.snapped}")
+        assertNotNull(d, "auto fold rejected: ${r.message}")
+        val geom = FoldGeom.split(d.quad, listOf(d.snapped.first, d.snapped.second), d.c1, d.c2, W, H)
+        assertNotNull(geom, "FoldGeom rejected auto quad ${d.quad}")
+        val l = QuadGeom.lineThrough(Pt(677.0, 176.0), Pt(743.0, 403.0))!!
+        val e1 = QuadGeom.distPointLine(d.snapped.first, l)
+        val e2 = QuadGeom.distPointLine(d.snapped.second, l)
+        assertTrue(e1 < 20.0 && e2 < 20.0, "snap not on cube crease: $e1,$e2 seg=${d.snapped}")
+        // 框中心应在竖棱中点附近（默认贴花居中断痕）
+        val cx = d.quad.sumOf { it.x } / 4
+        val cy = d.quad.sumOf { it.y } / 4
+        assertTrue(kotlin.math.abs(cx - 710.0) < 40.0 && kotlin.math.abs(cy - 337.0) < 40.0, "quad not centered on crease: ($cx,$cy)")
+
+        val bbin = find("test/fold_proto/bottle.bin")
+        val bpng = find("test/bottle.png")
+        if (bbin != null && bpng != null) {
+            val tb = System.currentTimeMillis()
+            val rb = FoldDetect.auto(loadDepth(bbin), loadGray(bpng), 476.0, 644.0)
+            println("auto bottle ms=${System.currentTimeMillis() - tb} msg=${rb.message} det=${rb.detection}")
+            assertNull(rb.detection, "bottle false fold: ${rb.message}")
+        }
+    }
+
+    /**
+     * 视觉折角（台阶式凸出体）：wall_crop 的白墙左竖边处深度二面角只有 ~5°，深度双平面认不出，
+     * 必须靠「强竖边 + 右侧竖缝/横缝消失点整流」走折角双单应；人脸/圆瓶无线族网格不能误判。
+     */
+    @Test
+    fun autoFoldFindsStepWallEdge() {
+        val bin = find("test/fold_proto/wall_crop.bin") ?: return
+        val png = find("test/wall_crop.png") ?: return
+        val depth = loadDepth(bin)
+        val gray = loadGray(png)
+        val W = gray.width.toDouble()
+        val H = gray.height.toDouble()
+        val t0 = System.currentTimeMillis()
+        val r = FoldDetect.auto(depth, gray, W, H)
+        val d = r.detection
+        println("auto wall_crop ms=${System.currentTimeMillis() - t0} msg=${r.message} seg=${d?.snapped}")
+        assertNotNull(d, "auto fold rejected: ${r.message}")
+        assertNotNull(d.vp, "visual fold must carry FoldVp: ${r.message}")
+        assertTrue(d.vp!!.sideRight, "white wall is the right side of the edge")
+        // 吸附线落在白墙左竖边 x = -0.0927*y + 228.71（±6px）
+        for (p in listOf(d.snapped.first, d.snapped.second)) {
+            val ex = -0.0927 * p.y + 228.71
+            assertTrue(kotlin.math.abs(p.x - ex) < 6.0, "snap not on wall edge: $p expect x=$ex")
+        }
+        val cx = d.quad.sumOf { it.x } / 4
+        assertTrue(kotlin.math.abs(cx - 209.5) < 10.0, "quad not centered on edge: $cx")
+        val geom = FoldGeom.split(d.quad, listOf(d.snapped.first, d.snapped.second), d.c1, d.c2, W, H, vp = d.vp)
+        assertNotNull(geom, "FoldGeom rejected step-wall quad ${d.quad}")
+        assertTrue(kotlin.math.abs(geom.u0 - 0.5) < 0.03, "u0=${geom.u0}")
+        // 折线上两侧 uv 重合且 u==u0
+        val mid = Pt(0.5 * (geom.top.x + geom.bottom.x), 0.5 * (geom.top.y + geom.bottom.y))
+        val ml = geom.leftInv.map(mid)!!
+        val mr = geom.rightInv.map(mid)!!
+        assertTrue(kotlin.math.abs(ml.x - mr.x) < 1e-4 && kotlin.math.abs(ml.y - mr.y) < 1e-4, "seam $ml vs $mr")
+        assertTrue(kotlin.math.abs(ml.x - geom.u0) < 1e-4, "seam u=${ml.x} u0=${geom.u0}")
+        // 贴花框四角往返：两侧中点 uv 必须落在各自一侧（左 <u0，右 >u0）
+        for (p in listOf(Pt(170.0, 200.0), Pt(250.0, 200.0), Pt(250.0, 250.0), Pt(170.0, 250.0))) {
+            val uv = geom.imageToUv(p)!!
+            assertTrue((p.x < 209.0) == (uv.x < geom.u0), "side mismatch $p -> $uv u0=${geom.u0}")
+            val back = geom.uvToImage(uv.x, uv.y)!!
+            assertTrue(kotlin.math.hypot(back.x - p.x, back.y - p.y) < 1e-6, "roundtrip $p -> $back")
+        }
+
+        // 人脸（竖图）没有完整的竖/横线族网格 → 不许触发视觉折角
+        val fbin = find("test/fold_proto/face.bin")
+        val fpng = find("test/face.png")
+        if (fbin != null && fpng != null) {
+            val fg = loadGray(fpng)
+            val rf = FoldDetect.auto(loadDepth(fbin), fg, fg.width.toDouble(), fg.height.toDouble())
+            println("auto face msg=${rf.message} det=${rf.detection}")
+            assertNull(rf.detection, "face false fold: ${rf.message}")
+        }
+    }
 }
