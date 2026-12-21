@@ -1,6 +1,22 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// 版本号由根目录 version.properties 统一维护（test/publish_update.py 每次发布自增 VERSION_CODE）。
+val versionProps = Properties().apply {
+    val f = rootProject.file("version.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val appVersionCode = versionProps.getProperty("VERSION_CODE", "1").trim().toInt()
+val appVersionName = versionProps.getProperty("VERSION_NAME", "1.0").trim()
+
+// 检查更新默认服务器地址：发布脚本把当前电脑局域网地址写进 dist/update_base.txt（dist 不入库）。
+val updateBaseUrl: String = run {
+    val f = rootProject.file("dist/update_base.txt")
+    if (f.exists()) f.readText().trim().trimEnd('/') + "/" else "http://127.0.0.1:8765/"
 }
 
 android {
@@ -11,8 +27,13 @@ android {
         applicationId = "com.wancai.decal"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "UPDATE_BASE_URL", "\"${updateBaseUrl.replace("\"", "\\\"")}\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

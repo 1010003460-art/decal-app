@@ -1,5 +1,8 @@
 package com.wancai.decal
 
+import android.app.AlertDialog
+import android.content.DialogInterface
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -8,9 +11,13 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -71,6 +78,12 @@ class MainActivity : ComponentActivity() {
     private var chipDepth: TextView? = null
     private var btnSave: TextView? = null
 
+    /** 检查更新/下载中，防重复点。 */
+    private var updateBusy = false
+    private var updateDownloading = false
+    /** 下载完但还没拿到「安装未知应用」权限：记住安装包，授权回来直接拉起安装器（不用重新下 100MB）。 */
+    private var pendingInstallApk: File? = null
+
     private var camUri: Uri? = null
     private var pendingAutoSave = false
     private var pendingDepth = false
@@ -95,6 +108,19 @@ class MainActivity : ComponentActivity() {
     private val takePicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val u = camUri
         if (ok && u != null) model.setPhotoFromUri(u)
+    }
+    /** 从「安装未知应用」授权页回来：拿到权限就直接装刚才下好的包，不用再下一次。 */
+    private val requestInstallPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val apk = pendingInstallApk
+        val can = packageManager.canRequestPackageInstalls()
+        Log.i("Decal", "update install permission result can=$can apk=${apk?.name}")
+        if (apk != null && can) {
+            pendingInstallApk = null
+            installApk(apk)
+        } else if (apk != null) {
+            pendingInstallApk = null
+            Toast.makeText(this, "未开启「允许来自此来源的应用」，安装已取消", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -188,6 +214,11 @@ class MainActivity : ComponentActivity() {
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
+            // 检查更新探针：--es probe_update_url http://10.0.2.2:8765/ --ez probe_update true
+            intent.getStringExtra("probe_update_url")?.let { u -> ApkUpdater.setBaseUrl(this, u) }
+            if (intent.getBooleanExtra("probe_update", false)) {
+                root.postDelayed({ checkUpdate() }, 400)
+            }
         }
 
         syncUI()
@@ -407,6 +438,18 @@ class MainActivity : ComponentActivity() {
         box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(16f)
         })
+        // 空态页也能检查更新：显示当前版本，点一下就走检查更新
+        box.addView(TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · 检查更新"
+            textSize = 12.5f
+            setTextColor(C_ACCENT)
+            gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            isClickable = true
+            setOnClickListener { checkUpdate() }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(12f)
+        })
         return box
     }
 
@@ -463,6 +506,7 @@ class MainActivity : ComponentActivity() {
             pickDecal.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }, chipParams())
         row3.addView(makeChip("重置") { model.reset() }, chipParams())
+        row3.addView(makeChip("更新") { checkUpdate() }, chipParams())
         bar.addView(row3)
 
         val row4 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -564,6 +608,182 @@ class MainActivity : ComponentActivity() {
         } catch (e: Exception) {
             Toast.makeText(this, "这台设备没有可用相机", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // ---------------------------------------------------------------- 检查更新
+
+    private fun checkUpdate() {
+        if (updateBusy) return
+        updateBusy = true
+        val base = ApkUpdater.baseUrl(this)
+        Log.i("Decal", "update check $base")
+        Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val info = try {
+                ApkUpdater.fetchManifest(base)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    updateBusy = false
+                    Log.w("Decal", "update check failed: ${e.message}")
+                    AlertDialog.Builder(this)
+                        .setTitle("检查更新失败")
+                        .setMessage("连不上更新服务器：\n$base\n${e.message ?: e.javaClass.simpleName}\n\n请确认手机和电脑连在同一个 Wi-Fi，且电脑上的更新服务在运行（发布脚本会自动启动）。")
+                        .setPositiveButton("确定", null)
+                        .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
+                        .show()
+                }
+                return@Thread
+            }
+            runOnUiThread {
+                updateBusy = false
+                Log.i("Decal", "update latest=${info.versionCode} current=${BuildConfig.VERSION_CODE} name=${info.versionName}")
+                if (info.versionCode > BuildConfig.VERSION_CODE) {
+                    val mb = if (info.size > 0) "%.1f MB".format(info.size / 1048576.0) else "未知"
+                    AlertDialog.Builder(this)
+                        .setTitle("发现新版本 v${info.versionName} · build ${info.versionCode}")
+                        .setMessage(
+                            "当前版本 v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}\n" +
+                                "安装包大小 $mb\n\n" +
+                                info.notes.ifBlank { "（无更新说明）" } +
+                                "\n\n更新服务器：$base"
+                        )
+                        .setPositiveButton("立即下载") { _, _ -> startUpdateDownload(info) }
+                        .setNegativeButton("稍后", null)
+                        .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
+                        .show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("已是最新版本")
+                        .setMessage("当前 v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}\n更新服务器：$base")
+                        .setPositiveButton("确定", null)
+                        .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun startUpdateDownload(info: UpdateInfo) {
+        if (updateDownloading) return
+        updateDownloading = true
+        val dest = File(cacheDir, "update.apk")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22f), dp(8f), dp(22f), dp(4f))
+        }
+        val tv = TextView(this).apply { text = "准备下载…"; textSize = 13f; setTextColor(C_DIM) }
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(C_ACCENT)
+            progressBackgroundTintList = ColorStateList.valueOf(C_LINE)
+        }
+        box.addView(tv)
+        box.addView(pb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10f)
+        })
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("正在下载更新 v${info.versionName} · build ${info.versionCode}")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("取消", null)
+            .create()
+        dlg.show()
+        var cancelled = false
+        dlg.getButton(DialogInterface.BUTTON_NEGATIVE)?.setOnClickListener {
+            cancelled = true
+            updateDownloading = false
+            dlg.dismiss()
+        }
+        Log.i("Decal", "update download ${info.apkUrl} -> ${dest.absolutePath}")
+        Thread {
+            try {
+                ApkUpdater.download(info, dest) { done, total ->
+                    if (cancelled) throw RuntimeException("已取消")
+                    val pct = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
+                    runOnUiThread {
+                        if (dlg.isShowing) {
+                            pb.progress = pct
+                            tv.text = if (total > 0) {
+                                "%.1f / %.1f MB · %d%%".format(done / 1048576.0, total / 1048576.0, pct)
+                            } else {
+                                "%.1f MB".format(done / 1048576.0)
+                            }
+                        }
+                    }
+                }
+                runOnUiThread {
+                    updateDownloading = false
+                    if (dlg.isShowing) dlg.dismiss()
+                    Log.i("Decal", "update download done ${dest.length()}B")
+                    installApk(dest)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    updateDownloading = false
+                    if (dlg.isShowing) dlg.dismiss()
+                    Log.w("Decal", "update download failed: ${e.message}")
+                    if (!cancelled) {
+                        AlertDialog.Builder(this)
+                            .setTitle("下载更新失败")
+                            .setMessage(e.message ?: e.javaClass.simpleName)
+                            .setPositiveButton("确定", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /** 拉起系统安装器；没给「安装未知应用」权限时先跳到授权页。 */
+    private fun installApk(apk: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = apk
+            Toast.makeText(this, "请打开「允许来自此来源的应用」，返回后会自动继续安装", Toast.LENGTH_LONG).show()
+            try {
+                requestInstallPermission.launch(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                )
+            } catch (e: Exception) {
+                Log.w("Decal", "open unknown-source settings failed: ${e.message}")
+                Toast.makeText(this, "打不开授权页，请到系统设置里允许本应用安装未知应用", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+            val it = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            Log.i("Decal", "update install $uri")
+            startActivity(it)
+        } catch (e: Exception) {
+            Log.w("Decal", "update install failed: ${e.message}")
+            Toast.makeText(this, "拉起安装器失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun editServerUrl() {
+        val et = EditText(this).apply {
+            setText(ApkUpdater.baseUrl(this@MainActivity))
+            hint = "http://192.168.1.10:8765/"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+        }
+        val box = FrameLayout(this).apply {
+            setPadding(dp(22f), dp(8f), dp(22f), 0)
+            addView(et)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("更新服务器地址")
+            .setView(box)
+            .setPositiveButton("保存并检查") { _, _ ->
+                val v = et.text.toString().trim()
+                if (v.isNotEmpty()) ApkUpdater.setBaseUrl(this, v)
+                checkUpdate()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     // ---------------------------------------------------------------- 小工具
