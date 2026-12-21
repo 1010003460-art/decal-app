@@ -71,6 +71,74 @@ def quad_robust(x, y, z, tau, rounds=8):
     c, r = fit_quad(x, y, z, m)
     return float(np.sqrt(np.mean(r[m] ** 2))), float(m.mean())
 
+def continuity_rel(D, W, H, quad, seg, c1, c2, delta=3.0):
+    dh, dw = D.shape
+    (x1, y1), (x2, y2) = seg
+    L = math.hypot(x2 - x1, y2 - y1)
+    if L < 1e-6:
+        return None
+    ex, ey = (x2 - x1) / L, (y2 - y1) / L
+    nx, ny = -ey, ex
+    s1 = c1[0] * nx / W + c1[1] * ny / H
+    s2 = c2[0] * nx / W + c2[1] * ny / H
+    ts = np.linspace(-0.35 * L, 0.35 * L, 31)
+    px = 0.5 * (x1 + x2) + ts * ex
+    py = 0.5 * (y1 + y2) + ts * ey
+    xp, yp = px + nx * delta, py + ny * delta
+    xm, ym = px - nx * delta, py - ny * delta
+    ok = inside_quad(xp, yp, quad) & inside_quad(xm, ym, quad)
+    if ok.sum() < 3:
+        return None
+
+    def samp(xs, ys):
+        fx = np.clip(xs * dw / W - 0.5, 0, dw - 1.001)
+        fy = np.clip(ys * dh / H - 0.5, 0, dh - 1.001)
+        x0 = fx.astype(int)
+        y0 = fy.astype(int)
+        ax = fx - x0
+        ay = fy - y0
+        return (D[y0, x0] * (1 - ax) * (1 - ay) + D[y0, x0 + 1] * ax * (1 - ay)
+                + D[y0 + 1, x0] * (1 - ax) * ay + D[y0 + 1, x0 + 1] * ax * ay)
+
+    zp = samp(xp[ok], yp[ok])
+    zm = samp(xm[ok], ym[ok])
+    misfit = np.abs((zp - zm) - delta * (s1 + s2))
+    qd = [(x * dw / W, y * dh / H) for x, y in quad]
+    yy, xx = np.mgrid[0:dh, 0:dw]
+    m = inside_quad(xx + 0.5, yy + 0.5, qd)
+    z = D[m]
+    z = z[z > 1e-3]
+    if len(z) < 50:
+        return None
+    rng = max(float(np.percentile(z, 95) - np.percentile(z, 5)), 1e-6)
+    return float(np.median(misfit) / rng)
+
+
+def side_purity(D, W, H, quad, seg, c1, c2, tau):
+    dh, dw = D.shape
+    qd = [(x * dw / W, y * dh / H) for x, y in quad]
+    yy, xx = np.mgrid[0:dh, 0:dw]
+    m = inside_quad(xx + 0.5, yy + 0.5, qd)
+    X = (xx[m] + 0.5) * W / dw
+    Y = (yy[m] + 0.5) * H / dh
+    z = D[m]
+    ok = z > 1e-3
+    X, Y, z = X[ok], Y[ok], z[ok]
+    ux, vy = X / W - 0.5, Y / H - 0.5
+    r1 = np.abs(z - (c1[0] * ux + c1[1] * vy + c1[2]))
+    r2 = np.abs(z - (c2[0] * ux + c2[1] * vy + c2[2]))
+    l1 = (r1 <= r2) & (r1 < tau)
+    l2 = (r2 < r1) & (r2 < tau)
+    (x1, y1), (x2, y2) = seg
+    a, b, c = y1 - y2, x2 - x1, x1 * y2 - x2 * y1
+    s = a * X + b * Y + c
+    sp, sm = s >= 0, s < 0
+    p1 = int((l1 & sp).sum() + (l2 & sm).sum())
+    p2 = int((l1 & sm).sum() + (l2 & sp).sum())
+    tot = int(l1.sum() + l2.sum())
+    return max(p1, p2) / max(tot, 1)
+
+
 def analyze2(name, dump, W, H, quad, gt=None, tau_frac=0.015):
     D = load(dump)
     dh, dw = D.shape
@@ -106,6 +174,8 @@ def analyze2(name, dump, W, H, quad, gt=None, tau_frac=0.015):
         out["fail"] = "two-plane-none"
         return out
     c1, c2 = tp["c1"], tp["c2"]
+    out["c1"] = [float(v) for v in c1]
+    out["c2"] = [float(v) for v in c2]
     out["cov2"] = float(tp["inl"].mean())
     out["rms2"] = tp["rms"]
     out["pmin"] = float(min(tp["n1"], tp["n2"]) / max(1, tp["n1"] + tp["n2"]))

@@ -36,6 +36,9 @@ class DecalRenderer(
     /** 弧长 LUT（33×16 行主序）；平面时由 model 写恒等表。null 表示尚未设置。 */
     @Volatile var warpLut: FloatArray? = null
 
+    /** 折角参数（FoldGeom.shaderData() 的 16 个 float）；null = 普通单平面。 */
+    @Volatile var foldData: FloatArray? = null
+
     var initError: String? = null
 
     private var glReady = false
@@ -47,6 +50,7 @@ class DecalRenderer(
     private var lightTex = 0
     private var whiteTex = 0
     private var warpTex = 0
+    private var foldTex = 0
     private var depthTex = 0
     private var transparentTex = 0
     private var occlTex = 0
@@ -56,6 +60,7 @@ class DecalRenderer(
     private var uOccl = 0
     private var uLight = 0
     private var uWarp = 0
+    private var uFold = 0
     private var uCanvas = 0
     private var uImg = 0
     private var uOffset = 0
@@ -74,6 +79,7 @@ class DecalRenderer(
     private var uploadedDecal: ImgData? = null
     private var uploadedLight: ImgData? = null
     private var uploadedWarp: FloatArray? = null
+    private var uploadedFold: FloatArray? = null
     private var uploadedDepth: ImgData? = null
     private var uploadedOccl: ImgData? = null
 
@@ -84,6 +90,7 @@ class DecalRenderer(
         uploadedDecal = null
         uploadedLight = null
         uploadedWarp = null
+        uploadedFold = null
         uploadedDepth = null
         uploadedOccl = null
         try {
@@ -152,6 +159,7 @@ class DecalRenderer(
         lightTex = newTex(GL_LINEAR)
         whiteTex = newTex(GL_LINEAR)
         warpTex = newTex(GL_NEAREST)    // 手动双线性，纹理本身用最近邻
+        foldTex = newTex(GL_NEAREST)
         depthTex = newTex(GL_LINEAR)
         transparentTex = newTex(GL_LINEAR)
         occlTex = newTex(GL_LINEAR)
@@ -170,12 +178,15 @@ class DecalRenderer(
             GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE,
             ByteBuffer.wrap(byteArrayOf(0, 0, 0, 0))
         )
+        uploadFold(null)
 
         uPhoto = GLES20.glGetUniformLocation(prog, "uPhoto")
         uDecal = GLES20.glGetUniformLocation(prog, "uDecal")
         uOccl = GLES20.glGetUniformLocation(prog, "uOccl")
         uLight = GLES20.glGetUniformLocation(prog, "uLight")
         uWarp = GLES20.glGetUniformLocation(prog, "uWarp")
+        uFold = GLES20.glGetUniformLocation(prog, "uFold")
+        android.util.Log.i("Decal", "uFold loc=$uFold foldTex=$foldTex")
         uCanvas = GLES20.glGetUniformLocation(prog, "uCanvas")
         uImg = GLES20.glGetUniformLocation(prog, "uImg")
         uOffset = GLES20.glGetUniformLocation(prog, "uOffset")
@@ -188,6 +199,13 @@ class DecalRenderer(
         uContact = GLES20.glGetUniformLocation(prog, "uContact")
         uContactPx = GLES20.glGetUniformLocation(prog, "uContactPx")
         uAnchor = GLES20.glGetUniformLocation(prog, "uAnchor")
+        val mu = IntArray(1)
+        GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_IMAGE_UNITS, mu, 0)
+        android.util.Log.i(
+            "Decal",
+            "locs photo=$uPhoto decal=$uDecal occl=$uOccl light=$uLight warp=$uWarp fold=$uFold " +
+                "canvas=$uCanvas img=$uImg hinv=$uHinv units=${mu[0]}"
+        )
     }
 
     private fun compile(type: Int, src: String): Int {
@@ -255,6 +273,21 @@ class DecalRenderer(
         )
     }
 
+    private fun uploadFold(data: FloatArray?) {
+        val fb = ByteBuffer.allocateDirect(16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        fb.put(if (data != null && data.size >= 16) data else FloatArray(16)).position(0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, foldTex)
+        GLES30.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES30.GL_R32F, 16, 1, 0,
+            GLES30.GL_RED, GLES20.GL_FLOAT, fb
+        )
+        android.util.Log.i(
+            "Decal",
+            "uploadFold tex=$foldTex data=" + (data?.take(14)?.joinToString(",") { "%.3f".format(it) } ?: "null") +
+                " err=" + GLES20.glGetError()
+        )
+    }
+
     private fun ensureUploads() {
         val p = photoData
         if (p != null && p !== uploadedPhoto) {
@@ -275,6 +308,11 @@ class DecalRenderer(
         if (w != null && w !== uploadedWarp) {
             uploadWarp(w)
             uploadedWarp = w
+        }
+        val fd = foldData
+        if (fd !== uploadedFold) {
+            uploadFold(fd)
+            uploadedFold = fd
         }
         val dp = depthPreviewData
         if (dp != null && dp !== uploadedDepth) {
@@ -305,13 +343,14 @@ class DecalRenderer(
         bindTex(2, if (state.occlEnabled && occlData != null) occlTex else whiteTex, uOccl)
         bindTex(3, lightTex, uLight)
         bindTex(4, warpTex, uWarp)
+        bindTex(5, foldTex, uFold)
 
         GLES20.glUniform2f(uCanvas, canvasW.toFloat(), canvasH.toFloat())
         GLES20.glUniform2f(uImg, state.imgW.toFloat(), state.imgH.toFloat())
         GLES20.glUniform2f(uOffset, ox.toFloat(), oy.toFloat())
         GLES20.glUniform1f(uScale, scale.toFloat())
-        // 行主序 → 列主序（与 decal.html 的 toGL 一致）
-        val m = hInv.m
+        // 行主序 → 列主序（与 decal.html 的 toGL 一致）；折角模式上传左子框逆单应
+        val m = (state.fold?.leftInv ?: hInv).m
         val col = floatArrayOf(
             m[0].toFloat(), m[3].toFloat(), m[6].toFloat(),
             m[1].toFloat(), m[4].toFloat(), m[7].toFloat(),

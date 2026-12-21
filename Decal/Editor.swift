@@ -52,7 +52,8 @@ final class Editor: ObservableObject {
     @Published var hu: Double = 0.30
     @Published var rot: Double = 0          // 度
     @Published var shade: Double = 0.75
-    @Published var contact: Double = 0.5
+    /// 接触阴影默认关闭（0）：贴图字形几乎顶满画布时阴影环会贴成黑描边（Android 实测）。滑块仍可开。
+    @Published var contact: Double = 0.0
     @Published var hint: String = ""
     @Published var hasPhoto = false
     @Published var busy = false

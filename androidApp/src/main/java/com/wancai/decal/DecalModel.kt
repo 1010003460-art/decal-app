@@ -17,6 +17,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import com.wancai.decal.shared.DepthData
+import com.wancai.decal.shared.FoldDetect
+import com.wancai.decal.shared.FoldGeom
+import com.wancai.decal.shared.GrayImage
 import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.LightField
 import com.wancai.decal.shared.Pt
@@ -54,6 +57,10 @@ class DecalModel(
     }
 
     private var drag: Drag? = null
+    /** 当前照片的灰度图（≤1280 长边），给折角识别的边缘吸附用。 */
+    private var gray: GrayImage? = null
+    /** 每次清/换折角都自增，丢弃过期的后台识别结果。 */
+    private var foldGen = 0
 
     /** 深度模型（首次选图时在后台线程懒加载，避免拖慢启动）。 */
     private val depthModel by lazy { DepthModel(app) }
@@ -105,12 +112,22 @@ class DecalModel(
     private fun recomputeAnchor() {
         val s = state
         val h = s.hMat ?: return
-        val p = h.map(s.center.x, s.center.y) ?: return
+        val p = state.fold?.uvToImage(state.center.x, state.center.y)
+            ?: h.map(s.center.x, s.center.y) ?: return
         s.anchor = LightField.anchorAt(s.lowBlur, s.lowW, s.lowH, p, s.imgW, s.imgH)
     }
 
     private fun rebuildWarp() {
         val s = state
+        val f = s.fold
+        renderer.foldData = f?.shaderData()
+        if (f != null) {
+            // 折角两平面各用一套单应，不再叠弧长扭曲
+            renderer.warpLut = identityWarp
+            android.util.Log.i("Decal", "warp identity (fold mode)")
+            requestRender?.invoke()
+            return
+        }
         val h = s.hMat
         val d = s.depth
         val lut = if (h != null && d != null) {
@@ -167,6 +184,39 @@ class DecalModel(
         onUI?.invoke()
     }
 
+    /** 后台算折角；过期结果按 foldGen 丢弃。 */
+    private fun scheduleFoldDetect() {
+        val s = state
+        if (!s.hasPhoto || s.depth == null || gray == null) return
+        val gen = ++foldGen
+        val corners = s.corners
+        Thread {
+            val geom = detectFoldSync(corners)
+            main.post {
+                if (gen != foldGen || !state.hasPhoto) return@post
+                state.fold = geom
+                rebuild()
+                rebuildWarp()
+                onUI?.invoke()
+            }
+        }.start()
+    }
+
+    private fun detectFoldSync(corners: List<Pt>): FoldGeom? {
+        val s = state
+        val d = s.depth ?: return null
+        val g = gray ?: return null
+        val r = FoldDetect.detect(d, g, s.imgW, s.imgH, corners)
+        val geom = r.detection?.let {
+            FoldGeom.split(
+                corners, listOf(it.snapped.first, it.snapped.second),
+                it.c1, it.c2, s.imgW, s.imgH,
+            )
+        }
+        android.util.Log.i("Decal", "fold detect ${r.message} accepted=${geom != null}")
+        return geom
+    }
+
     /** 探针用：直接给四个图像像素角点（顺序 左上/右上/右下/左下），走与手拖相同的校验与重算。 */
     fun setProbeCorners(list: List<Pt>) {
         val s = state
@@ -177,7 +227,10 @@ class DecalModel(
             return
         }
         s.corners = trial
+        s.fold = null
+        foldGen++
         rebuild()
+        s.fold = detectFoldSync(trial)
         rebuildWarp()
         onUI?.invoke()
     }
@@ -189,8 +242,11 @@ class DecalModel(
         s.center = Pt(0.5, 0.5)
         s.hu = 0.30
         s.rot = 0.0
+        s.fold = null
+        foldGen++
         rebuild()
         rebuildWarp()
+        scheduleFoldDetect()
         onUI?.invoke()
         toast("已重置")
     }
@@ -238,6 +294,7 @@ class DecalModel(
             val h = bmp.height
             val photoRgba = bitmapToRgba(bmp, premultiply = false)
             val light = buildLight(bmp)
+            val grayImg = buildGray(bmp)
             // 遮挡分割跟深度一样用这张解码后的图，不额外解码一遍
             val tO = SystemClock.uptimeMillis()
             val occl = try {
@@ -273,9 +330,21 @@ class DecalModel(
                     "avail=${depthModel.isAvailable} err=${depthModel.initError} " +
                     "dims=${depth?.width}x${depth?.height}"
             )
+            val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
+            val fold = if (depth != null && grayImg != null) {
+                val r = FoldDetect.detect(depth, grayImg, w.toDouble(), h.toDouble(), defaultQuad)
+                val f = r.detection?.let {
+                    FoldGeom.split(
+                        defaultQuad, listOf(it.snapped.first, it.snapped.second),
+                        it.c1, it.c2, w.toDouble(), h.toDouble(),
+                    )
+                }
+                android.util.Log.i("Decal", "fold detect ${r.message} accepted=${f != null}")
+                f
+            } else null
             bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth, occl)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, fold)
                 busy = false
                 onUI?.invoke()
             }
@@ -284,9 +353,13 @@ class DecalModel(
 
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
+        grayImg: GrayImage?, fold: FoldGeom?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
+        gray = grayImg
+        foldGen++
+        s.fold = fold
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
         s.lowW = light.w
@@ -488,7 +561,7 @@ class DecalModel(
 
         // 没点中角点：只有「贴花」模式才拖贴花
         if (s.mode == Tool.DECAL && pointInPoly(ip, s.decalQuadImage())) {
-            val uv0 = s.hInv?.map(ip.x, ip.y) ?: return
+            val uv0 = s.fold?.imageToUv(ip) ?: s.hInv?.map(ip.x, ip.y) ?: return
             drag = Drag(1, -1, uv0, s.center)
         }
     }
@@ -507,10 +580,13 @@ class DecalModel(
             // 两个角拖到一起/三点共线 → 单应无解 → 拒绝这次移动，角停在上一帧有效位置
             if (Homography.solve(trial) == null) return
             s.corners = trial
+            s.fold = null
+            foldGen++
+            renderer.foldData = null
             rebuild()
             onUI?.invoke()
         } else {
-            val uv1 = s.hInv?.map(ip.x, ip.y) ?: return
+            val uv1 = s.fold?.imageToUv(ip) ?: s.hInv?.map(ip.x, ip.y) ?: return
             val nx = (d.c0.x + uv1.x - d.uv0.x).coerceIn(-0.2, 1.2)
             val ny = (d.c0.y + uv1.y - d.uv0.y).coerceIn(-0.2, 1.2)
             s.center = Pt(nx, ny)
@@ -525,11 +601,13 @@ class DecalModel(
     }
 
     fun touchEnd() {
+        val wasCorner = drag?.kind == 0
         if (drag == null) return
         drag = null
         // 松手才定锚点/重算 LUT，拖动中不算（否则整张贴花会忽明忽暗、自己「呼吸」）
         recomputeAnchor()
         rebuildWarp()
+        if (wasCorner) scheduleFoldDetect()
         onUI?.invoke()
     }
 
@@ -627,6 +705,34 @@ class DecalModel(
     }
 
     private class LightData(val rgba: ByteArray, val w: Int, val h: Int, val blur: DoubleArray)
+
+    /** 灰度图（折角识别的边缘吸附用）：最长边 1280，亮度系数与 PIL convert("L") 一致。 */
+    private fun buildGray(bmp: Bitmap): GrayImage {
+        val maxSide = 1280
+        val m = maxOf(bmp.width, bmp.height)
+        val small = if (m > maxSide) {
+            val sc = maxSide.toDouble() / m
+            Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * sc).toInt().coerceAtLeast(1),
+                (bmp.height * sc).toInt().coerceAtLeast(1),
+                true,
+            )
+        } else bmp
+        val w = small.width
+        val h = small.height
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        val data = FloatArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            data[i] = (0.299 * ((c ushr 16) and 0xFF) +
+                0.587 * ((c ushr 8) and 0xFF) +
+                0.114 * (c and 0xFF)).toFloat()
+        }
+        if (small !== bmp) small.recycle()
+        return GrayImage(data, w, h)
+    }
 
     /** 低频光照场：缩到 32px 宽 → 亮度 → 3×3 模糊 → RGBA 灰度纹理 + 模糊后数组（anchor 口径）。 */
     private fun buildLight(bmp: Bitmap): LightData {

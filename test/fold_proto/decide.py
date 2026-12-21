@@ -1,11 +1,14 @@
-from proto2 import analyze2
+from proto2 import analyze2, continuity_rel, side_purity
+from proto import load, dist_point_line
 from snap import gradient, snap
-from proto import dist_point_line
 
 MIN_COV2 = 0.50
 MIN_RATIO = 0.35
 MIN_LENF = 0.30
 MIN_PMIN = 0.20
+MAX_CONT = 0.15
+MIN_SCORE = 8.0
+MIN_PURITY = 0.90
 
 WQ = [(100, 60), (586, 60), (586, 458), (100, 458)]
 SYN_GT = (305.6, 103.6, 380.4, 414.4)
@@ -41,7 +44,8 @@ CASES = [
     ("synth_cubic", "synth_cubic.bin", 686, 518, WQ, None, False, None),
 ]
 
-def decide(r):
+
+def decide(r, score=None, cont=None, purity=None):
     if "cov2" not in r:
         return False, "no-two-plane"
     ratio = r["gd"] / max(r["g1"] + r["g2"], 1e-9)
@@ -54,17 +58,29 @@ def decide(r):
         bad.append("no-line")
     if r["pmin"] < MIN_PMIN:
         bad.append("pmin=%.2f" % r["pmin"])
+    if cont is not None and cont > MAX_CONT:
+        bad.append("cont=%.2f" % cont)
+    if purity is not None and purity < MIN_PURITY:
+        bad.append("purity=%.2f" % purity)
+    if score is not None and score < MIN_SCORE:
+        bad.append("score=%.1f" % score)
     return (len(bad) == 0), ("ok" if not bad else ",".join(bad))
+
 
 def main():
     gcache = {}
+    dcache = {}
     hit = 0
     npos = 0
     nneg = 0
     for name, dump, W, H, quad, gt, expect, img in CASES:
         r = analyze2(name, dump, W, H, quad, gt)
-        pred, why = decide(r)
-        ratio = r["gd"] / max(r["g1"] + r["g2"], 1e-9) if "cov2" in r else -1.0
+        if dump not in dcache:
+            dcache[dump] = load(dump)
+        D = dcache[dump]
+        score = None
+        cont = None
+        purity = None
         snapmsg = ""
         if img is not None and "seg" in r:
             if img not in gcache:
@@ -78,6 +94,15 @@ def main():
             e1 = dist_point_line(q[1][0], q[1][1], ga, gb, gc)
             e2 = dist_point_line(q[2][0], q[2][1], ga, gb, gc)
             snapmsg = " snap=%.1f/%.1fpx" % (e1, e2)
+            sn = (q[1], q[2])
+            cont = continuity_rel(D, W, H, quad, sn, r["c1"], r["c2"], 3.0)
+            purity = side_purity(D, W, H, quad, sn, r["c1"], r["c2"], r["tau"])
+        elif "seg" in r:
+            sn = r["seg"]
+            cont = continuity_rel(D, W, H, quad, sn, r["c1"], r["c2"], 3.0)
+            purity = side_purity(D, W, H, quad, sn, r["c1"], r["c2"], r["tau"])
+        pred, why = decide(r, score, cont, purity)
+        ratio = r["gd"] / max(r["g1"] + r["g2"], 1e-9) if "cov2" in r else -1.0
         mark = "PASS" if pred == expect else "FAIL"
         if expect:
             npos += 1
@@ -85,9 +110,11 @@ def main():
             nneg += 1
         if pred == expect:
             hit += 1
-        print("%-4s %-19s pred=%-5s %-24s ratio=%5.2f cov2=%4.2f lenf=%4.2f%s" % (
-            mark, name, pred, why, ratio, r.get("cov2", -1), r.get("lenf", -1), snapmsg))
+        print("%-4s %-19s pred=%-5s %-24s ratio=%5.2f cov2=%4.2f lenf=%4.2f cont=%5.3f pur=%4.2f%s" % (
+            mark, name, pred, why, ratio, r.get("cov2", -1), r.get("lenf", -1),
+            cont if cont is not None else -1, purity if purity is not None else -1, snapmsg))
     print("matched %d/%d (pos=%d neg=%d)" % (hit, len(CASES), npos, nneg))
+
 
 if __name__ == "__main__":
     main()

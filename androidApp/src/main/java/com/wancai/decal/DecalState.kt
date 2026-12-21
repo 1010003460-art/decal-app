@@ -1,6 +1,7 @@
 package com.wancai.decal
 
 import com.wancai.decal.shared.DepthData
+import com.wancai.decal.shared.FoldGeom
 import com.wancai.decal.shared.Mat3
 import com.wancai.decal.shared.Pt
 import kotlin.math.cos
@@ -26,12 +27,15 @@ class DecalState {
     @Volatile var hu = 0.30
     @Volatile var rot = 0.0        // 度
     @Volatile var shade = 0.75
-    @Volatile var contact = 0.5
+    /** 接触阴影默认关闭（0）：贴图字形几乎顶满画布时，4px 阴影环会贴成黑描边。滑块仍可手动开。 */
+    @Volatile var contact = 0.0
     @Volatile var mode = Tool.CORNER
 
     // ---- 派生 ----
     @Volatile var hMat: Mat3? = null
     @Volatile var hInv: Mat3? = null
+    /** 自动识别出的折角几何（null = 单平面）。只影响渲染与命中映射，四角/中心仍用原贴花框。 */
+    @Volatile var fold: FoldGeom? = null
     @Volatile var jacU = 1.0
     @Volatile var jacV = 1.0
     @Volatile var halfW = 0.30
@@ -83,10 +87,13 @@ class DecalState {
         val c = cos(rad)
         val s = sin(rad)
         val unit = listOf(-1.0 to -1.0, 1.0 to -1.0, 1.0 to 1.0, -1.0 to 1.0)
+        val f = fold
         return unit.mapNotNull { (a, b) ->
             val du = a * halfW * c - b * halfH * s
             val dv = a * halfW * s + b * halfH * c
-            h.map(center.x + du, center.y + dv)
+            val u = center.x + du
+            val v = center.y + dv
+            if (f != null) f.uvToImage(u, v) else h.map(u, v)
         }
     }
 }

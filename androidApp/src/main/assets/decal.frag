@@ -19,6 +19,7 @@ uniform sampler2D uDecal;      // 贴花图（预乘 alpha）
 uniform sampler2D uOccl;       // 遮挡 mask（未启用时绑 1×1 白）
 uniform sampler2D uLight;      // 光照场（32px 低频亮度）
 uniform sampler2D uWarp;       // 弧长 LUT（R32F，33×16）
+uniform sampler2D uFold;       // 折角参数（16×1 R32F；非折角时全 0）
 
 uniform vec2  uCanvas;         // 目标画布像素尺寸
 uniform vec2  uImg;            // 照片像素尺寸
@@ -40,6 +41,11 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 // 与 shared Warp.cols / Warp.rows 保持同一契约（33×16）
 const vec2 WARP_SIZE = vec2(33.0, 16.0);
+
+// 折角参数纹理（16×1 R32F，与弧长 LUT 同格式）按行主序存 16 个 float
+float foldAt(int i) {
+    return texelFetch(uFold, ivec2(i, 0), 0).r;
+}
 
 // LUT 手动双线性（R32F 不支持硬件线性过滤；代价只是 4 次 texelFetch）
 float warpAt(vec2 st) {
@@ -74,12 +80,26 @@ void main() {
     float surf = texture(uLight, t).r;
 
     // ---- 平面坐标 ----
+    // 普通模式：uHinv 直接把图像像素映射到贴花框 uv。
+    // 折角模式（平面驱动）：uHinv 换成左平面逆单应，右侧用 uFold 里的右平面逆单应。
+    // 两套都直接输出「原贴花框 uv」，且折线上 u==u0、v 同值（天然连续，无需重映射）。
     vec3 hq = uHinv * vec3(ip, 1.0);
     if (abs(hq.z) < 1e-7) {
         fragColor = vec4(base, 1.0);
         return;
     }
     vec2 uv = hq.xy / hq.z;
+    if (foldAt(0) > 0.5 && uv.x > foldAt(10)) {
+        mat3 hR = mat3(foldAt(1), foldAt(2), foldAt(3),
+                       foldAt(4), foldAt(5), foldAt(6),
+                       foldAt(7), foldAt(8), foldAt(9));
+        vec3 rq = hR * vec3(ip, 1.0);
+        if (abs(rq.z) < 1e-7) {
+            fragColor = vec4(base, 1.0);
+            return;
+        }
+        uv = rq.xy / rq.z;
+    }
 
     vec2 qd = min(uv, 1.0 - uv);
     vec2 fa = max(vec2(fwidth(uv.x), fwidth(uv.y)), vec2(1e-5));
