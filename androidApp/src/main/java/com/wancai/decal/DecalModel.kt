@@ -22,6 +22,7 @@ import com.wancai.decal.shared.FoldGeom
 import com.wancai.decal.shared.GrayImage
 import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.LightField
+import com.wancai.decal.shared.PlaneFit
 import com.wancai.decal.shared.Pt
 import com.wancai.decal.shared.Warp
 import kotlin.math.abs
@@ -50,6 +51,21 @@ class DecalModel(
     var busy = false
         private set
 
+    /** 载图进度（0..100）与阶段文案，加载界面绑定；导出/换贴图不显示进度时 label 为空。 */
+    var progress = 0
+        private set
+    var progressLabel = ""
+        private set
+
+    /** 载图后台线程更新进度（切回主线程再回调 UI）。 */
+    private fun stage(label: String, pct: Int) {
+        main.post {
+            progressLabel = label
+            progress = pct
+            onUI?.invoke()
+        }
+    }
+
     /** 贴花半宽合法区间（与 iOS Editor.huRange 一致）。 */
     val huMin = 0.06
     val huMax = 0.46
@@ -69,6 +85,9 @@ class DecalModel(
     private var foldPlanes: FoldPlanes? = null
     private class FoldPlanes(val seg: List<Pt>, val c1: DoubleArray, val c2: DoubleArray)
     private class FoldRun(val geom: FoldGeom?, val planes: FoldPlanes?)
+
+    /** 当前照片自动透视贴合出的四角框（PlaneFit 命中时非空；重置时恢复它）。 */
+    private var autoCorners: List<Pt>? = null
 
     /** 深度模型（首次选图时在后台线程懒加载，避免拖慢启动）。 */
     private val depthModel by lazy { DepthModel(app) }
@@ -245,6 +264,7 @@ class DecalModel(
         }
         s.corners = trial
         s.fold = null
+        s.autoFitted = false
         foldPlanes = null
         foldGen++
         rebuild()
@@ -258,7 +278,10 @@ class DecalModel(
     fun reset() {
         val s = state
         if (!s.hasPhoto) return
-        s.corners = defaultCorners(s.imgW, s.imgH)
+        // 复位回「本图自动贴合」的结果：有自动透视框就回它，没有就回整图默认框
+        val auto = if (foldPlanes == null) autoCorners else null
+        s.corners = auto ?: defaultCorners(s.imgW, s.imgH)
+        s.autoFitted = auto != null
         s.center = Pt(0.5, 0.5)
         s.hu = 0.30
         s.rot = 0.0
@@ -295,6 +318,8 @@ class DecalModel(
             return
         }
         busy = true
+        progressLabel = "正在读取照片…"
+        progress = 5
         onUI?.invoke()
         Thread {
             val bmp = try {
@@ -306,17 +331,21 @@ class DecalModel(
             if (bmp == null) {
                 main.post {
                     busy = false
+                    progressLabel = ""
+                    progress = 0
                     toast("这张图片读不出来")
                     onUI?.invoke()
                 }
                 return@Thread
             }
+            stage("正在分析光照…", 15)
             val w = bmp.width
             val h = bmp.height
             val photoRgba = bitmapToRgba(bmp, premultiply = false)
             val light = buildLight(bmp)
             val grayImg = buildGray(bmp)
             // 遮挡分割跟深度一样用这张解码后的图，不额外解码一遍
+            stage("正在识别前景…", 30)
             val tO = SystemClock.uptimeMillis()
             val occl = try {
                 occlusion.mask(bmp)
@@ -331,6 +360,7 @@ class DecalModel(
                     "avail=${occlusion.isAvailable} err=${occlusion.initError} " +
                     "dims=${occl?.w}x${occl?.h}"
             )
+            stage("正在估算深度…", 55)
             val tD = SystemClock.uptimeMillis()
             val depth = depthModel.infer(bmp)
             lastDepthMs = SystemClock.uptimeMillis() - tD
@@ -351,12 +381,28 @@ class DecalModel(
                     "avail=${depthModel.isAvailable} err=${depthModel.initError} " +
                     "dims=${depth?.width}x${depth?.height}"
             )
+            stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
             val foldRun = detectFoldAt(defaultQuad, depth, grayImg, w.toDouble(), h.toDouble())
+            // 没有折角时尝试「按画面 3D 透视自动贴合」：把四角框摆成主平面的透视梯形
+            val autoQuad = if (foldRun.geom == null && depth != null) {
+                val pa = PlaneFit.detect(depth, w.toDouble(), h.toDouble(), defaultQuad)
+                android.util.Log.i(
+                    "Decal",
+                    "auto plane ${if (pa.fit != null) "ok" else "reject"} ${pa.message}" +
+                        (pa.fit?.quad?.joinToString(";", prefix = " quad=[", postfix = "]") {
+                            "%.1f,%.1f".format(it.x, it.y)
+                        } ?: "")
+                )
+                pa.fit?.quad
+            } else null
+            stage("正在准备画布…", 96)
             bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, foldRun)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, foldRun, autoQuad)
                 busy = false
+                progressLabel = ""
+                progress = 0
                 onUI?.invoke()
             }
         }.start()
@@ -364,7 +410,7 @@ class DecalModel(
 
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
-        grayImg: GrayImage?, foldRun: FoldRun,
+        grayImg: GrayImage?, foldRun: FoldRun, autoQuad: List<Pt>?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
@@ -372,6 +418,8 @@ class DecalModel(
         foldGen++
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes
+        autoCorners = autoQuad
+        s.autoFitted = autoQuad != null
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
         s.lowW = light.w
@@ -382,7 +430,7 @@ class DecalModel(
         renderer.occlData = occl
 
         drag = null
-        s.corners = defaultCorners(s.imgW, s.imgH)
+        s.corners = autoQuad ?: defaultCorners(s.imgW, s.imgH)
         s.center = Pt(0.5, 0.5)
         s.hu = 0.30
         s.rot = 0.0
@@ -487,6 +535,14 @@ class DecalModel(
     }
 
     private fun loadDecal(src: ImageDecoder.Source) {
+        if (busy) {
+            toast("上一张还在处理，稍等")
+            return
+        }
+        busy = true
+        progressLabel = "正在读取贴图…"
+        progress = 20
+        onUI?.invoke()
         Thread {
             val bmp = try {
                 decode(src, 2048)
@@ -495,11 +551,18 @@ class DecalModel(
                 null
             }
             if (bmp == null) {
-                main.post { toast("这张贴图读不出来") }
+                main.post {
+                    busy = false
+                    progressLabel = ""
+                    progress = 0
+                    toast("这张贴图读不出来")
+                    onUI?.invoke()
+                }
                 return@Thread
             }
             val w = bmp.width
             val h = bmp.height
+            stage("正在处理贴图…", 70)
             val rgba = bitmapToRgba(bmp, premultiply = true)
             bmp.recycle()
             main.post {
@@ -508,6 +571,9 @@ class DecalModel(
                 recomputeHalf()
                 rebuildWarp()
                 requestRender?.invoke()
+                busy = false
+                progressLabel = ""
+                progress = 0
                 onUI?.invoke()
                 toast("贴图已替换")
             }
@@ -665,6 +731,7 @@ class DecalModel(
             return
         }
         busy = true
+        progressLabel = ""   // 导出不显示载图进度条，只让「保存」变 …
         onUI?.invoke()
         val t0 = SystemClock.uptimeMillis()
         enqueue { bmp ->
