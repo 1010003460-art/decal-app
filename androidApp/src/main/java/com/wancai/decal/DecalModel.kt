@@ -24,8 +24,11 @@ import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.LightField
 import com.wancai.decal.shared.Pt
 import com.wancai.decal.shared.Warp
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * 主线程控制器：对应 iOS Editor.swift 中的状态变更/派生计算/手势/导出。
@@ -61,6 +64,11 @@ class DecalModel(
     private var gray: GrayImage? = null
     /** 每次清/换折角都自增，丢弃过期的后台识别结果。 */
     private var foldGen = 0
+
+    /** 上次折角检出用的折线与两平面；拖框时沿用它们按新框重算映射，避免中途退回单应平面跳一下。 */
+    private var foldPlanes: FoldPlanes? = null
+    private class FoldPlanes(val seg: List<Pt>, val c1: DoubleArray, val c2: DoubleArray)
+    private class FoldRun(val geom: FoldGeom?, val planes: FoldPlanes?)
 
     /** 深度模型（首次选图时在后台线程懒加载，避免拖慢启动）。 */
     private val depthModel by lazy { DepthModel(app) }
@@ -191,10 +199,11 @@ class DecalModel(
         val gen = ++foldGen
         val corners = s.corners
         Thread {
-            val geom = detectFoldSync(corners)
+            val run = detectFoldSync(corners)
             main.post {
                 if (gen != foldGen || !state.hasPhoto) return@post
-                state.fold = geom
+                state.fold = run.geom
+                foldPlanes = run.planes
                 rebuild()
                 rebuildWarp()
                 onUI?.invoke()
@@ -202,19 +211,27 @@ class DecalModel(
         }.start()
     }
 
-    private fun detectFoldSync(corners: List<Pt>): FoldGeom? {
+    private fun detectFoldSync(corners: List<Pt>): FoldRun {
         val s = state
-        val d = s.depth ?: return null
-        val g = gray ?: return null
-        val r = FoldDetect.detect(d, g, s.imgW, s.imgH, corners)
-        val geom = r.detection?.let {
+        return detectFoldAt(corners, s.depth, gray, s.imgW, s.imgH)
+    }
+
+    /** 折角检测（纯函数，可在后台线程调）+ 记录重算映射需要的折线/平面。 */
+    private fun detectFoldAt(corners: List<Pt>, d: DepthData?, g: GrayImage?, w: Double, h: Double): FoldRun {
+        if (d == null || g == null) return FoldRun(null, null)
+        val r = FoldDetect.detect(d, g, w, h, corners)
+        val det = r.detection
+        val geom = det?.let {
             FoldGeom.split(
                 corners, listOf(it.snapped.first, it.snapped.second),
-                it.c1, it.c2, s.imgW, s.imgH,
+                it.c1, it.c2, w, h,
             )
         }
         android.util.Log.i("Decal", "fold detect ${r.message} accepted=${geom != null}")
-        return geom
+        val planes = if (geom != null && det != null) {
+            FoldPlanes(listOf(det.snapped.first, det.snapped.second), det.c1, det.c2)
+        } else null
+        return FoldRun(geom, planes)
     }
 
     /** 探针用：直接给四个图像像素角点（顺序 左上/右上/右下/左下），走与手拖相同的校验与重算。 */
@@ -228,9 +245,12 @@ class DecalModel(
         }
         s.corners = trial
         s.fold = null
+        foldPlanes = null
         foldGen++
         rebuild()
-        s.fold = detectFoldSync(trial)
+        val run = detectFoldSync(trial)
+        s.fold = run.geom
+        foldPlanes = run.planes
         rebuildWarp()
         onUI?.invoke()
     }
@@ -243,6 +263,7 @@ class DecalModel(
         s.hu = 0.30
         s.rot = 0.0
         s.fold = null
+        foldPlanes = null
         foldGen++
         rebuild()
         rebuildWarp()
@@ -331,20 +352,10 @@ class DecalModel(
                     "dims=${depth?.width}x${depth?.height}"
             )
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
-            val fold = if (depth != null && grayImg != null) {
-                val r = FoldDetect.detect(depth, grayImg, w.toDouble(), h.toDouble(), defaultQuad)
-                val f = r.detection?.let {
-                    FoldGeom.split(
-                        defaultQuad, listOf(it.snapped.first, it.snapped.second),
-                        it.c1, it.c2, w.toDouble(), h.toDouble(),
-                    )
-                }
-                android.util.Log.i("Decal", "fold detect ${r.message} accepted=${f != null}")
-                f
-            } else null
+            val foldRun = detectFoldAt(defaultQuad, depth, grayImg, w.toDouble(), h.toDouble())
             bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, fold)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, foldRun)
                 busy = false
                 onUI?.invoke()
             }
@@ -353,13 +364,14 @@ class DecalModel(
 
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
-        grayImg: GrayImage?, fold: FoldGeom?,
+        grayImg: GrayImage?, foldRun: FoldRun,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         gray = grayImg
         foldGen++
-        s.fold = fold
+        s.fold = foldRun.geom
+        foldPlanes = foldRun.planes
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
         s.lowW = light.w
@@ -542,7 +554,27 @@ class DecalModel(
         if (!s.hasPhoto || s.hMat == null) return
         val ip = s.toImage(x, y)
 
-        // 角点优先：手指落在角点附近就是要拖角，不管当前模式
+        // 「贴花」模式先判贴花：命中在 uv 空间（不画四角框，贴花随折角弯曲后直线框跟不上）。
+        // 必须先于角点判定：小框时贴花离四个角点很近，角点先判定会把「拖贴花」变成「抓角点」，
+        // 手一落最近角就跳到手指下，整个区域选框被拽偏几十上百像素。
+        // 手柄在贴花外时仍可随时抓（走下面的角点分支）。
+        if (s.mode == Tool.DECAL) {
+            val uv0 = s.fold?.imageToUv(ip) ?: s.hInv?.map(ip.x, ip.y)
+            if (uv0 != null) {
+                val du = uv0.x - s.center.x
+                val dv = uv0.y - s.center.y
+                val rad = s.rot * Math.PI / 180.0
+                val lx = du * cos(rad) + dv * sin(rad)
+                val ly = -du * sin(rad) + dv * cos(rad)
+                if (abs(lx) <= s.halfW && abs(ly) <= s.halfH) {
+                    drag = Drag(1, -1, uv0, s.center)
+                    return
+                }
+            }
+        }
+
+        // 角点命中半径 = 24dp（可见手柄 r=12dp，48dp 触控目标）。
+        // 以前是 44dp=121px：小框（~190px 宽）里整块贴花都在半径内，点哪都抓角。
         var bi = -1
         var bd = Double.MAX_VALUE
         s.corners.forEachIndexed { i, c ->
@@ -553,16 +585,8 @@ class DecalModel(
             }
         }
         val (k, _, _) = s.layout()
-        val threshold = 44.0 * app.resources.displayMetrics.density
-        if (bd * k <= threshold) {
+        if (bd * k <= 24.0 * app.resources.displayMetrics.density) {
             drag = Drag(0, bi, Pt(0.0, 0.0), Pt(0.0, 0.0))
-            return
-        }
-
-        // 没点中角点：只有「贴花」模式才拖贴花
-        if (s.mode == Tool.DECAL && pointInPoly(ip, s.decalQuadImage())) {
-            val uv0 = s.fold?.imageToUv(ip) ?: s.hInv?.map(ip.x, ip.y) ?: return
-            drag = Drag(1, -1, uv0, s.center)
         }
     }
 
@@ -580,9 +604,12 @@ class DecalModel(
             // 两个角拖到一起/三点共线 → 单应无解 → 拒绝这次移动，角停在上一帧有效位置
             if (Homography.solve(trial) == null) return
             s.corners = trial
-            s.fold = null
+            // 有已检出的折角时沿用它的折线与两平面，按新框同步重算映射 → 拖动中贴花连续折弯，
+            // 不用先退回单应平面、松手再等异步识别（那会「一拖就变形跳一下」）。
+            val f = foldPlanes?.let { p -> FoldGeom.split(trial, p.seg, p.c1, p.c2, s.imgW, s.imgH) }
+            s.fold = f
+            renderer.foldData = f?.shaderData()
             foldGen++
-            renderer.foldData = null
             rebuild()
             onUI?.invoke()
         } else {
@@ -607,7 +634,8 @@ class DecalModel(
         // 松手才定锚点/重算 LUT，拖动中不算（否则整张贴花会忽明忽暗、自己「呼吸」）
         recomputeAnchor()
         rebuildWarp()
-        if (wasCorner) scheduleFoldDetect()
+        // 折角在拖动中已随框更新（split 成功）就保留；只有折角丢失时才重新完整识别
+        if (wasCorner && state.fold == null) scheduleFoldDetect()
         onUI?.invoke()
     }
 
@@ -620,23 +648,6 @@ class DecalModel(
         recomputeHalf()
         requestRender?.invoke()
         onUI?.invoke()
-    }
-
-    private fun pointInPoly(p: Pt, poly: List<Pt>): Boolean {
-        if (poly.size < 3) return false
-        var inside = false
-        var j = poly.size - 1
-        for (i in poly.indices) {
-            val xi = poly[i].x
-            val yi = poly[i].y
-            val xj = poly[j].x
-            val yj = poly[j].y
-            if ((yi > p.y) != (yj > p.y) &&
-                p.x < (xj - xi) * (p.y - yi) / (yj - yi + 1e-12) + xi
-            ) inside = !inside
-            j = i
-        }
-        return inside
     }
 
     // ---------------------------------------------------------------- 导出保存

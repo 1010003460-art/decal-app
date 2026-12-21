@@ -11,7 +11,8 @@ import android.view.ScaleGestureDetector
 import android.view.View
 
 /**
- * 叠加层：画平面框 / 贴花虚线框 / 四角手柄，并把触摸转成 model 的拖动/捏合。
+ * 叠加层：画平面框 + 四角手柄，并把触摸转成 model 的拖动/捏合。
+ * 贴花自身不画框（随折角/透视弯曲时四角直线框跟不上，命中改在 uv 空间判定）。
  * 对应 iOS 的 Handles(Canvas) + ContentView 的 dragGesture / magnifyGesture。
  */
 class OverlayView(
@@ -26,12 +27,6 @@ class OverlayView(
         style = Paint.Style.STROKE
         strokeWidth = 1.6f * density
         color = Color.argb(235, 122, 232, 250)
-    }
-    private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.5f * density
-        color = Color.argb(217, 255, 255, 255)
-        pathEffect = DashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
     }
     private val dotFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val dotStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -56,6 +51,18 @@ class OverlayView(
             }
         }
     ).apply { isQuickScaleEnabled = false }
+
+    /**
+     * stage 尺寸以本 view 自身布局为准（与 GLSurfaceView 同 MATCH_PARENT，尺寸恒等）。
+     * 只靠 GL 的 onSurfaceChanged 写 state 会漏一次重绘：首图加载后底部控制条出现，
+     * stage 由 2209 缩到 1734，overlay 仍停在旧尺寸 → 手柄偏移 237px、抓角抓错 → 拖框贴花骤变。
+     */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        state.stageW = w.toDouble()
+        state.stageH = h.toDouble()
+        invalidate()
+    }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!state.hasPhoto) return false
@@ -104,18 +111,6 @@ class OverlayView(
         for (i in 1 until 4) plane.lineTo(pts[i].x.toFloat(), pts[i].y.toFloat())
         plane.close()
         canvas.drawPath(plane, planePaint)
-
-        // 贴花虚线框（只在贴花模式显示）
-        if (s.mode == Tool.DECAL) {
-            val q = s.decalQuadImage().map { s.toScreen(it) }
-            if (q.size == 4) {
-                val p2 = Path()
-                p2.moveTo(q[0].x.toFloat(), q[0].y.toFloat())
-                for (i in 1 until 4) p2.lineTo(q[i].x.toFloat(), q[i].y.toFloat())
-                p2.close()
-                canvas.drawPath(p2, dashPaint)
-            }
-        }
 
         // 四角手柄
         val cornerMode = s.mode == Tool.CORNER

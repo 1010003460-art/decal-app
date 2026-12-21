@@ -83,7 +83,7 @@ shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM �
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）
   commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest（16 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
-  java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出
+  java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
   java/…/DecalState.kt      跨线程状态（@Volatile）
   java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
@@ -114,10 +114,14 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条 + FoldTest 4 条） | 16/16 通过，与 Swift / Python 版同口径 |
 | Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
 | Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
+| Android 拖框（角点）交互 | building.png Q1 折角 + `input motionevent` DOWN/MOVE/UP 真拖右上手柄；bottle.png 回归 | 修前两处：① 首图后控制条出现 stage 2209→1734，`onSurfaceChanged` 只更新 GL 侧，overlay 仍按 2209 绘制 → 手柄偏移 237px、点可见手柄实际抓到别的角，框和贴花骤变（`OverlayView.onSizeChanged` 取自身尺寸后手柄回到 (694,929)/(876,952)/(887,1067)/(705,1062)，`fix1_before_c.png`）；② 拖角点清 `fold` 退回单应平面、松手再异步重检 → 贴花拉平再折回（`fix1_drag_release_c.png` vs `fix1_drag_after_c.png`）；现拖动中沿用上次折线+两平面 `FoldGeom.split` 同步重算（u0 0.566→0.533→0.508 连续上传、无 warp lut active），`fix2_grid.png` 四态贴花连续折弯不跳；bottle 回归 accepted=false、slope 0.567 不变 |
+| Android 贴花框 / 命中（去虚线框） | 模拟器 building.png Q1 折角 + bottle.png 真拖贴花 | 去掉白色虚线贴花框：贴花随折角弯曲时四角直线框跟不上（`OverlayView` 不再画，`DecalState.decalQuadImage` / iOS `decalQuadScreen`、`decalQuadImage`、`pointInPoly` 一并删除）。「贴花」模式拖贴花改在 uv 空间判定（`fold.imageToUv` / `hInv.map` → 按 center/halfW/halfH/rot 转回局部判 ±1），命中区域跟着折弯后的画面走（旧四角多边形会漏掉折线附近凸起的部分）；截屏 `test/android_probe/final_nodash_c.png` 只剩青框+4 手柄、折 MAX 正常；bottle.png 真拖贴花中心 (518,996)→(619,1023) 跟手（`nodash_bottle_before/after.png`）；同步改 iOS `ContentView.swift`/`Editor.swift`（需 CI 编译） |
+| Android 贴花/角点命中优先级（修选框严重偏移） | 模拟器 building.png Q1 小框（屏幕约 193×138px）+ 折角；bottle.png 回归 | 旧逻辑角点判定在前、半径 44dp≈121px，小框整块贴花都落在角点半径内 → 想拖贴花却抓到最近角点，手一落角就跳到手指下，区域选框被拽偏几十~上百像素（`off_guess_cmp.png`）。现：①「贴花」模式先在 uv 空间判贴花（命中即拖贴花，手柄在贴花外仍可拖）；②角点半径 44dp→24dp（可见手柄 r=12dp，48dp 触控目标）。实测同一点拖贴花：框不动，贴花中心 (793,1027)→(815,1018) 跟手；再拖右上手柄：角点跟到手指 (930,970)、u0 0.566→0.513 贴花连续折弯（`f1_three.png`、`r24_cmp.png`）；iOS `Editor.touchStart` 同步（需 CI 编译） |
 | Android 渲染链路 | `decal_test` 模拟器（android-35 x86_64，swiftshader）真机探针 + 导出像素采样 | 底图左红右蓝、顶白条、贴花融合与透明洞全部正确 |
 | Android 深度推理 | 同一模拟器（CPU 4 线程，LiteRT 1.4.2） | 模型加载 27.7MB 入 `filesDir`；bottle.png 推理 **2464ms**（模拟器软件 CPU），输出 686×518，值域 0.254..7.282 |
 | Android 深度预览 | 点「深度」chip（真实 adb 触摸；`--ez probe_depth true` 同效） | 瓶亮/桌渐变/背景暗；再点一次退回正常照片 + 贴花 |
 | Android 弧长扭曲 | 实测日志 `warp lut active, mid-row slope=…` | 瓶身 0.567（压缩）、纯色探针 0.990（≈恒等）、无深度时恒等 |
+| Android 贴花采样（mipmap + LOD bias） | 模拟器 building.png 折角导出 + bottle.png 回归；日志 `uploadDecal 1024x340 mipmap=on aniso=… err=0` | 1024×340 贴花缩到 ~175px 框：无 mipmap 时字形呈虚线锯齿，加三线性 mipmap 后边缘平滑连续（模拟器 SwiftShader 无各向异性 aniso=1.0，真机支持则 8×）；纯三线性在缩 6~9 倍时发软，采样加负 bias −1.2（`texture(uDecal, uv, -1.2)` / Metal `bias(-1.2)`）拉回清晰度：边缘梯度 p99.9 71→82（导出 building）、75→85（bottle），无锯齿回潮；对比 `test/android_probe/mipmap_before_after.png`、`bias_cmp_3panel.png`、`bottle_bias_cmp_4x.png`；bottle 判折拒绝、warp slope 0.567 不变 |
 | Android 遮挡（shader 路径） | `--ez probe_occl true` 合成 mask（左半黑/右半白）+ 导出像素采样 | 贴花橙色像素左半 **0** 个（未开 30110），边界正好落在中线，右半保留 |
 | Android 遮挡（真模型） | `--ez probe_occl_on true`（MediaPipe DeepLab-V3，512 长边） | face.png fgPct 67.4% → 脸部贴花完全挡住，只露两侧背景上的端头；bottle.png fgPct 18.9% → 瓶身当 'bottle' 前景挡住（见边界） |
 
@@ -137,7 +141,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |
 | **深度模型口径与 iOS 不同** | Android 用 LiteRT 版 `depth_anything_v2_small_wi8_afp32.tflite`（Apache-2.0，27.7MB，输入 686×518，输出相对深度实测 0.25~7.3 而非 0..1）；Warp 只看残差/跨度，不受量纲影响 |
-| **自动折角只支持一条纵向折线** | 折线须穿过贴花框的上下两条边（横折/切角不折，按单平面处理）；两侧透视由深度平面决定（`f=0.8×宽` 是经验内参），两平面法线会朝吸附线「一致化」7~8° 以保证折痕处纹理不撕裂；折角模式下贴花 uv 框由平面决定（不再等于用户框四角，拖动手柄走 `FoldGeom.uvToImage`）；`FoldDetect` 目前只有 Kotlin（Android）版，iOS `Shaders.metal`/`Editor.swift` 尚未同步 |
+| **自动折角只支持一条纵向折线** | 折线须穿过贴花框的上下两条边（横折/切角不折，按单平面处理）；两侧透视由深度平面决定（`f=0.8×宽` 是经验内参），两平面法线会朝吸附线「一致化」7~8° 以保证折痕处纹理不撕裂；折角模式下贴花不再画四角虚线框（折弯后四角直线框跟不上），拖动/命中按 uv 空间判定（整张 uv 矩形都在命中范围内）；`FoldDetect` 目前只有 Kotlin（Android）版，iOS `Shaders.metal`/`Editor.swift` 尚未同步 |
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |

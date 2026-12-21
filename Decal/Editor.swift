@@ -185,6 +185,7 @@ final class Editor: ObservableObject {
         let sd = MTLSamplerDescriptor()
         sd.minFilter = .linear
         sd.magFilter = .linear
+        sd.mipFilter = .linear   // 贴花走 mipmap（无 mipmap 的纹理自动只用 level 0）
         sd.sAddressMode = .clampToEdge
         sd.tAddressMode = .clampToEdge
         sampler = dev.makeSamplerState(descriptor: sd)
@@ -315,7 +316,7 @@ final class Editor: ObservableObject {
 
     private func setDecalCG(_ cg: CGImage) {
         decalAspect = Double(cg.height) / Double(cg.width)
-        decalTex = tex(cg)
+        decalTex = tex(cg, mipmapped: true)   // 缩小的贴花要 mipmap，否则字形边缘锯齿
     }
 
     /// 解码并「烘焙」EXIF 方向，同时把最长边压到 maxPixel。
@@ -412,9 +413,9 @@ final class Editor: ObservableObject {
     /// 纹理统一走 TextureIO：显式按 RGBA8 画一遍再上传。
     /// 不用 MTKTextureLoader —— 它按 CGImage 的 bitmapInfo 自己猜格式，猜错时不报错，
     /// 只是照片整体发蓝、贴图发虚像透明的（真机上报过）。
-    private func tex(_ cg: CGImage) -> MTLTexture? {
+    private func tex(_ cg: CGImage, mipmapped: Bool = false) -> MTLTexture? {
         guard let device else { return nil }
-        return TextureIO.bgra8(from: cg, device: device)
+        return TextureIO.bgra8(from: cg, device: device, mipmapped: mipmapped)
     }
 
     // ---------------------------------------------------------------- 布局
@@ -497,24 +498,6 @@ final class Editor: ObservableObject {
             b *= f
         }
         return (a, b)
-    }
-
-    func decalQuadImage() -> [CGPoint] {
-        guard let hMat else { return [] }
-        let (hu2, hv2) = decalHalf()
-        let rad = rot * .pi / 180
-        let c = cos(rad), s = sin(rad)
-        let unit: [(Double, Double)] = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
-        return unit.compactMap { pair -> CGPoint? in
-            let (a, b) = pair
-            let du = a * hu2 * c - b * hv2 * s
-            let dv = a * hu2 * s + b * hv2 * c
-            return hMat.map(Double(center.x) + du, Double(center.y) + dv)
-        }
-    }
-
-    func decalQuadScreen() -> [CGPoint] {
-        decalQuadImage().map(toScreen)
     }
 
     private func contactImgPx() -> Double {
@@ -712,26 +695,34 @@ final class Editor: ObservableObject {
         guard hasPhoto, hMat != nil else { return }
         let ip = toImage(loc)
 
-        // 角点优先：手指落在角点附近就是要拖角，不管当前是哪个模式。
-        // 以前只在「四点」模式下能拖角，切到「贴花」后点框就"没反应"了。
+        // 「贴花」模式先判贴花（uv 空间，不画四角框）：必须先于角点，否则小框里点贴花会抓到最近角点，
+        // 手一落角跳到手指下 → 区域选框被拽偏。手柄在贴花外时仍可抓（走下面的角点分支）。
+        if mode == .decal,
+           let uv0 = hInv?.map(Double(ip.x), Double(ip.y)) {
+            let (hw, hh) = decalHalf()
+            let du = Double(uv0.x - center.x)
+            let dv = Double(uv0.y - center.y)
+            let rad = rot * .pi / 180
+            let lx = du * cos(rad) + dv * sin(rad)
+            let ly = -du * sin(rad) + dv * cos(rad)
+            if abs(lx) <= hw && abs(ly) <= hh {
+                drag = .decal(uv0: uv0, c0: center)
+                return
+            }
+        }
+
+        // 角点命中半径 24pt（可见手柄 r=12pt，48pt 直径触控目标）。
+        // 原来 44pt 半径在小框里覆盖整块贴花 → 拖贴花变成抓角，选框被拽偏。
         var bi = -1
         var bd = Double.greatestFiniteMagnitude
         for (i, c) in corners.enumerated() {
             let d = hypot(Double(c.x - ip.x), Double(c.y - ip.y))
             if d < bd { bd = d; bi = i }
         }
-        if bd * Double(k) <= 44 {
+        if bd * Double(k) <= 24 {
             drag = .corner(bi)
             impact.impactOccurred()          // 抓到角了，给一次轻震
             if !hint.isEmpty { hint = "" }   // 一动手就把提示收掉，别一直压在照片上
-            return
-        }
-
-        // 没点中角点：只有「贴花」模式才拖贴花，避免在调四角时把贴花拖跑
-        if mode == .decal,
-           pointInPoly(ip, decalQuadImage()),
-           let uv0 = hInv?.map(Double(ip.x), Double(ip.y)) {
-            drag = .decal(uv0: uv0, c0: center)
         }
     }
 
@@ -780,22 +771,6 @@ final class Editor: ObservableObject {
         pinching = false
         // 松手才定锚点，避免拖动时整张贴花亮度跳
         if hasPhoto, hMat != nil { recomputeAnchor(); rebuildWarp() }
-    }
-
-    private func pointInPoly(_ p: CGPoint, _ poly: [CGPoint]) -> Bool {
-        guard poly.count >= 3 else { return false }
-        var inside = false
-        var j = poly.count - 1
-        for i in 0..<poly.count {
-            let xi = poly[i].x, yi = poly[i].y
-            let xj = poly[j].x, yj = poly[j].y
-            if (yi > p.y) != (yj > p.y),
-               p.x < (xj - xi) * (p.y - yi) / (yj - yi + 1e-12) + xi {
-                inside.toggle()
-            }
-            j = i
-        }
-        return inside
     }
 
     // ---------------------------------------------------------------- 渲染

@@ -4,9 +4,7 @@ import com.wancai.decal.shared.DepthData
 import com.wancai.decal.shared.FoldGeom
 import com.wancai.decal.shared.Mat3
 import com.wancai.decal.shared.Pt
-import kotlin.math.cos
 import kotlin.math.min
-import kotlin.math.sin
 
 enum class Tool { CORNER, DECAL }
 
@@ -80,20 +78,4 @@ class DecalState {
         return Pt((x - ox) / k, (y - oy) / k)
     }
 
-    /** 贴花四角在图像坐标中的位置（与 Swift Editor.decalQuadImage 同公式）。 */
-    fun decalQuadImage(): List<Pt> {
-        val h = hMat ?: return emptyList()
-        val rad = rot * Math.PI / 180.0
-        val c = cos(rad)
-        val s = sin(rad)
-        val unit = listOf(-1.0 to -1.0, 1.0 to -1.0, 1.0 to 1.0, -1.0 to 1.0)
-        val f = fold
-        return unit.mapNotNull { (a, b) ->
-            val du = a * halfW * c - b * halfH * s
-            val dv = a * halfW * s + b * halfH * c
-            val u = center.x + du
-            val v = center.y + dv
-            if (f != null) f.uvToImage(u, v) else h.map(u, v)
-        }
-    }
 }
