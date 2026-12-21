@@ -127,6 +127,7 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | Android 遮挡（真模型） | `--ez probe_occl_on true`（MediaPipe DeepLab-V3，512 长边） | face.png fgPct 67.4% → 脸部贴花完全挡住，只露两侧背景上的端头；bottle.png fgPct 18.9% → 瓶身当 'bottle' 前景挡住（见边界） |
 | Android 自动判断链（折角优先 → 单平面） | `FoldBuildingTest.autoFoldFindsCubeCrease` + 模拟器 building/bottle/wall_crop/face 整图探针（不给角点） | 载图自动贴合先判折角、无折角再判单平面：`FoldDetect.auto` 4×3 粗网格（tile 0.42×0.52、stride 3、200 次 RANSAC）找候选折痕 → 粗指标/纵向/折线有效深度预筛 → 按边缘强度排序 → 以折痕中点居中 0.30W×0.32H 框走七项门禁 → 折痕 5 点深度有效（排除外推到天空的假折线）。building.png 自动选中白立方体竖棱：`auto fold ok | cov2=0.56 ratio=0.95 lenf=0.58 pmin=0.32 cont=0.031 pur=0.98 score=30.8`，quad (587.9,223.7)-(881.9,434.3)、折线 (692.8,223.7)-(758.1,434.3)，提示「已按画面折角自动贴合」，截屏 `test/android_probe/autofold_final_final.png` 里 MAX 跨竖棱连续折弯；bottle / face 折角拒绝（bottle 1.3s，face auto no candidates），bottle/face 平面拒绝行为不变（warp slope 0.567 / 0.571）。**视觉折角（台阶式凸出体，wall_crop）**：白墙相对玻璃幕墙凸出，但深度模型把两面抹成近似同一平面（二面角仅 ~5°），深度双平面天生认不出 → `auto()` 在深度链拒绝后进 `visualAuto`：① `edgeRuns` 强竖边候选（`|gx|>1.3|gy|` 列能量全图均值 ≥9.0、平滑列最长持续段 ≥0.18 图高、间距 5% 宽去重）→ x=332.5（玻璃竖框，右侧无收敛线族→拒）、x=209.5（白墙左竖边 ✓）；② `snap` 吸附成 (213.6,173.1)-(205.4,265.9)（与白墙边界线 x=−0.0927y+228.71 一致）；③ 框内折线两侧各拟合深度平面 cov 0.48/0.45（门槛 ≥0.25）；④ 折线两侧各向图像扩展用竖缝族+横缝族两组线求消失点：右侧 V(338.3,−974.5 rms0.99 4/5)+H(1730.8,273.8 rms0.57 3/5) → 图像法线 tilt 17.0°，左侧无完整线族（L 用深度法线）；⑤ 二面角 15.2°（10°~75°）→ `FoldGeom.split(…, vp=FoldVp)` 整流双单应（折线改走「吸附线中点→竖向消失点」的像点、右侧 v 的分子 e 过横向消失点、左侧深度法线掰到 ⟂qv、两平面钉同一三维锚点）→ 折线上左右 uv 重合、u0=0.50；模拟器 wall_crop 整图探针：`auto fold ok visual ok(x=209.5) | edge=10.7 dih=15.2 cov=0.48/0.45 lenf=0.65 | L depth | R img … tilt=17.0`、`uploadFold … u0=0.500`、提示「已按画面折角自动贴合」，截屏 `test/android_probe/wallfold_final.png` / 放大 `wallfold_zoom.png`：MA 随玻璃幕墙斜线（~8°）、X 随白墙砖缝（~2°）折弯且跨缝连续（Auto 972ms 模拟器 debug）；回归 `FoldBuildingTest.autoFoldFindsStepWallEdge`（wall_crop 命中 + 折线贴合白墙边 + FoldGeom 非空 + u0/缝合/往返 + face 不误判）。模拟器 debug 包 building 自动折角 1.5s（粗搜 0.58s + 2 次门禁，真机未测）。RANSAC 打分改 ≤4096 伪随机抽样 + 紧凑数组（同口径，调试包 ART 下快数倍） |
 | Android 自动透视贴合（PlaneFit） | `./gradlew :shared:jvmTest`（PlaneFitTest 6 条）+ 模拟器 wall_crop/bottle/building 真实深度 dump 与探针 | wall_crop 现由视觉折角先行命中，PlaneFit 只在无折角时用；判据：内点覆盖 cov≥0.45、中心窗口中心In≥0.45 且中心像素残差 ≤ max(3%跨度, 10%平面深度)、残差 rms≤0.05、倾角 2°~60°、画面四角无地平线，且必须有折角（折角优先）。wall_crop（360×290 玻璃幕墙斜拍）`auto plane ok tilt=27.3 cov=0.49 centerIn=0.51 rms=0.015` → quad=[(68.5,75),(302.4,88.2),(349.2,237.8),(56.6,266)] 贴花按透视梯形贴合；bottle 中心是瓶身前景 → `reject center-off-plane (centerIn=0.00 cRes=4.07 vs cTol=0.127)`、building 多平面 → `reject too-oblique (69.6°)`，均退回整图框不误贴；RANSAC 迭代在 ≤16k 抽样点上算（真机 ~几十 ms），内点/重拟合仍用全量 |
+| Android 检查更新（临时局域网更新服务） | 模拟器 2→3→5→6 全链路（`probe_update` 探针）+ 日志/截图 | `publish_update.py` 发布 build 2 装进模拟器；再发布 build 3 后 App 内「检查更新」：`update latest=3 current=2` → 弹窗「发现新版本 v1.0 · build 3」（当前版本 / 102.6 MB / 更新说明 / 服务器）→「立即下载」8~9s 下完 107617249B、sha256 校验通过 → 系统安装器「Do you want to update this app?」点 Update → `versionCode=3`（`update_dialog.png` / `update_installer.png` / `update_after.png`）；升级后空态显示 `v1.0 (build 3) · 检查更新`（`update_home.png`），再点弹「已是最新版本」（`update_latest.png`）；清数据后用默认局域网地址 `http://192.168.31.82:8765/` 也通；载图后底部第 3 行 5 个 chip（照片/拍/贴图/重置/更新）不挤，点「更新」同链路（`update_chip.png` / `update_chip_dialog.png`）；无「安装未知应用」权限（appops ignore）：下载完跳系统授权页（`update4_settings.png`），授权返回回调 `update install permission result can=true apk=update.apk` → 自动拉起安装器 → `versionCode=6`。服务器 HTTP/1.0 时 Android `HttpURLConnection` 末尾偶发少收几字节报 `unexpected end of stream`，改 HTTP/1.1 后稳定；真机未测。 |
 | Android 载图进度条 | 模拟器探针截图 `test/android_probe/progwall_*.png`（2s 间隔抓） | 相册/拍照/换贴图统一：全屏半透明遮罩 + 居中卡片（文案 + 百分比 + 水平进度条）。阶段：读取照片 5% → 分析光照 15% → 识别前景 30% → 估算深度 55% → 匹配画面透视 82% → 准备画布 96%；换贴图 20% → 70%；结束/失败清零；导出保存不显示。遮罩挡点击并压暗底下的空态文案（`progwall_5.png` 82% 截图；换贴图后自定义 MAX 贴图按透视贴合） |
 
 Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~3.4s、遮挡 infer 1.46~1.7s
@@ -150,6 +151,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
+| **检查更新是局域网临时服务** | 仅 Android debug 包：更新服务器是开发电脑上的 `test/publish_update.py` / `test/update_server.py`（端口 8765，后台运行），手机与电脑必须同一 Wi-Fi 且电脑开机、服务在跑；不走外网/应用商店，没有灰度、差分包与回滚（每次整包 ~103MB，局域网 8~9s）；覆盖安装要求同包名同 debug 签名；iOS 无此功能（iOS 仍走 CI 出未签名 ipa） |
 
 ## 构建
 
@@ -181,6 +183,32 @@ bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校�
 ./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```
+
+
+### 检查更新（临时局域网更新服务）
+
+App 空态页底部「v1.0 (build N) · 检查更新」和载图后底部面板的「更新」chip 都能检查更新：
+拉 `<服务器>/update.json` → 对比 `BuildConfig.VERSION_CODE` → 有新版本弹窗（版本号 / 安装包大小 / 更新说明）→
+「立即下载」显示 MB + 百分比进度（下载到 `cache/update.apk`，按 sha256 校验）→ 拉起系统安装器安装；
+已是最新则弹「已是最新版本」。首次安装要允许「安装未知应用」，授权返回后自动继续装（不用重下 100MB）。
+服务器地址默认在打包时写入（`dist/update_base.txt` → `BuildConfig.UPDATE_BASE_URL`），
+也能在更新弹窗里点「服务器地址」改成任意 URL（存 SharedPreferences）。
+
+发布一次更新（自增版本号 → 打包 → 写 manifest → 确保服务在跑）：
+
+```bash
+python test/publish_update.py -m "这次改了什么"     # Windows / macOS，Python 3.8+
+```
+
+产物在 `dist/update/`（gitignore）：`update.json`（versionCode / versionName / apk / size / sha256 / notes）、
+`decal-latest.apk`、`index.html`（浏览器直下页）、`server.log`；服务是 `test/update_server.py`
+（`SimpleHTTPRequestHandler`，默认端口 8765，HTTP/1.1 + `Cache-Control: no-store`，
+`publish_update.py` 会在后台拉起它，已在监听就复用）。版本号在根目录 `version.properties`（`VERSION_CODE` / `VERSION_NAME`）。
+手机和电脑连同一 Wi-Fi：浏览器打开 `http://<电脑IP>:8765/` 装第一次，之后 App 里点「检查更新」即可。
+连不上多半是 Windows 防火墙拦了 Python（弹窗点允许，或管理员执行
+`netsh advfirewall firewall add rule name="decal update 8765" dir=in action=allow protocol=TCP localport=8765`）。
+换 Wi-Fi / 电脑 IP 变了：App 里改「服务器地址」，或重跑发布脚本（写入新默认地址并打进新包）。
+探针：`--es probe_update_url http://10.0.2.2:8765/ --ez probe_update true`（模拟器用 10.0.2.2 访问宿主机）。
 
 Debug 包支持启动探针（和 iOS `-probe-photo` 同链路，仅 debuggable 生效）：
 
