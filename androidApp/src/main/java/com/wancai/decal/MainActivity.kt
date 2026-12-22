@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private var chipDepth: TextView? = null
     private var chipBlack: TextView? = null
     private var chipBlend: TextView? = null
+    private var chipText: TextView? = null
     private var btnSave: TextView? = null
 
     /** 检查更新/下载中，防重复点。 */
@@ -100,6 +101,8 @@ class MainActivity : ComponentActivity() {
     private var pendingDumpDepth = false
     /** 探针：首图就绪后再换贴图（loadDecal 现在有 busy 守卫，不能和载图同时抢跑）。 */
     private var pendingProbeDecal: String? = null
+    /** 探针：首图就绪后直接应用一张渐变填充 + 渐变描边的文字贴花（验渲染/着色/导出）。 */
+    private var pendingText = false
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -213,6 +216,7 @@ class MainActivity : ComponentActivity() {
                 pendingPhoto2 = intent.getStringExtra("probe_photo2")
                 pendingCorners = intent.getStringExtra("probe_corners")
                 pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
+                pendingText = intent.getBooleanExtra("probe_text", false)
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
@@ -281,8 +285,25 @@ class MainActivity : ComponentActivity() {
         chipDepth?.let { setChipOn(it, s.showingDepth) }
         chipBlack?.let { setChipOn(it, s.decalBlackRemoved) }
         chipBlend?.let { setChipOn(it, s.blend != 0) }
+        chipText?.let { setChipOn(it, s.decalIsText) }
         btnSave?.text = if (model.busy) "…" else "保存"
 
+        if (pendingText && !model.busy && s.hasPhoto) {
+            pendingText = false
+            val st = TextDecalStyle().apply {
+                text = "贴花"
+                fillMode = TextDecalStyle.FILL_GRADIENT
+                fillColor = 0xFFFFD166.toInt()
+                fillColor2 = 0xFFFF3D7F.toInt()
+                fillAngle = 90f
+                strokeMode = TextDecalStyle.STROKE_GRADIENT
+                strokeColor = 0xFF7CF5FF.toInt()
+                strokeColor2 = 0xFF7C5CFF.toInt()
+                strokeAngle = 90f
+                strokeWidth = 10f
+            }
+            model.applyTextDecal(st)
+        }
         if (pendingOcclProbe && !model.busy) {
             pendingOcclProbe = false
             model.setProbeOcclusion()
@@ -531,6 +552,9 @@ class MainActivity : ComponentActivity() {
         val blackChip = makeChip("去黑") { model.toggleBlackBg() }
         chipBlack = blackChip
         row4.addView(blackChip, chipParams())
+        val textChip = makeChip("文字") { openTextDialog() }
+        chipText = textChip
+        row4.addView(textChip, chipParams())
 
         btnSave = TextView(this).apply {
             text = "保存"; textSize = 13f
@@ -584,6 +608,13 @@ class MainActivity : ComponentActivity() {
         box.addView(sb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         onMount(sb, v)
         return box
+    }
+
+    /** 打开「文字」编辑对话框（文字 + 填充颜色/渐变 + 描边颜色/渐变），应用后替换贴花。 */
+    private fun openTextDialog() {
+        TextDecalDialog(this, model.textStyle) { st ->
+            model.applyTextDecal(st)
+        }.show()
     }
 
     private fun chooseBlend() {

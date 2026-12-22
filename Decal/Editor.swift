@@ -60,6 +60,8 @@ final class Editor: ObservableObject {
     @Published var contact: Double = 0.0
     /// 图层混合模式：0=正常，1=溶解，2..26 与 PS 列表同序（见 decalBlendNames）
     @Published var blend: Int = 0
+    /// 文字贴花最近一次样式（点「文字」时回填编辑面板，方便在原基础上改）
+    var textStyle = TextDecalStyle()
     @Published var hint: String = ""
     @Published var hasPhoto = false
     @Published var busy = false
@@ -323,6 +325,19 @@ final class Editor: ObservableObject {
     private func setDecalCG(_ cg: CGImage) {
         decalAspect = Double(cg.height) / Double(cg.width)
         decalTex = tex(cg, mipmapped: true)   // 缩小的贴花要 mipmap，否则字形边缘锯齿
+    }
+
+    /// 应用文字贴花：文字渲染成透明底贴花图并替换纹理（与 Android applyTextDecal 同语义）。
+    func applyTextDecal(_ style: TextDecalStyle) {
+        guard let cg = TextDecal.render(style) else {
+            toast = "请输入文字"
+            return
+        }
+        textStyle = style
+        setDecalCG(cg)
+        recomputeJ()
+        invalidate()
+        toast = "文字贴花已应用"
     }
 
     /// 解码并「烘焙」EXIF 方向，同时把最长边压到 maxPixel。

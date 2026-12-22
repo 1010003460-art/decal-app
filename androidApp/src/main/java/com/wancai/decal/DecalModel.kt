@@ -96,6 +96,9 @@ class DecalModel(
     private var decalSrcW = 0
     private var decalSrcH = 0
 
+    /** 文字贴花最近一次样式（点「文字」时回填对话框，方便在原来的基础上改）。 */
+    var textStyle: TextDecalStyle = TextDecalStyle()
+
     /** 自动折角那一次的结果（折角几何 + 折线/两平面），reset 时连贴花一起恢复。 */
     private var autoFold: FoldRun? = null
 
@@ -652,6 +655,7 @@ class DecalModel(
                 decalSrcW = w
                 decalSrcH = h
                 state.decalBlackRemoved = false
+                state.decalIsText = false
                 state.decalAspect = h.toDouble() / w
                 renderer.decalData = ImgData(w, h, rgba)
                 recomputeHalf()
@@ -699,6 +703,50 @@ class DecalModel(
         toast("已去掉黑色背景 · 再点「去黑」可恢复")
     }
 
+    /**
+     * 用「文字」生成贴花图（透明底；填充单色/渐变 + 描边单色/渐变）并替换贴花纹理。
+     * 画布尺寸按文字自适应（2× 超采样，长文自动换行/缩字号），比例回填 decalAspect 供半宽半高计算。
+     */
+    fun applyTextDecal(style: TextDecalStyle) {
+        val s = state
+        val st = style.copy().also { it.text = it.text.trim() }
+        if (st.text.isEmpty()) {
+            toast("请输入文字")
+            return
+        }
+        val bmp = TextDecal.render(st) ?: run {
+            toast("文字渲染失败（内容太长或字号异常）")
+            return
+        }
+        val w = bmp.width
+        val h = bmp.height
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        bmp.recycle()
+        val rgba = decalRgba(px, w, h, removeBlack = false)
+        textStyle = st.copy()
+        decalSrc = px
+        decalSrcW = w
+        decalSrcH = h
+        s.decalBlackRemoved = false
+        s.decalIsText = true
+        s.decalAspect = h.toDouble() / w
+        renderer.decalData = ImgData(w, h, rgba)
+        recomputeHalf()
+        rebuildWarp()
+        requestRender?.invoke()
+        onUI?.invoke()
+        android.util.Log.i(
+            "Decal",
+            "text decal ${w}x${h} size=%.1f fill=%d #%06X..#%06X stroke=%d #%06X..#%06X w=%.1f".format(
+                st.fontSize, st.fillMode,
+                0xFFFFFF and st.fillColor, 0xFFFFFF and st.fillColor2,
+                st.strokeMode, 0xFFFFFF and st.strokeColor, 0xFFFFFF and st.strokeColor2, st.strokeWidth,
+            ),
+        )
+        toast("文字贴花已应用")
+    }
+
     private fun installDefaultDecal() {
         val w = 1024
         val h = 340
@@ -728,6 +776,7 @@ class DecalModel(
         val baseline = h / 2f - (fm.ascent + fm.descent) / 2f + 8f
         c.drawText("MAX", w / 2f, baseline, tp)
         state.decalAspect = h.toDouble() / w
+        state.decalIsText = false
         renderer.decalData = ImgData(w, h, bitmapToRgba(bmp, premultiply = true))
         bmp.recycle()
     }

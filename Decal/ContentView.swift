@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var decalItem: PhotosPickerItem?
     @State private var showCamera = false
+    @State private var showTextSheet = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -67,6 +68,9 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker(isPresented: $showCamera) { data in ed.setPhoto(data) }
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showTextSheet) {
+            TextDecalSheet(ed: ed, initial: ed.textStyle)
         }
     }
 
@@ -201,6 +205,11 @@ struct ContentView: View {
                 .pickerStyle(.menu)
                 .tint(.white)
                 Spacer(minLength: 0)
+                Button { showTextSheet = true } label: {
+                    Text("文字").chipBG()
+                }
+                .buttonStyle(.plain)
+                .frame(width: 64)
             }
             HStack(spacing: 6) {
                 PhotosPicker(selection: $photoItem, matching: .images) {
@@ -401,5 +410,117 @@ private extension View {
             .clipShape(RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9)
                 .stroke(on ? Color(red: 0.247, green: 0.416, blue: 0.471) : cLine))
+    }
+}
+
+// ---------------------------------------------------------------- 文字贴花面板
+
+/// 「文字」编辑 sheet：文字内容 + 字号/粗体 + 填充（单色/渐变）+ 描边（无/单色/渐变），
+/// 实时预览用同一套 TextDecal.render（preview 模式 1× 降采样），应用后替换贴花。
+private struct TextDecalSheet: View {
+    @ObservedObject var ed: Editor
+    @State private var st: TextDecalStyle
+    @Environment(\.dismiss) private var dismiss
+
+    init(ed: Editor, initial: TextDecalStyle) {
+        self.ed = ed
+        _st = State(initialValue: initial)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("文字") {
+                    TextEditor(text: $st.text)
+                        .frame(minHeight: 64)
+                        .font(.system(size: 16))
+                    HStack {
+                        Text("字号").foregroundStyle(cDim)
+                        Slider(value: $st.fontSize, in: 40...200)
+                        Text("\(Int(st.fontSize))")
+                            .monospacedDigit().frame(width: 34, alignment: .trailing)
+                    }
+                    Toggle("粗体", isOn: $st.bold)
+                }
+                Section("填充颜色") {
+                    Picker("填充", selection: $st.fillMode) {
+                        Text("单色").tag(0)
+                        Text("渐变").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    ColorPicker("填充颜色 1", selection: $st.fillColor, supportsOpacity: false)
+                    if st.fillMode == 1 {
+                        ColorPicker("填充颜色 2", selection: $st.fillColor2, supportsOpacity: false)
+                        HStack {
+                            Text("渐变角度").foregroundStyle(cDim)
+                            Slider(value: $st.fillAngle, in: 0...360)
+                            Text("\(Int(st.fillAngle))°")
+                                .monospacedDigit().frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                }
+                Section("文字描边") {
+                    Picker("描边", selection: $st.strokeMode) {
+                        Text("无").tag(0)
+                        Text("单色").tag(1)
+                        Text("渐变").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    if st.strokeMode != 0 {
+                        HStack {
+                            Text("描边宽度").foregroundStyle(cDim)
+                            Slider(value: $st.strokeWidth, in: 0...20)
+                            Text("\(Int(st.strokeWidth))")
+                                .monospacedDigit().frame(width: 28, alignment: .trailing)
+                        }
+                        ColorPicker("描边颜色 1", selection: $st.strokeColor, supportsOpacity: false)
+                        if st.strokeMode == 2 {
+                            ColorPicker("描边颜色 2", selection: $st.strokeColor2, supportsOpacity: false)
+                            HStack {
+                                Text("渐变角度").foregroundStyle(cDim)
+                                Slider(value: $st.strokeAngle, in: 0...360)
+                                Text("\(Int(st.strokeAngle))°")
+                                    .monospacedDigit().frame(width: 40, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+                Section("预览") {
+                    if let img = previewImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 110)
+                            .padding(6)
+                            .background(Color(red: 0.078, green: 0.090, blue: 0.106))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        Text("输入文字后这里显示预览")
+                            .font(.system(size: 12))
+                            .foregroundStyle(cDim)
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                    }
+                }
+            }
+            .navigationTitle("文字贴花")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        ed.applyTextDecal(st)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var previewImage: UIImage? {
+        guard let cg = TextDecal.render(st, preview: true) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }
