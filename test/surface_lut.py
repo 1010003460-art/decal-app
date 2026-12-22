@@ -275,20 +275,95 @@ def _sub_xy(gx, gy, ox, oy):
     return bil(gx), bil(gy)
 
 
+# ---- 轮廓样条（Catmull-Rom 闭合平滑）：通过全部原顶点、不收缩，把折角变圆 ----
+SMOOTH_STEP_PX = 2.5      # 样条采样步长（图像 px）
+SMOOTH_BAND_PX = 6.0      # 曲线附近带内用射线法判内外；带外沿用栅格 covered
+_RING = "unset"
+
+
+def _ordered_ring():
+    """边界边 → 有序闭合环（顶点 id）；非 2-正则单环返回 None（回退原始折线）。"""
+    edges = boundary()
+    adj = {}
+    for a, b in edges:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    if any(len(v) != 2 for v in adj.values()):
+        return None
+    start = edges[0][0]
+    ring = [start]
+    prev, cur = -1, start
+    while True:
+        nx = adj[cur]
+        nxt = nx[0] if nx[0] != prev else nx[1]
+        if nxt == start:
+            break
+        if len(ring) > len(adj):
+            return None
+        ring.append(nxt)
+        prev, cur = cur, nxt
+    return ring if len(ring) == len(adj) else None
+
+
+def smooth_boundary(pts):
+    """有序环 → Catmull-Rom 采样折线 (P,2) 图像 px；环异常时回退边端点。"""
+    global _RING
+    if _RING == "unset":
+        _RING = _ordered_ring()
+    P = pts[:, :2].astype(np.float64) * np.array([W, H], dtype=np.float64)
+    if _RING is None:
+        out = []
+        for a, b in boundary():
+            out.append(P[a]); out.append(P[b])
+        return np.asarray(out, dtype=np.float64)
+    ring = _RING
+    m = len(ring)
+    out = []
+    for i in range(m):
+        p0 = P[ring[(i - 1) % m]]
+        p1 = P[ring[i]]
+        p2 = P[ring[(i + 1) % m]]
+        p3 = P[ring[(i + 2) % m]]
+        seg = float(np.hypot(*(p2 - p1)))
+        steps = int(clamp(np.floor(seg / SMOOTH_STEP_PX + 0.5), 1, 32))
+        for s in range(steps):
+            t = s / steps
+            t2 = t * t
+            t3 = t2 * t
+            q = 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                       + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+            out.append(q)
+    return np.asarray(out, dtype=np.float64)
+
+
 def _sdf_to_boundary(pts, gx, gy, inside):
-    """网格点到人脸网格边界多边形（边界边）的距离；inside 为真取正、否则取负。"""
+    """网格点到平滑轮廓的有向距离（px；轮廓内正、外负）。"""
+    if _ordered_ring() is None:
+        return np.where(inside, 1.0, -1.0)
+    poly = smooth_boundary(pts)
+    nxt = np.roll(poly, -1, axis=0)
     fx = gx.ravel(); fy = gy.ravel()
     dmin = np.full(fx.size, 1e18)
-    for a, b in boundary():
-        ax, ay = float(pts[a, 0]) * W, float(pts[a, 1]) * H
-        bx, by = float(pts[b, 0]) * W, float(pts[b, 1]) * H
+    for (ax, ay), (bx, by) in zip(poly, nxt):
         vx, vy = bx - ax, by - ay
         l2 = max(vx * vx + vy * vy, 1e-12)
         t = np.clip(((fx - ax) * vx + (fy - ay) * vy) / l2, 0.0, 1.0)
         dd = np.hypot(fx - (ax + t * vx), fy - (ay + t * vy))
         dmin = np.minimum(dmin, dd)
     dmin = dmin.reshape(gx.shape)
-    return np.where(inside, dmin, -dmin)
+    ins = inside.copy()
+    band = dmin < SMOOTH_BAND_PX
+    if band.any():
+        px_ = gx[band]; py_ = gy[band]
+        cnt = np.zeros(px_.size, dtype=np.int32)
+        for (ax, ay), (bx, by) in zip(poly, nxt):
+            if ay == by:
+                continue
+            cr = (ay > py_) != (by > py_)
+            xint = ax + (py_ - ay) * (bx - ax) / (by - ay)
+            cnt += (cr & (px_ < xint)).astype(np.int32)
+        ins[band] = (cnt & 1) == 1
+    return np.where(ins, dmin, -dmin)
 
 
 def build_grid(gx, gy, pts, tris, depth=None, photo=None):
@@ -371,6 +446,7 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         ph, pw = photo.shape[:2]
         skin_frac = np.zeros((rows, cols))
         dark_frac = np.zeros((rows, cols))
+        near = rr_idx >= jaw_row[None, :]     # 只算下颌行及以下（3×3 平滑只用到这些行）
         for iy in range(SKIN_SUB):
             oy = (iy + 0.5) / SKIN_SUB
             for ix in range(SKIN_SUB):
@@ -378,8 +454,8 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
                 sx_, sy_ = _sub_xy(gx, gy, ox, oy)
                 xi = np.clip(sx_.astype(np.int32), 0, pw - 1)
                 yi = np.clip(sy_.astype(np.int32), 0, ph - 1)
-                skin_frac += is_skin[yi, xi]
-                dark_frac += is_dark[yi, xi]
+                skin_frac += np.where(near, is_skin[yi, xi], 0)
+                dark_frac += np.where(near, is_dark[yi, xi], 0)
         skin_frac /= SKIN_SUB * SKIN_SUB
         dark_frac /= SKIN_SUB * SKIN_SUB
         cell_px = max(np.hypot(gx[-1, 0] - gx[0, 0], gy[-1, 0] - gy[0, 0]) / max(rows - 1, 1), 1e-6)
