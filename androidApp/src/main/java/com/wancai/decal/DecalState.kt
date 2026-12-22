@@ -48,6 +48,8 @@ class DecalState {
     // ---- 贴图「去黑」：手动操作（均匀黑底的商品图/截图；透明 PNG 不受影响）----
     /** 当前贴图是否已手动去掉黑底；默认不带自动处理，用户点底栏「去黑」才生效，再点恢复原图。 */
     @Volatile var decalBlackRemoved = false
+    /** 当前贴花由「文字」生成（用于高亮「文字」chip；换贴图/默认贴花置回 false）。 */
+    @Volatile var decalIsText = false
 
     // ---- 舞台（画布像素）----
     @Volatile var stageW = 0.0
