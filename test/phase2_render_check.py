@@ -6,6 +6,7 @@
     --es probe_corners "134,406,554,406,554,616,134,616" --ez probe_dump_warp true --ez probe_save true
 用法：python test/phase2_render_check.py [dump] [app_jpg]
 """
+import argparse
 import sys
 
 import numpy as np
@@ -27,14 +28,28 @@ BOX = (205, 455, 485, 570)   # 对比区域 x0,y0,x1,y1
 
 
 def main():
-    dump_path = sys.argv[1] if len(sys.argv) > 1 else str(HERE / "android_probe/phase2/warp_dump.bin")
-    app_path = sys.argv[2] if len(sys.argv) > 2 else str(HERE / "android_probe/phase2/face_phase2.jpg")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dump", nargs="?", default=str(HERE / "android_probe/phase2/warp_dump.bin"))
+    ap.add_argument("app", nargs="?", default=str(HERE / "android_probe/phase2/face_phase2.jpg"))
+    ap.add_argument("--decal", default=str(HERE / "decal.png"))
+    ap.add_argument("--corners", default="134,406,554,406,554,616,134,616")
+    ap.add_argument("--box", default="0.5,0.5,0.3,0.1992,0.0", help="center.x,center.y,halfW,halfH,rot")
+    ap.add_argument("--crop", default="205,455,485,570", help="x0,y0,x1,y1")
+    a = ap.parse_args()
+    global CORNERS, CENTER, HALF, BOX, SHADE
+    cv = [float(v) for v in a.corners.split(",")]
+    CORNERS = [(cv[0], cv[1]), (cv[2], cv[3]), (cv[4], cv[5]), (cv[6], cv[7])]
+    bx = [float(v) for v in a.box.split(",")]
+    CENTER = (bx[0], bx[1])
+    HALF = (bx[2], bx[3])
+    BOX = tuple(int(float(v)) for v in a.crop.split(","))
+    dump_path, app_path = a.dump, a.app
     raw = open(dump_path, "rb").read()
     cols, rows = np.frombuffer(raw[:8], dtype=">i4")
     lut = np.frombuffer(raw[8:], dtype=">f4").reshape(rows, cols, 4)
 
     face = np.asarray(Image.open(HERE / "face.png").convert("RGB"), np.float32) / 255.0
-    decal = np.asarray(Image.open(HERE / "decal.png").convert("RGBA"), np.float32) / 255.0
+    decal = np.asarray(Image.open(a.decal).convert("RGBA"), np.float32) / 255.0
     H, W = face.shape[:2]
     dh, dw = decal.shape[:2]
 

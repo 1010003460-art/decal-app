@@ -78,12 +78,12 @@ project.yml           XcodeGen 工程描述
 shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
   Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16；lut2D 双向 u′·v′ 为 Android/iOS 深度路径，lut 单向保留兼容）
-  FaceSurface.kt      人脸真 3D 曲面贴花 LUT（65×33 RGBA：478 点相机重建 + 898 三角光栅化 → 双向 3D 弧长 u′·v′ + 朝向剔除 + 唇下接触阴影）
+  FaceSurface.kt      人脸真 3D 披挂式 LUT（自适应 ~2px/格 ≤24000 格 RGBA：478 点相机重建 + 898 三角光栅化 → 脸轮廓裁剪 + 下颌以下接深度图续到脖子 → σ=11% 脸高 z 平滑 → 双向 3D 弧长 u′·v′ + 朝向剔除 + 唇下/下颌接触阴影）
   LightField.kt       128px 低频亮度场 + 3×3 模糊 + 全局参考白 anchorRef
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）+ 整图自动判断链 auto()
   PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
-  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest（40 条，`./gradlew :shared:jvmTest`）
+  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest / FaceSurfaceMountTest（45 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
@@ -120,7 +120,9 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 网格 LUT ↔ 全分辨率 3D 原型 | `test/face_warp3d.py` ③ vs `test/surface_lut.py` ②（同框 257×131，1×） | MAE **9.60/255**（边缘/双线性差异），字形与唇下暗带观感一致（`test/surface_lut_face.png`） |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
 | Android 曲面贴合接入（Phase 2） | `decal_test` 模拟器 face.png MAX（probe_corners 134,406,554,406,554,616,134,616 + `probe_dump_warp`） | `warp src=face grid=65x33 faceCov=0.732 uMid=0.601 time=24~77ms`；运行时 LUT 与 Python 镜像逐格对拍 u 4.3e-5 / v 9.3e-5 / occ 4.1e-3（夹具 5 位小数）/ sh 7.3e-4（`test/verify_phase2_lut.py`）；shader 全链路期望渲染 vs 导出 jpg：decal-only MAE 4.76/255、p50 2.4（`test/phase2_render_check.py`，`test/android_probe/phase2/`）；瓶身无人脸回退 `src=depth2d grid=33x16 uMid=0.566`、v 恒等 dev 2.6e-4；建筑折角 `warp identity (fold mode)` 2×2 恒等 LUT 正常；shader 槽 4 改 RGBA32F + `uWarpSize`：B 通道乘 alpha、A 通道乘贴花亮度（唇下接触阴影） |
-| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 40 条） | 40/40 通过，与 Swift / Python 版同口径 |
+| 人脸披挂式升级（1+B，离线） | `test/surface_lut.py` ↔ `FaceSurfaceGoldenTest` / `FaceSurfaceMountTest` / `FaceSurfaceTest` | 主因：唇缘逐三角 z 尖刺 + u 逐行各自归一化 → 相邻行横向比例差 2.5×（只加密网格无效）；现 σ=clamp(0.11×脸高,8,48)=39.2px 高斯平滑前景 z 后再积分弧长，目标 ~2px/格自适应网格（MAX 框 127×64、整脸 126×193），脸轮廓两侧/上方裁掉（occ=0）、下颌以下接深度图（前景门控 `fg=clamp((d−0.35·med)/(0.20·med))`、逐列接缝锚定 `zFaceJaw + 0.5·b·(d−dJaw)`，b=−52.8px/深度）+ 下颌阴影带 clamp(0.10×脸高,6,40)=35.6px、强度 0.65×(1−t)^1.5；golden maxDiff 2.66e-5、coverage 0.661294；45/45 通过（新增：上方/两侧裁掉、下颌底部保留、深度背景裁掉、下颌阴影向下单调衰减、自适应网格随框缩放） |
+| Android 人脸披挂式（真实导出） | 模拟器 face.png 整脸棋盘格贴花（`decal_checker.png`，probe_corners 5,0,652,0,652,960,5,960 + `probe_dump_warp` + `probe_save`） | `warp src=face grid=126x193 faces=1 faceCov=0.405 uMid=0.551 box=(0.5,0.5,0.2892,0.3000,0.0) time=38ms`；运行时 LUT 对拍（`verify_phase2_lut.py --hu 0.30 --aspect 1.5390625` 按 App 同公式精确算 half）：u 7.2e-6 / v 5.9e-6 / occ 5.5e-3 / sh 1.7e-3 **PASS**；shader 全链路 vs 导出 `face_full_app.jpg`（`phase2_render_check.py --decal decal_checker.png --box … --crop 0,0,658,980`）：decal-only MAE 4.63/255、p50 2.0、p90 11.8（n=159923）；目视 `face_full_app.jpg`：额头/两颊/耳侧按脸轮廓裁掉、唇部字形平滑无锯齿、下颌阴影与下颌以下棋盘格随深度落到脖子（并继续覆盖到前景的毛衣至贴花框底）；MAX 框回归 `face_phase4.jpg` decal-only MAE 4.56/255、p50 2.4 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 45 条） | 45/45 通过，与 Swift / Python 版同口径 |
 | Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
 | Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
 | Android 拖框（角点）交互 | building.png Q1 折角 + `input motionevent` DOWN/MOVE/UP 真拖右上手柄；bottle.png 回归 | 修前两处：① 首图后控制条出现 stage 2209→1734，`onSurfaceChanged` 只更新 GL 侧，overlay 仍按 2209 绘制 → 手柄偏移 237px、点可见手柄实际抓到别的角，框和贴花骤变（`OverlayView.onSizeChanged` 取自身尺寸后手柄回到 (694,929)/(876,952)/(887,1067)/(705,1062)，`fix1_before_c.png`）；② 拖角点清 `fold` 退回单应平面、松手再异步重检 → 贴花拉平再折回（`fix1_drag_release_c.png` vs `fix1_drag_after_c.png`）；现拖动中沿用上次折线+两平面 `FoldGeom.split` 同步重算（u0 0.566→0.533→0.508 连续上传、无 warp lut active），`fix2_grid.png` 四态贴花连续折弯不跳；bottle 回归 accepted=false、slope 0.567 不变 |
@@ -152,7 +154,8 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 
 | 边界 | 说明 |
 |---|---|
-| **纵向弧长已双向；人脸真 3D 仅 Android** | 深度路径双向（u′/v′，Android + iOS，`Warp.lut2D`）；人脸 478 点真 3D（朝向剔除 + 唇下接触阴影）仅 Android（需 MediaPipe Tasks Vision），iOS 无人脸路径、只在深度 2D 上卷；`Warp.swift` 单测由 CI 的 `WarpCheck` 跑，真机/模拟器尚未实测 iOS 新链路 |
+| **纵向弧长已双向；人脸真 3D 仅 Android** | 深度路径双向（u′/v′，Android + iOS，`Warp.lut2D`）；人脸 478 点真 3D 披挂式仅 Android（需 MediaPipe Tasks Vision + 深度图），iOS 无人脸路径、只在深度 2D 上卷；`Warp.swift` 单测由 CI 的 `WarpCheck` 跑，真机/模拟器尚未实测 iOS 新链路 |
+| **人脸披挂式的边界** | z 平滑 σ=11% 脸高（MAX 框≈39px）会把小于它的鼻翼/唇珠起伏抹平（贴纸本来也跨不过去），保留下来的只有额头/脸颊/嘴唇/下巴的整体起伏；脸轮廓只按 478 点网格的每列最下覆盖格判定，头发/耳朵不单独建 3D；下颌以下只保留「脸列范围 ∩ 深度前景」，前景里的毛衣/衣领也跟着垂下来（不区分脖子与衣服），贴花框底部仍是硬边；整脸框 126×193 在主线程同步算 ~40~140ms（拖框/缩放可能掉帧）；MAX 小框仍是最佳体验 |
 | **强度和真实弧度有偏差** | `gain=0.7` 是按瓶身标的经验值。极粗的柱子（可见弧小于半圆）会略弱，极细的管子会略强 |
 | **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |

@@ -244,7 +244,8 @@ object Warp {
 
     // ---------------------------------------------------------------- 内部
 
-    private fun sample(d: DepthData, x: Float, y: Float): Double {
+    /** 深度图双线性采样（x/y 为深度图像素坐标）；FaceSurface 接下颌深度也用它。 */
+    internal fun sample(d: DepthData, x: Float, y: Float): Double {
         val fx = min(max(x, 0f), d.width - 1.001f)
         val fy = min(max(y, 0f), d.height - 1.001f)
         val x0 = fx.toInt()

@@ -9,8 +9,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * 用 test/surface_lut.py 产出的 golden 校验 Kotlin FaceSurface 与 numpy 镜像逐格一致。
- * fixture 已入库（test/fixtures/face_surface_input.bin / face_surface_lut.bin），CI 可跑。
+ * 用 test/surface_lut.py 产出的 golden 校验 Kotlin FaceSurface（A+B）与 numpy 镜像逐格一致。
+ * fixture 已入库（test/fixtures/face_surface_input.bin / face_surface_lut.bin），
+ * 深度用仓库里的 test/fold_proto/face.bin（大端 w,h + float32），CI 可跑。
  */
 class FaceSurfaceGoldenTest {
 
@@ -23,14 +24,24 @@ class FaceSurfaceGoldenTest {
         return FloatArray(b.size / 4) { bb.getFloat() }
     }
 
+    private fun readDepth(): DepthData? {
+        val f = find("test/fold_proto/face.bin") ?: return null
+        val b = f.readBytes()
+        val bb = ByteBuffer.wrap(b).order(ByteOrder.BIG_ENDIAN)
+        val w = bb.int
+        val h = bb.int
+        val v = FloatArray(w * h) { bb.float }
+        return DepthData(v, w, h)
+    }
+
     @Test
     fun matchesPythonPrototypeGridLut() {
         val inF = find("test/fixtures/face_surface_input.bin") ?: return
         val lutF = find("test/fixtures/face_surface_lut.bin") ?: return
         val pts = floats(inF)
         val golden = floats(lutF)
+        val depth = readDepth() ?: return
         assertTrue(pts.size == FaceSurface.nLandmarks * 3, "input size ${pts.size}")
-        assertTrue(golden.size == FaceSurface.cols * FaceSurface.rows * 4, "lut size ${golden.size}")
 
         val imgW = 658.0
         val imgH = 980.0
@@ -42,10 +53,13 @@ class FaceSurfaceGoldenTest {
         val lut = FaceSurface.lut(
             listOf(FaceLandmarks(pts)), ident,
             Pt((x0 + x1) / 2, (y0 + y1) / 2), (x1 - x0) / 2, (y1 - y0) / 2, 0.0, imgW, imgH,
+            depth,
         )
         assertNotNull(lut)
+        assertTrue(lut.cols == 127 && lut.rows == 64, "adaptive grid ${lut.cols}x${lut.rows}")
+        assertTrue(golden.size == lut.cols * lut.rows * 4, "lut size ${golden.size} vs ${lut.cols}x${lut.rows}")
         assertTrue(lut.usable, "coverage=${lut.coverage}")
-        assertTrue(abs(lut.coverage - 0.6569) < 0.002, "coverage=${lut.coverage}")
+        assertTrue(abs(lut.coverage - 0.661294) < 0.002, "coverage=${lut.coverage}")
 
         var maxDiff = 0.0
         var worst = ""

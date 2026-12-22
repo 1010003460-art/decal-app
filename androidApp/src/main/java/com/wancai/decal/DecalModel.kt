@@ -184,7 +184,7 @@ class DecalModel(
         var faceCov = -1.0
         if (h != null && faceLandmarks.isNotEmpty()) {
             val fl = FaceSurface.lut(
-                faceLandmarks, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH
+                faceLandmarks, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH, s.depth
             )
             if (fl != null) {
                 faceCov = fl.coverage

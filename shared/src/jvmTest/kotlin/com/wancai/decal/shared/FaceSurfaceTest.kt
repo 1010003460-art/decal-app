@@ -53,10 +53,10 @@ class FaceSurfaceTest {
         val pts = fixturePts() ?: return
         val l = lut(flat(pts)) ?: error("flat face should cover box")
         assertTrue(l.usable, "coverage=${l.coverage}")
-        for (r in 0 until FaceSurface.rows) {
-            for (c in 0 until FaceSurface.cols) {
-                assertEquals(c.toDouble() / (FaceSurface.cols - 1), l.u(r, c).toDouble(), 3e-3, "u[$r,$c]")
-                assertEquals(r.toDouble() / (FaceSurface.rows - 1), l.v(r, c).toDouble(), 3e-3, "v[$r,$c]")
+        for (r in 0 until l.rows) {
+            for (c in 0 until l.cols) {
+                assertEquals(c.toDouble() / (l.cols - 1), l.u(r, c).toDouble(), 3e-3, "u[$r,$c]")
+                assertEquals(r.toDouble() / (l.rows - 1), l.v(r, c).toDouble(), 3e-3, "v[$r,$c]")
             }
         }
     }
@@ -67,25 +67,25 @@ class FaceSurfaceTest {
         val base = fixturePts() ?: return
         val l = lut(withZ(base) { x, _ -> 0.1 * ((x - 0.5) / 0.1).pow(2) })
         assertNotNull(l)
-        val r = FaceSurface.rows / 2
+        val r = l.rows / 2
         fun slopeU(c: Int): Double =
-            (l.u(r, c + 1).toDouble() - l.u(r, c - 1).toDouble()) / 2.0 * (FaceSurface.cols - 1)
+            (l.u(r, c + 1).toDouble() - l.u(r, c - 1).toDouble()) / 2.0 * (l.cols - 1)
 
-        val mid = slopeU(FaceSurface.cols / 2)
+        val mid = slopeU(l.cols / 2)
         val left = slopeU(3)
-        val right = slopeU(FaceSurface.cols - 4)
+        val right = slopeU(l.cols - 4)
         assertTrue(mid < 0.95, "中心 u' 斜率应 <1（压缩）: $mid")
         assertTrue(maxOf(left, right) > mid * 1.2, "两侧应更陡: L=$left R=$right mid=$mid")
 
         // 柱面与 y 无关 → v' 接近恒等（允许三角网在 y 向的插值误差）
-        for (rr in 0 until FaceSurface.rows) {
-            for (c in 0 until FaceSurface.cols) {
-                assertEquals(rr.toDouble() / (FaceSurface.rows - 1), l.v(rr, c).toDouble(), 2e-2, "v[$rr,$c]")
+        for (rr in 0 until l.rows) {
+            for (c in 0 until l.cols) {
+                assertEquals(rr.toDouble() / (l.rows - 1), l.v(rr, c).toDouble(), 2e-2, "v[$rr,$c]")
             }
         }
         // 单调
-        for (rr in 0 until FaceSurface.rows) {
-            for (c in 1 until FaceSurface.cols) {
+        for (rr in 0 until l.rows) {
+            for (c in 1 until l.cols) {
                 assertTrue(l.u(rr, c) >= l.u(rr, c - 1) - 1e-6f, "u 非单调 r=$rr c=$c")
             }
         }
@@ -107,10 +107,10 @@ class FaceSurfaceTest {
             pts[q + 1] = (0.5 - 20.0 / imgH).toFloat()
         }
         val l = lut(pts) ?: error("cover failed")
-        val c = FaceSurface.cols / 2 // x = 329
+        val c = l.cols / 2 // x = 329
         var anyShadow = false
-        for (r in 0 until FaceSurface.rows) {
-            val y = cy - halfH + 2.0 * halfH * r / (FaceSurface.rows - 1)
+        for (r in 0 until l.rows) {
+            val y = cy - halfH + 2.0 * halfH * r / (l.rows - 1)
             val t = (y - 490.0) / 14.0
             val exp = if (t > 0 && t < 1) 0.7 * (1 - t).pow(1.5) else 0.0
             val got = l.contact(r, c).toDouble()
@@ -119,7 +119,7 @@ class FaceSurfaceTest {
         }
         assertTrue(anyShadow, "唇下应有阴影格")
         // 嘴角外（x < 外唇最小 x）无阴影
-        for (r in 0 until FaceSurface.rows) assertEquals(0.0, l.contact(r, 0).toDouble(), 1e-6, "r=$r")
+        for (r in 0 until l.rows) assertEquals(0.0, l.contact(r, 0).toDouble(), 1e-6, "r=$r")
     }
 
     @Test
