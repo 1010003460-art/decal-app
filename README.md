@@ -115,6 +115,7 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
 | 弧长扭曲视觉 | `test/warp_lut.py`（Python 参照实现，出对照图） | 白墙 1.000（不扭）/ 瓶身 0.672 / 面颊 0.791 |
 | 双向弧长 LUT（深度 B） | `test/warp_lut.py` 升级 2D（u′+v′）+ `Warp2DTest` | 瓶身 u 中心 0.672 / 侧 1.350、v 恒等 dev 0.0002；面颊 u 中心 0.791、v 0.993；白墙 u 1.000（真实深度图 v 0.962，非严格共面）；合成平面恒等由 `Warp2DTest` 保证；归一化/gain/maxSlope 与 1D `Warp.lut()` 同源 |
+| 2D 归一化口径复核 | `test/warp2d_norm_check.py`（同数学只切 span：raw vs 残差自身） | 合成平面：raw maxdev u 3.6e-5 / v 1.2e-5（恒等），res 8.5e-2 / 5.8e-2（假弯，契约 FAIL）；噪声平面 raw 0.0000 / res 0.0889；常数深度+1e-6 噪声 raw 判平面→null / res 仍扭出 maxdev 0.1035；真实 bottle/face 用 res 会被动把中心拉伸从 0.672→0.581、0.791→0.729（gain 标定漂移） |
 | 人脸真 3D 曲面 LUT（A 方案） | `test/surface_lut.py`（numpy 镜像）↔ `FaceSurfaceGoldenTest` | 65×33 网格 LUT 与 Kotlin 逐格相等（maxDiff **0.0**，coverage 0.656876 vs 0.6569）；u′ 中心 0.591 / 两侧 1.27、v′ 0.69..1.36；occ min 0.755（无背面）；接触阴影带宽 max 16.7px、强度 max 0.685；`FaceSurfaceTest` 平面恒等/横向柱面/唇带/旋转框 |
 | 网格 LUT ↔ 全分辨率 3D 原型 | `test/face_warp3d.py` ③ vs `test/surface_lut.py` ②（同框 257×131，1×） | MAE **9.60/255**（边缘/双线性差异），字形与唇下暗带观感一致（`test/surface_lut_face.png`） |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
