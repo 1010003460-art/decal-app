@@ -255,6 +255,32 @@ class FaceSurfaceMountTest {
     }
 
     @Test
+    fun facialFeaturesGetReliefWarpAndShadow() {
+        val pts = fixturePts() ?: return
+        // 框 x 210..450, y 260..480（步长 2）：覆盖眉/眼/鼻/上唇
+        val l = lut(pts, 330.0, 370.0, 120.0, 110.0) ?: error("cover failed")
+        // 五官细节 z 进入弧长：鼻梁行（y=380，r=60）u 局灶斜率偏离 1（平面=0；无五官细节时更平）
+        var maxDev = 0.0
+        for (c in 1 until l.cols - 1) {
+            val slope = (l.u(60, c + 1).toDouble() - l.u(60, c - 1)) / 2.0 * (l.cols - 1)
+            val dev = kotlin.math.abs(slope - 1.0)
+            if (dev > maxDev) maxDev = dev
+        }
+        assertTrue(maxDev > 0.3, "鼻梁行 u 斜率应有局部起伏 maxDev=$maxDev")
+        // 五官阴影：眉→眼窝、鼻底有投影；鼻梁顶（朝上）不应发黑
+        assertTrue(l.contact(29, 28) > 0.2, "左眼窝应有眉骨投影 ${l.contact(29, 28)}")
+        assertTrue(l.contact(94, 64) > 0.25, "鼻底下方应有投影 ${l.contact(94, 64)}")
+        assertTrue(l.contact(60, 64) < 0.05, "鼻梁不应发黑 ${l.contact(60, 64)}")
+        // 平面 z 对照：无起伏 → u 恒等、眼窝/鼻底无投影阴影
+        val f = lut(flat(pts), 330.0, 370.0, 120.0, 110.0) ?: error("cover failed")
+        for (c in 1 until f.cols - 1) {
+            assertEquals(c.toDouble() / (f.cols - 1), f.u(60, c).toDouble(), 3e-3, "平面 u[$c]")
+        }
+        assertEquals(0.0, f.contact(29, 28).toDouble(), 1e-4, "平面眼窝无投影")
+        assertEquals(0.0, f.contact(94, 64).toDouble(), 1e-4, "平面鼻底无投影")
+    }
+
+    @Test
     fun adaptiveGridScalesWithBoxAndBudget() {
         val pts = fixturePts() ?: return
         // 400×300：cell = sqrt(120000/24000)=2.236 → 180×135
