@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -108,6 +109,9 @@ object FaceSurface {
 
     /** 轮廓边缘覆盖率抗锯齿：alpha = clamp(edgeAaPx + sdf_px, 0, 1)（图像 px）。 */
     const val edgeAaPx = 0.5
+    /** 轮廓样条（Catmull-Rom 闭合平滑）：采样步长 / 带内精确判内外带宽（图像 px）。 */
+    const val smoothStepPx = 2.5
+    const val smoothBandPx = 6.0
 
     /** 下颌阴影/下颌线列范围：下颌线 y ≥ yMax − jawColK×脸高，避免脸侧边界也投下颌影。 */
     const val jawColK = 0.12
@@ -424,11 +428,11 @@ object FaceSurface {
         //    轮廓覆盖率 AA：边界多边形（三角网边界边）有向距离 → alpha = clamp(0.5 + sdf_px, 0, 1)
         val face = BooleanArray(n) { !z[it].isNaN() }
         val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
-        val sdf = if (f0 != null) boundarySdf(f0.pts, gx, gy, n, imgW, imgH) else DoubleArray(n)
-        val faceA = DoubleArray(n) { k ->
-            val s = if (face[k]) sdf[k] else -sdf[k]
-            clamp(edgeAaPx + s, 0.0, 1.0)
-        }
+        val sdf = if (f0 != null) {
+            boundarySdf(f0.pts, gx, gy, face, n, imgW, imgH, bucketPx, bw, bh, start, order)
+        } else DoubleArray(n)
+        // sdf 为有向距离（平滑轮廓内正、外负），直接叠加 AA 带宽
+        val faceA = DoubleArray(n) { clamp(edgeAaPx + sdf[it], 0.0, 1.0) }
         val jawRow = IntArray(cols) { -1 }
         var cMin = cols
         var cMax = -1
@@ -548,18 +552,21 @@ object FaceSurface {
             photo.rgba.size >= photo.width * photo.height * 4
         ) {
             // 每格 4×4 子采样：肤色（YCbCr 暖）/ 暗影桥接（仅颌线下 darkBridgeK×脸高 内）
+            // 只算下颌行及以下（3×3 平滑与连通域只用这些行），脸内大块不再重复判色
             val pw = photo.width
             val ph = photo.height
             val px = photo.rgba
             val skinFrac = DoubleArray(n)
             val darkFrac = DoubleArray(n)
             val sub = DoubleArray(2)
-            for (iy in 0 until skinSub) {
-                val oy = (iy + 0.5) / skinSub
-                for (ix in 0 until skinSub) {
-                    val ox = (ix + 0.5) / skinSub
-                    for (r in 0 until rows) {
-                        for (c in 0 until cols) {
+            val rStart = IntArray(cols) { if (jawRow[it] >= 0) jawRow[it] else 0 }
+            for (c in 0 until cols) {
+                val r0 = rStart[c]
+                for (iy in 0 until skinSub) {
+                    val oy = (iy + 0.5) / skinSub
+                    for (ix in 0 until skinSub) {
+                        val ox = (ix + 0.5) / skinSub
+                        for (r in r0 until rows) {
                             subPoint(gx, gy, cols, rows, r, c, ox, oy, sub)
                             val xi = sub[0].toInt().coerceIn(0, pw - 1)
                             val yi = sub[1].toInt().coerceIn(0, ph - 1)
@@ -905,34 +912,167 @@ object FaceSurface {
         IntArray(res.size) { res[it] }
     }
 
-    /** 网格点到人脸网格边界多边形的最近距离（图像 px，无符号）。 */
+    /** 有序闭合边界环（顶点 id）；非 2-正则单环返回 null（回退旧直边逻辑）。 */
+    private val ringCache: IntArray? by lazy {
+        val ed = boundaryEdgesCache
+        val m = ed.size / 2
+        if (m < 3) return@lazy null
+        val a1 = IntArray(nLandmarks) { -1 }
+        val a2 = IntArray(nLandmarks) { -1 }
+        val deg = IntArray(nLandmarks)
+        for (i in 0 until m) {
+            val a = ed[i * 2]
+            val b = ed[i * 2 + 1]
+            if (deg[a] == 0) a1[a] = b else a2[a] = b
+            if (deg[b] == 0) a1[b] = a else a2[b] = a
+            deg[a]++; deg[b]++
+        }
+        for (i in 0 until nLandmarks) if (deg[i] != 0 && deg[i] != 2) return@lazy null
+        val ring = IntArray(m)
+        val start = ed[0]
+        ring[0] = start
+        var prev = -1
+        var cur = start
+        var cnt = 1
+        while (cnt < m) {
+            val nxt = if (a1[cur] != prev) a1[cur] else a2[cur]
+            if (nxt == start || nxt < 0) break
+            ring[cnt++] = nxt
+            prev = cur
+            cur = nxt
+        }
+        if (cnt != m) return@lazy null
+        ring
+    }
+
+    /** 轮廓样条：有序环 → Catmull-Rom 采样折线（x,y 交错，图像 px）。回退时返回边界边端点。 */
+    private fun smoothBoundary(pts: FloatArray, imgW: Double, imgH: Double): DoubleArray {
+        val ring = ringCache
+        if (ring == null) {
+            val ed = boundaryEdgesCache
+            val out = DoubleArray(ed.size * 2)
+            for (i in 0 until ed.size) {
+                val v = ed[i]
+                out[i * 2] = pts[v * 3] * imgW
+                out[i * 2 + 1] = pts[v * 3 + 1] * imgH
+            }
+            return out
+        }
+        val m = ring.size
+        val out = ArrayList<Double>(m * 24)
+        for (i in 0 until m) {
+            val v0 = ring[(i + m - 1) % m]
+            val v1 = ring[i]
+            val v2 = ring[(i + 1) % m]
+            val v3 = ring[(i + 2) % m]
+            val x0 = pts[v0 * 3] * imgW
+            val y0 = pts[v0 * 3 + 1] * imgH
+            val x1 = pts[v1 * 3] * imgW
+            val y1 = pts[v1 * 3 + 1] * imgH
+            val x2 = pts[v2 * 3] * imgW
+            val y2 = pts[v2 * 3 + 1] * imgH
+            val x3 = pts[v3 * 3] * imgW
+            val y3 = pts[v3 * 3 + 1] * imgH
+            val seg = hypot(x2 - x1, y2 - y1)
+            val steps = clampInt(floor(seg / smoothStepPx + 0.5).toInt(), 1, 32)
+            for (s in 0 until steps) {
+                val t = s.toDouble() / steps
+                val t2 = t * t
+                val t3 = t2 * t
+                out.add(
+                    0.5 * (2.0 * x1 + (-x0 + x2) * t + (2.0 * x0 - 5.0 * x1 + 4.0 * x2 - x3) * t2 +
+                        (-x0 + 3.0 * x1 - 3.0 * x2 + x3) * t3),
+                )
+                out.add(
+                    0.5 * (2.0 * y1 + (-y0 + y2) * t + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2 +
+                        (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3),
+                )
+            }
+        }
+        return DoubleArray(out.size) { out[it] }
+    }
+
+    /** 射线法：点是否在闭合折线内。 */
+    private fun pointInPoly(poly: DoubleArray, x: Double, y: Double): Boolean {
+        val m = poly.size / 2
+        var cnt = 0
+        for (i in 0 until m) {
+            val j = if (i + 1 < m) i + 1 else 0
+            val ax = poly[i * 2]
+            val ay = poly[i * 2 + 1]
+            val bx = poly[j * 2]
+            val by = poly[j * 2 + 1]
+            if ((ay > y) != (by > y)) {
+                val xint = ax + (y - ay) * (bx - ax) / (by - ay)
+                if (x < xint) cnt++
+            }
+        }
+        return (cnt and 1) == 1
+    }
+
+    /**
+     * 网格点到平滑轮廓的有向距离（px；轮廓内正、外负）。
+     * 只对距平滑段 < smoothBandPx 的格做距离（按图像桶局部更新）；带内用射线法判内外，
+     * 带外距离饱和 ±1e18 且内外沿用栅格 face（faceA 只关心 |sdf| < edgeAaPx）。
+     */
     private fun boundarySdf(
         pts: FloatArray,
         gx: DoubleArray,
         gy: DoubleArray,
+        face: BooleanArray,
         n: Int,
         imgW: Double,
         imgH: Double,
+        bucketPx: Double,
+        bw: Int,
+        bh: Int,
+        start: IntArray,
+        order: IntArray,
     ): DoubleArray {
+        if (ringCache == null) {
+            return DoubleArray(n) { if (face[it]) 1.0 else -1.0 }
+        }
+        val poly = smoothBoundary(pts, imgW, imgH)
+        val m = poly.size / 2
         val d = DoubleArray(n) { 1e18 }
-        val ed = boundaryEdgesCache
-        for (i in 0 until ed.size / 2) {
-            val a = ed[i * 2]
-            val b = ed[i * 2 + 1]
-            val ax = pts[a * 3].toDouble() * imgW
-            val ay = pts[a * 3 + 1].toDouble() * imgH
-            val bx = pts[b * 3].toDouble() * imgW
-            val by = pts[b * 3 + 1].toDouble() * imgH
+        val reach = smoothBandPx
+        for (i in 0 until m) {
+            val j = if (i + 1 < m) i + 1 else 0
+            val ax = poly[i * 2]
+            val ay = poly[i * 2 + 1]
+            val bx = poly[j * 2]
+            val by = poly[j * 2 + 1]
             val vx = bx - ax
             val vy = by - ay
             val l2 = max(vx * vx + vy * vy, 1e-12)
-            for (k in 0 until n) {
-                val t = clamp(((gx[k] - ax) * vx + (gy[k] - ay) * vy) / l2, 0.0, 1.0)
-                val dd = hypot(gx[k] - (ax + t * vx), gy[k] - (ay + t * vy))
-                if (dd < d[k]) d[k] = dd
+            val x0 = min(ax, bx) - reach
+            val x1 = max(ax, bx) + reach
+            val y0 = min(ay, by) - reach
+            val y1 = max(ay, by) + reach
+            val bx0 = clampInt((x0 / bucketPx).toInt(), 0, bw - 1)
+            val bx1 = clampInt((x1 / bucketPx).toInt(), 0, bw - 1)
+            val by0 = clampInt((y0 / bucketPx).toInt(), 0, bh - 1)
+            val by1 = clampInt((y1 / bucketPx).toInt(), 0, bh - 1)
+            for (bb in by0..by1) for (ab in bx0..bx1) {
+                val b = bb * bw + ab
+                for (ii in start[b] until start[b + 1]) {
+                    val k = order[ii]
+                    val qx = gx[k]
+                    val qy = gy[k]
+                    if (qx < x0 || qx > x1 || qy < y0 || qy > y1) continue
+                    val t = clamp(((qx - ax) * vx + (qy - ay) * vy) / l2, 0.0, 1.0)
+                    val dd = hypot(qx - (ax + t * vx), qy - (ay + t * vy))
+                    if (dd < d[k]) d[k] = dd
+                }
             }
         }
-        return d
+        val out = DoubleArray(n)
+        for (k in 0 until n) {
+            val dk = d[k]
+            val ins = if (dk < smoothBandPx) pointInPoly(poly, gx[k], gy[k]) else face[k]
+            out[k] = if (ins) dk else -dk
+        }
+        return out
     }
 
     /** 网格单元内 (ox,oy)∈[0,1] 处的图像坐标（格点双线性；末行/末列 clamp）。 */
