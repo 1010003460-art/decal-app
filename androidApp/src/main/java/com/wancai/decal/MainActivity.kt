@@ -670,19 +670,37 @@ class MainActivity : ComponentActivity() {
     private fun checkUpdate() {
         if (updateBusy) return
         updateBusy = true
-        val base = ApkUpdater.baseUrl(this)
-        Log.i("Decal", "update check $base")
+        val initialBase = ApkUpdater.baseUrl(this)
+        Log.i("Decal", "update check $initialBase")
         Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
         Thread {
+            var base = initialBase
+            var autoFound = false
             val info = try {
-                ApkUpdater.fetchManifest(base)
+                try {
+                    ApkUpdater.fetchManifest(base)
+                } catch (e: Exception) {
+                    Log.w("Decal", "update direct failed: ${e.javaClass.simpleName}: ${e.message}")
+                    // 电脑换了 Wi-Fi / IP 变化时，广播自动找局域网里的更新服务并记住新地址
+                    val found = ApkUpdater.discover()
+                    if (found != null) {
+                        Log.i("Decal", "update server auto-discovered: $found")
+                        base = found
+                        autoFound = true
+                        ApkUpdater.setBaseUrl(this, found)
+                        ApkUpdater.fetchManifest(base)
+                    } else {
+                        throw e
+                    }
+                }
             } catch (e: Exception) {
                 runOnUiThread {
                     updateBusy = false
-                    Log.w("Decal", "update check failed: ${e.message}")
+                    Log.w("Decal", "update check failed: ${e.javaClass.simpleName}: ${e.message}")
+                    val myIp = ApkUpdater.localIpv4().ifBlank { "未知" }
                     AlertDialog.Builder(this)
                         .setTitle("检查更新失败")
-                        .setMessage("连不上更新服务器：\n$base\n${e.message ?: e.javaClass.simpleName}\n\n请确认手机和电脑连在同一个 Wi-Fi，且电脑上的更新服务在运行（发布脚本会自动启动）。")
+                        .setMessage("连不上更新服务器：\n$base\n${e.message ?: e.javaClass.simpleName}\n\n手机 IP：$myIp\n已自动搜索局域网更新服务但没找到。\n请确认手机和电脑连在同一个 Wi-Fi，且电脑上的更新服务在运行（发布脚本会自动启动）。")
                         .setPositiveButton("确定", null)
                         .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
                         .show()
@@ -691,7 +709,8 @@ class MainActivity : ComponentActivity() {
             }
             runOnUiThread {
                 updateBusy = false
-                Log.i("Decal", "update latest=${info.versionCode} current=${BuildConfig.VERSION_CODE} name=${info.versionName}")
+                val tag = if (autoFound) "（自动发现）" else ""
+                Log.i("Decal", "update latest=${info.versionCode} current=${BuildConfig.VERSION_CODE} name=${info.versionName} base=$base auto=$autoFound")
                 if (info.versionCode > BuildConfig.VERSION_CODE) {
                     val mb = if (info.size > 0) "%.1f MB".format(info.size / 1048576.0) else "未知"
                     AlertDialog.Builder(this)
@@ -700,7 +719,7 @@ class MainActivity : ComponentActivity() {
                             "当前版本 v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}\n" +
                                 "安装包大小 $mb\n\n" +
                                 info.notes.ifBlank { "（无更新说明）" } +
-                                "\n\n更新服务器：$base"
+                                "\n\n更新服务器：$base$tag"
                         )
                         .setPositiveButton("立即下载") { _, _ -> startUpdateDownload(info) }
                         .setNegativeButton("稍后", null)
@@ -709,7 +728,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     AlertDialog.Builder(this)
                         .setTitle("已是最新版本")
-                        .setMessage("当前 v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}\n更新服务器：$base")
+                        .setMessage("当前 v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}\n更新服务器：$base$tag")
                         .setPositiveButton("确定", null)
                         .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
                         .show()
@@ -831,11 +850,27 @@ class MainActivity : ComponentActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("更新服务器地址")
+            .setMessage("一般留空不用管：连不上时 App 会自动在局域网搜索。也可手填电脑的地址，如 http://192.168.5.3:8765/")
             .setView(box)
             .setPositiveButton("保存并检查") { _, _ ->
                 val v = et.text.toString().trim()
                 if (v.isNotEmpty()) ApkUpdater.setBaseUrl(this, v)
                 checkUpdate()
+            }
+            .setNeutralButton("自动发现") { _, _ ->
+                Toast.makeText(this, "正在搜索电脑上的更新服务…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val found = ApkUpdater.discover()
+                    runOnUiThread {
+                        if (found != null) {
+                            Toast.makeText(this, "已找到：$found", Toast.LENGTH_SHORT).show()
+                            ApkUpdater.setBaseUrl(this, found)
+                            checkUpdate()
+                        } else {
+                            Toast.makeText(this, "没找到更新服务，请确认手机和电脑连在同一个 Wi-Fi", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }.start()
             }
             .setNegativeButton("取消", null)
             .show()

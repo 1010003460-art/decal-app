@@ -198,7 +198,9 @@ App 空态页底部「v1.0 (build N) · 检查更新」和载图后底部面板�
 「立即下载」显示 MB + 百分比进度（下载到 `cache/update.apk`，按 sha256 校验）→ 拉起系统安装器安装；
 已是最新则弹「已是最新版本」。首次安装要允许「安装未知应用」，授权返回后自动继续装（不用重下 100MB）。
 服务器地址默认在打包时写入（`dist/update_base.txt` → `BuildConfig.UPDATE_BASE_URL`），
-也能在更新弹窗里点「服务器地址」改成任意 URL（存 SharedPreferences）。
+也能在更新弹窗里点「服务器地址」改成任意 URL（存 SharedPreferences；缺 `http://` 会自动补全）。
+直连失败时 App 会发 UDP 广播 `DECAL_DISCOVER_V1` 到 8765 端口找局域网里的更新服务（电脑换 Wi-Fi / IP 变了自动切到新地址并记住），
+报错弹窗同时显示手机 IP、当前服务器地址与异常原因。
 
 发布一次更新（自增版本号 → 打包 → 写 manifest → 确保服务在跑）：
 
@@ -213,7 +215,9 @@ python test/publish_update.py -m "这次改了什么"     # Windows / macOS，Py
 手机和电脑连同一 Wi-Fi：浏览器打开 `http://<电脑IP>:8765/` 装第一次，之后 App 里点「检查更新」即可。
 连不上多半是 Windows 防火墙拦了 Python（弹窗点允许，或管理员执行
 `netsh advfirewall firewall add rule name="decal update 8765" dir=in action=allow protocol=TCP localport=8765`）。
-换 Wi-Fi / 电脑 IP 变了：App 里改「服务器地址」，或重跑发布脚本（写入新默认地址并打进新包）。
+换 Wi-Fi / 电脑 IP 变了：App 直连失败会自动广播发现新地址（`update_server.py` 同端口 UDP 应答当前 IP 与最新 build），
+也可在弹窗点「服务器地址」→「自动发现」或手填新地址；重跑发布脚本会把新默认地址写进 `dist/update_base.txt` 并打进新包。
+服务日志 `server.log` 每行带访问方 IP（排查手机是否真的连到电脑）。
 探针：`--es probe_update_url http://10.0.2.2:8765/ --ez probe_update true`（模拟器用 10.0.2.2 访问宿主机）。
 
 Debug 包支持启动探针（和 iOS `-probe-photo` 同链路，仅 debuggable 生效）：
