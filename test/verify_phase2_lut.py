@@ -94,6 +94,7 @@ def main():
             P = Hm @ np.array([center[0] + ca * ex - sa * ey,
                                center[1] + sa * ex + ca * ey, 1.0])
             gx[r, c], gy[r, c] = P[0] / P[2], P[1] / P[2]
+    gx = SL.snap_grid(gx); gy = SL.snap_grid(gy)
 
     pts, (lw, lh) = SL.load_pts()
     tris = FW.load_tris()

@@ -9,6 +9,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -128,6 +129,8 @@ object FaceSurface {
     /** 相对脸部参考：暖/黄/橙衣物也过基础判据 → 用脸内皮肤中位色度限幅（warm ≤ wRef+15、Cb ≥ cRef−12）。 */
     const val skinWarmTol = 15.0
     const val skinCbTol = 12.0
+    /** 相对脸部参考：warm 最低低这么多（挡米白/驼色低饱和衣物；暗部由 dark 桥接兜底）。 */
+    const val skinWarmDrop = 22.0
     /** BFS 边界阻断：相邻格中心亮度差 / 色度差（Cb,Cr 8bit 欧氏）超过即停（米色/浅色衣物与皮肤同色度时靠边界跃变分开）。 */
     const val blockDY = 0.10
     const val blockDC = 5.0
@@ -137,6 +140,8 @@ object FaceSurface {
     /** 每格 4×4 子采样判皮肤比例；3×3 均值平滑后 ≥ skinThresh 才算可通行，边缘格保留比例做 AA。 */
     const val skinSub = 4
     const val skinThresh = 0.5
+    /** 回填皮肤内小洞的连通块面积上限（格）；样片实测 1~8 格，留余量到 12（约 200px²）。 */
+    const val holeMaxCells = 12
     /** 接触阴影（唇下 / 下颌）每格 3×3 子采样抗锯齿，细阴影带不再出锯齿。 */
     const val shadowSub = 3
 
@@ -350,8 +355,8 @@ object FaceSurface {
             for (c in 0 until cols) {
                 val ex = (2.0 * c / (cols - 1) - 1.0) * halfW
                 val p = hMat.map(center.x + ca * ex - sa * ey, center.y + sa * ex + ca * ey) ?: return null
-                gx[r * cols + c] = p.x
-                gy[r * cols + c] = p.y
+                gx[r * cols + c] = snapCoord(p.x)
+                gy[r * cols + c] = snapCoord(p.y)
             }
         }
 
@@ -585,6 +590,7 @@ object FaceSurface {
                 }
             }
             var warmMax = Double.MAX_VALUE
+            var warmMin = -Double.MAX_VALUE
             var cbMin = -Double.MAX_VALUE
             if (refN >= 6) {
                 val sw = refW.copyOf(refN).also { it.sort() }
@@ -593,6 +599,7 @@ object FaceSurface {
                 val wMed = if (refN % 2 == 0) (sw[m - 1] + sw[m]) / 2 else sw[m]
                 val cMed = if (refN % 2 == 0) (sc[m - 1] + sc[m]) / 2 else sc[m]
                 warmMax = wMed + skinWarmTol
+                warmMin = wMed - skinWarmDrop
                 cbMin = cMed - skinCbTol
             }
             val skinFrac = DoubleArray(n)
@@ -618,7 +625,7 @@ object FaceSurface {
                             val cr = (0.713 * (rr - yy) + 0.5) * 255.0
                             val warm = cr - cb
                             val k = r * cols + c
-                            if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax && warm <= warmMax && cb >= cbMin) skinFrac[k] += 1.0
+                            if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax && warm <= warmMax && warm >= warmMin && cb >= cbMin) skinFrac[k] += 1.0
                             if (yy < shadowYMax && warm > shadowWarmMin) darkFrac[k] += 1.0
                         }
                     }
@@ -703,17 +710,56 @@ object FaceSurface {
                     if (passable[q] && !comp[q] && !blocked(k, q)) { comp[q] = true; queue[qt++] = q }
                 }
             }
-            for (k in 0 until n) if (comp[k]) belowA[k] = fg[k]
-            // 边界格（贴着连通域、皮肤比例 0.02..0.5）：按比例给 alpha，衣服边界抗锯齿
+            // 回填皮肤内的小洞：~comp ∩ below 的 4 连通小块（≤ holeMaxCells 且贴 comp）并入 comp
+            //（阻断/肤色判据在领口褶皱阴影处的误伤；样片实测洞 1~8 格）
+            val seen = BooleanArray(n)
+            val block = IntArray(n)
+            for (r0 in 0 until rows) {
+                for (c0 in 0 until cols) {
+                    val s0 = r0 * cols + c0
+                    if (comp[s0] || !below[s0] || seen[s0]) continue
+                    var bh = 0
+                    var bt = 0
+                    seen[s0] = true
+                    block[bt++] = s0
+                    var nbComp = false
+                    while (bh < bt) {
+                        val k = block[bh++]
+                        val r = k / cols
+                        val c = k % cols
+                        if (r + 1 < rows) {
+                            val q = k + cols
+                            if (comp[q]) nbComp = true else if (below[q] && !seen[q]) { seen[q] = true; block[bt++] = q }
+                        }
+                        if (r > 0) {
+                            val q = k - cols
+                            if (comp[q]) nbComp = true else if (below[q] && !seen[q]) { seen[q] = true; block[bt++] = q }
+                        }
+                        if (c + 1 < cols) {
+                            val q = k + 1
+                            if (comp[q]) nbComp = true else if (below[q] && !seen[q]) { seen[q] = true; block[bt++] = q }
+                        }
+                        if (c > 0) {
+                            val q = k - 1
+                            if (comp[q]) nbComp = true else if (below[q] && !seen[q]) { seen[q] = true; block[bt++] = q }
+                        }
+                    }
+                    if (nbComp && bt <= holeMaxCells) for (j in 0 until bt) comp[block[j]] = true
+                }
+            }
+            // 皮肤边界覆盖率 AA：comp 的 2×2 邻域均值（格级 0.25/0.5/0.75 过渡）→ belowA = cov × fg
             for (r in 0 until rows) {
+                val r1 = min(r + 1, rows - 1)
                 for (c in 0 until cols) {
                     val k = r * cols + c
-                    if (comp[k] || passable[k] || !below[k]) continue
-                    val ps = passS[k]
-                    if (ps <= 0.02 || ps >= skinThresh) continue
-                    val nb = (r + 1 < rows && comp[k + cols]) || (r > 0 && comp[k - cols]) ||
-                        (c + 1 < cols && comp[k + 1]) || (c > 0 && comp[k - 1])
-                    if (nb) belowA[k] = ps * fg[k]
+                    if (!below[k]) continue
+                    val c1 = min(c + 1, cols - 1)
+                    var cov = 0.0
+                    if (comp[k]) cov += 1.0
+                    if (comp[r * cols + c1]) cov += 1.0
+                    if (comp[r1 * cols + c]) cov += 1.0
+                    if (comp[r1 * cols + c1]) cov += 1.0
+                    if (cov > 0.0) belowA[k] = cov * 0.25 * fg[k]
                 }
             }
         } else {
@@ -1243,6 +1289,16 @@ object FaceSurface {
     }
 
     private fun clamp(v: Double, lo: Double, hi: Double): Double = if (v < lo) lo else if (v > hi) hi else v
+
+    /**
+     * 网格坐标吸附：距整数 < 1e-6 的点取整。规则网格在均匀单应下会成排落在整数像素上
+     * （如 960/320 步长），浮点噪声让 floor 方向随机翻行 → 与镜像/不同 CPU 对不上；
+     * 吸附后两边一致（test/surface_lut.py snap_grid 同阈值）。
+     */
+    private fun snapCoord(v: Double): Double {
+        val r = round(v)
+        return if (abs(v - r) < 1e-6) r else v
+    }
 
     private fun clampInt(v: Int, lo: Int, hi: Int): Int = if (v < lo) lo else if (v > hi) hi else v
 

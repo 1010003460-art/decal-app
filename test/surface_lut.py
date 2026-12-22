@@ -60,6 +60,7 @@ SKIN_CR_MIN = 126.0
 SKIN_CB_MAX = 133.0
 SKIN_WARM_TOL = 15.0      # 相对颈部参考：warm 最多高这么多（挡暖色衣物）
 SKIN_CB_TOL = 12.0        # 相对颈部参考：Cb 最低低这么多（挡高饱和黄/橙）
+SKIN_WARM_DROP = 22.0     # 相对脸部参考：warm 最低低这么多（挡米白/驼色低饱和衣物；暗部由 dark 桥接兜底）
 BLOCK_DY = 0.10           # BFS 边界阻断：相邻格中心亮度差
 BLOCK_DC = 5.0            # BFS 边界阻断：相邻格中心色度差（Cb/Cr 8bit 欧氏）
 SHADOW_Y_MAX = 0.22       # 下颌投影暗部桥接：Y < 0.22 且 warm > −3
@@ -67,8 +68,10 @@ SHADOW_WARM_MIN = -3.0
 DARK_BRIDGE_K = 0.22      # 只在颌线下方 0.22×脸高 内桥接暗部
 SKIN_SUB = 4
 SKIN_THRESH = 0.5
+HOLE_MAX_CELLS = 12       # 回填皮肤内小洞的连通块面积上限（格）
 SHADOW_SUB = 3
 EDGE_AA_PX = 0.5          # 轮廓覆盖率 = clamp(0.5 + sdf_px, 0, 1)
+SNAP_EPS = 1e-6           # 网格坐标距整数 < 此值 → 吸附取整（同 FaceSurface.snapCoord）
 SHADE = 0.75
 
 
@@ -84,6 +87,12 @@ def load_photo():
 
 def clamp(v, lo, hi):
     return np.minimum(np.maximum(v, lo), hi)
+
+
+def snap_grid(a):
+    """网格坐标吸附：距整数 < SNAP_EPS 取整（与 FaceSurface.snapCoord 同；幂等）。"""
+    r = np.round(a)
+    return np.where(np.abs(a - r) < SNAP_EPS, r, a)
 
 
 def grid_dims(wpx, hpx):
@@ -372,6 +381,7 @@ def _sdf_to_boundary(pts, gx, gy, inside):
 
 def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     """核心镜像：输入网格点（图像 px 坐标）+ 人脸点 + 可选深度/照片，返回全部字段。"""
+    gx = snap_grid(gx); gy = snap_grid(gy)
     rows, cols = gx.shape
     n = rows * cols
     z, nrm, pos = rasterize(pts, tris, gx, gy)
@@ -456,7 +466,7 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         if rf.sum() >= 6:
             wref = float(np.median(warm[yr[rf], xr[rf]]))
             cref = float(np.median(cb[yr[rf], xr[rf]]))
-            is_skin = base_skin & (warm <= wref + SKIN_WARM_TOL) & (cb >= cref - SKIN_CB_TOL)
+            is_skin = base_skin & (warm <= wref + SKIN_WARM_TOL) & (cb >= cref - SKIN_CB_TOL) & (warm >= wref - SKIN_WARM_DROP)
         else:
             is_skin = base_skin
         skin_frac = np.zeros((rows, cols))
@@ -501,15 +511,33 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
                         continue
                     comp[r2, c2] = True
                     dq.append((r2, c2))
-        below_a[comp] = fg[comp]
-        nb = np.zeros((rows, cols), dtype=bool)
-        nb[1:, :] |= comp[:-1, :]
-        nb[:-1, :] |= comp[1:, :]
-        nb[:, 1:] |= comp[:, :-1]
-        nb[:, :-1] |= comp[:, 1:]
-        part = ~comp & below & ~passable & nb & (pass_s > 0.02) & (pass_s < SKIN_THRESH)
-        below_a[part] = pass_s[part] * fg[part]
-        below_extra = dict(comp=comp, skin_frac=skin_frac, pass_s=pass_s, dark_rows=dark_rows)
+        # 回填皮肤内小洞：~comp ∩ below 的 4 连通小块（≤ HOLE_MAX_CELLS 且贴 comp）并入 comp
+        filled = np.zeros((rows, cols), dtype=bool)
+        seen_h = np.zeros((rows, cols), dtype=bool)
+        for r0 in range(rows):
+            for c0 in range(cols):
+                if comp[r0, c0] or not below[r0, c0] or seen_h[r0, c0]:
+                    continue
+                st = [(r0, c0)]; seen_h[r0, c0] = True; cells = []; nb_comp = False
+                while st:
+                    rr, cc = st.pop(); cells.append((rr, cc))
+                    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        r2, c2 = rr + dr, cc + dc
+                        if 0 <= r2 < rows and 0 <= c2 < cols:
+                            if comp[r2, c2]:
+                                nb_comp = True
+                            elif below[r2, c2] and not seen_h[r2, c2]:
+                                seen_h[r2, c2] = True; st.append((r2, c2))
+                if nb_comp and len(cells) <= HOLE_MAX_CELLS:
+                    for rr, cc in cells:
+                        comp[rr, cc] = True
+                        filled[rr, cc] = True
+        # 皮肤边界覆盖率 AA：comp 的 2×2 邻域均值 → below_a = cov × fg（below 内）
+        c0f = comp.astype(np.float64)
+        cp = np.pad(c0f, ((0, 1), (0, 1)), mode="edge")
+        skin_cov = 0.25 * (cp[:-1, :-1] + cp[:-1, 1:] + cp[1:, :-1] + cp[1:, 1:])
+        below_a = np.where(below, skin_cov * fg, 0.0)
+        below_extra = dict(comp=comp, skin_frac=skin_frac, pass_s=pass_s, dark_rows=dark_rows, filled=filled, passable=passable)
     else:
         below_a[below] = fg[below]
         comp = None
