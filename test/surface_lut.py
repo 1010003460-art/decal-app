@@ -60,6 +60,8 @@ SKIN_CR_MIN = 126.0
 SKIN_CB_MAX = 133.0
 SKIN_WARM_TOL = 15.0      # 相对颈部参考：warm 最多高这么多（挡暖色衣物）
 SKIN_CB_TOL = 12.0        # 相对颈部参考：Cb 最低低这么多（挡高饱和黄/橙）
+BLOCK_DY = 0.10           # BFS 边界阻断：相邻格中心亮度差
+BLOCK_DC = 5.0            # BFS 边界阻断：相邻格中心色度差（Cb/Cr 8bit 欧氏）
 SHADOW_Y_MAX = 0.22       # 下颌投影暗部桥接：Y < 0.22 且 warm > −3
 SHADOW_WARM_MIN = -3.0
 DARK_BRIDGE_K = 0.22      # 只在颌线下方 0.22×脸高 内桥接暗部
@@ -477,6 +479,10 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         pass_f = np.where(in_dark, np.maximum(skin_frac, dark_frac), skin_frac)
         pass_s = box3(pass_f)
         passable = below & (pass_s >= SKIN_THRESH) & (fg > 0.01)
+        # 格中心颜色：米色/浅色衣物与皮肤色度接近，靠边界亮度/色度跃变阻断 BFS
+        xi_c = np.clip(gx.astype(np.int32), 0, pw - 1)
+        yi_c = np.clip(gy.astype(np.int32), 0, ph - 1)
+        cy_ = yy[yi_c, xi_c]; ccb_ = cb[yi_c, xi_c]; ccr_ = cr[yi_c, xi_c]
         comp = np.zeros((rows, cols), dtype=bool)
         dq = deque()
         for c in face_cols:
@@ -490,6 +496,9 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
             for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 r2, c2 = rr + dr, cc + dc
                 if 0 <= r2 < rows and 0 <= c2 < cols and passable[r2, c2] and not comp[r2, c2]:
+                    if (abs(cy_[r2, c2] - cy_[rr, cc]) > BLOCK_DY or
+                            np.hypot(ccb_[r2, c2] - ccb_[rr, cc], ccr_[r2, c2] - ccr_[rr, cc]) > BLOCK_DC):
+                        continue
                     comp[r2, c2] = True
                     dq.append((r2, c2))
         below_a[comp] = fg[comp]

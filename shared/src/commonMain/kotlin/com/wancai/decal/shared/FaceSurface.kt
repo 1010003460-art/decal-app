@@ -128,6 +128,9 @@ object FaceSurface {
     /** 相对脸部参考：暖/黄/橙衣物也过基础判据 → 用脸内皮肤中位色度限幅（warm ≤ wRef+15、Cb ≥ cRef−12）。 */
     const val skinWarmTol = 15.0
     const val skinCbTol = 12.0
+    /** BFS 边界阻断：相邻格中心亮度差 / 色度差（Cb,Cr 8bit 欧氏）超过即停（米色/浅色衣物与皮肤同色度时靠边界跃变分开）。 */
+    const val blockDY = 0.10
+    const val blockDC = 5.0
     const val shadowYMax = 0.22
     const val shadowWarmMin = -3.0
     const val darkBridgeK = 0.22
@@ -642,6 +645,27 @@ object FaceSurface {
             val passS = boxBlur3(passF, cols, rows)
             // 可通行格 = 下颌以下 ∩ 平滑皮肤比例 ≥ 阈值 ∩ 深度前景
             val passable = BooleanArray(n) { below[it] && passS[it] >= skinThresh && fg[it] > 0.01 }
+            // 格中心颜色（仅可通行格）：米色/浅色衣物与皮肤色度接近，靠边界亮度/色度跃变阻断连通
+            val cellY = DoubleArray(n)
+            val cellCb = DoubleArray(n)
+            val cellCr = DoubleArray(n)
+            for (k in 0 until n) {
+                if (!passable[k]) continue
+                val xi = gx[k].toInt().coerceIn(0, pw - 1)
+                val yi = gy[k].toInt().coerceIn(0, ph - 1)
+                val o = (yi * pw + xi) * 4
+                val rr = (px[o].toInt() and 255) / 255.0
+                val gg = (px[o + 1].toInt() and 255) / 255.0
+                val bb = (px[o + 2].toInt() and 255) / 255.0
+                val yv = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                cellY[k] = yv
+                cellCb[k] = (0.564 * (bb - yv) + 0.5) * 255.0
+                cellCr[k] = (0.713 * (rr - yv) + 0.5) * 255.0
+            }
+            val blocked: (Int, Int) -> Boolean = { a, b ->
+                abs(cellY[b] - cellY[a]) > blockDY ||
+                    hypot(cellCb[b] - cellCb[a], cellCr[b] - cellCr[a]) > blockDC
+            }
             // 从下颌线向下 4 连通泛洪：只留与下颌连通的皮肤（衣领以下不再续）
             val comp = BooleanArray(n)
             val queue = IntArray(n)
@@ -664,19 +688,19 @@ object FaceSurface {
                 val c = k % cols
                 if (r + 1 < rows) {
                     val q = k + cols
-                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                    if (passable[q] && !comp[q] && !blocked(k, q)) { comp[q] = true; queue[qt++] = q }
                 }
                 if (r > 0) {
                     val q = k - cols
-                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                    if (passable[q] && !comp[q] && !blocked(k, q)) { comp[q] = true; queue[qt++] = q }
                 }
                 if (c + 1 < cols) {
                     val q = k + 1
-                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                    if (passable[q] && !comp[q] && !blocked(k, q)) { comp[q] = true; queue[qt++] = q }
                 }
                 if (c > 0) {
                     val q = k - 1
-                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                    if (passable[q] && !comp[q] && !blocked(k, q)) { comp[q] = true; queue[qt++] = q }
                 }
             }
             for (k in 0 until n) if (comp[k]) belowA[k] = fg[k]
