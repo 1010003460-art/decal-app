@@ -174,6 +174,9 @@ object FaceSurface {
     const val featSigmaMaxPx = 12.0
     const val featGain = 1.15
     const val featDepthGain = 1.7
+    /** 偏航比（鼻尖相对两侧脸缘）≤ lo 五官加深全量；≥ hi 关闭（大侧脸 x 向透视压缩，细节斜率会被放大成褶皱）。 */
+    const val featYawLo = 0.25
+    const val featYawHi = 0.80
     const val aoK = 0.025
     const val aoMax = 0.35
     const val castK = 0.10
@@ -827,8 +830,18 @@ object FaceSurface {
         val zDet = blur2d(zfill, cols, rows, fSigY, fSigX)
         val wTmp = blur2d(featRaw, cols, rows, fSigY, fSigX)
         val wFeat = DoubleArray(n) { clamp(wTmp[it] * featGain, 0.0, 1.0) }
+        // 偏航比（同 DecalModel.faceYawRatio）：大侧脸关闭五官加深
+        val yawRatio = if (f0 != null) {
+            val lx = f0.pts[234 * 3].toDouble()
+            val rx = f0.pts[454 * 3].toDouble()
+            val nx = f0.pts[1 * 3].toDouble()
+            val ww = rx - lx
+            if (abs(ww) > 1e-6) abs((rx + lx - 2.0 * nx) / ww) else 0.0
+        } else 0.0
+        val featEff = 1.0 + (featDepthGain - 1.0) * clamp((featYawHi - yawRatio) / (featYawHi - featYawLo), 0.0, 1.0)
 
         // 7) 双向 3D 弧长（斜率 = dz_px / 网格像素距离）：斜率按五官掩码混合（全局平滑 ↔ 五官细节）
+        //    细节斜率按基准坡度平方衰减（同 test/surface_lut.py）：侧脸/轮廓附近基准坡度大，细节不再放大成褶皱
         val stepC = DoubleArray(n)
         val stepR = DoubleArray(n)
         for (r in 0 until rows) {
@@ -841,7 +854,7 @@ object FaceSurface {
                     max(ch - cl, 1)
                 val scG = (zs[r * cols + ch] - zs[r * cols + cl]) / max(dcPx, 1e-9)
                 val scD = (zDet[r * cols + ch] - zDet[r * cols + cl]) / max(dcPx, 1e-9)
-                val sc = clamp(scG + wf * (scD - scG) * featDepthGain, -slopeMax, slopeMax)
+                val sc = clamp(scG + wf * (scD - scG) * featEff / (1.0 + scG * scG), -slopeMax, slopeMax)
                 stepC[k] = sqrt(1.0 + sc * sc)
 
                 val rl = if (r > 0) r - 1 else r
@@ -850,7 +863,7 @@ object FaceSurface {
                     max(rh - rl, 1)
                 val srG = (zs[rh * cols + c] - zs[rl * cols + c]) / max(drPx, 1e-9)
                 val srD = (zDet[rh * cols + c] - zDet[rl * cols + c]) / max(drPx, 1e-9)
-                val sr = clamp(srG + wf * (srD - srG) * featDepthGain, -slopeMax, slopeMax)
+                val sr = clamp(srG + wf * (srD - srG) * featEff / (1.0 + srG * srG), -slopeMax, slopeMax)
                 stepR[k] = sqrt(1.0 + sr * sr)
             }
         }
