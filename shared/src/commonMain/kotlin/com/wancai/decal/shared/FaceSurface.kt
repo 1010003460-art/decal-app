@@ -125,6 +125,9 @@ object FaceSurface {
     const val skinWarmMin = 4.0
     const val skinCrMin = 126.0
     const val skinCbMax = 133.0
+    /** 相对脸部参考：暖/黄/橙衣物也过基础判据 → 用脸内皮肤中位色度限幅（warm ≤ wRef+15、Cb ≥ cRef−12）。 */
+    const val skinWarmTol = 15.0
+    const val skinCbTol = 12.0
     const val shadowYMax = 0.22
     const val shadowWarmMin = -3.0
     const val darkBridgeK = 0.22
@@ -556,6 +559,39 @@ object FaceSurface {
             val pw = photo.width
             val ph = photo.height
             val px = photo.rgba
+            // 相对脸部参考：取脸内覆盖格中心的皮肤像素中位色度，暖/黄/橙衣物超出限幅就被挡
+            val refW = DoubleArray(n)
+            val refC = DoubleArray(n)
+            var refN = 0
+            for (k in 0 until n) {
+                if (!face[k]) continue
+                val xi = gx[k].toInt().coerceIn(0, pw - 1)
+                val yi = gy[k].toInt().coerceIn(0, ph - 1)
+                val o = (yi * pw + xi) * 4
+                val rr = (px[o].toInt() and 255) / 255.0
+                val gg = (px[o + 1].toInt() and 255) / 255.0
+                val bb = (px[o + 2].toInt() and 255) / 255.0
+                val yy = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                val cb = (0.564 * (bb - yy) + 0.5) * 255.0
+                val cr = (0.713 * (rr - yy) + 0.5) * 255.0
+                val warm = cr - cb
+                if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax) {
+                    refW[refN] = warm
+                    refC[refN] = cb
+                    refN++
+                }
+            }
+            var warmMax = Double.MAX_VALUE
+            var cbMin = -Double.MAX_VALUE
+            if (refN >= 6) {
+                val sw = refW.copyOf(refN).also { it.sort() }
+                val sc = refC.copyOf(refN).also { it.sort() }
+                val m = refN / 2
+                val wMed = if (refN % 2 == 0) (sw[m - 1] + sw[m]) / 2 else sw[m]
+                val cMed = if (refN % 2 == 0) (sc[m - 1] + sc[m]) / 2 else sc[m]
+                warmMax = wMed + skinWarmTol
+                cbMin = cMed - skinCbTol
+            }
             val skinFrac = DoubleArray(n)
             val darkFrac = DoubleArray(n)
             val sub = DoubleArray(2)
@@ -579,7 +615,7 @@ object FaceSurface {
                             val cr = (0.713 * (rr - yy) + 0.5) * 255.0
                             val warm = cr - cb
                             val k = r * cols + c
-                            if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax) skinFrac[k] += 1.0
+                            if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax && warm <= warmMax && cb >= cbMin) skinFrac[k] += 1.0
                             if (yy < shadowYMax && warm > shadowWarmMin) darkFrac[k] += 1.0
                         }
                     }
