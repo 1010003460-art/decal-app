@@ -105,6 +105,8 @@ class MainActivity : ComponentActivity() {
     private var pendingText = false
     /** 探针：首图就绪后设「表面融合」强度（0..1），用于 0% vs 100% 导出对比。 */
     private var pendingShade: String? = null
+    /** 探针：把当前 LUT（cols/rows/RGBA floats）写到 files/warp_dump.bin，供与 Python 逐格对拍。 */
+    private var pendingDumpWarp = false
     /** 探针：对指定图片跑人脸网格并落盘（files/face_landmarks.json），给离线形变原型用。 */
     private var pendingFaceDump: String? = null
 
@@ -222,6 +224,7 @@ class MainActivity : ComponentActivity() {
                 pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
                 pendingText = intent.getBooleanExtra("probe_text", false)
                 pendingShade = intent.getStringExtra("probe_shade")
+                pendingDumpWarp = intent.getBooleanExtra("probe_dump_warp", false)
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
@@ -411,6 +414,24 @@ class MainActivity : ComponentActivity() {
                     model.setShade(v)
                     android.util.Log.i("Decal", "probe shade=${state.shade}")
                 }
+            }
+        }
+        if (pendingDumpWarp && !model.busy) {
+            pendingDumpWarp = false
+            val l = renderer.warpLut
+            if (l != null) try {
+                java.io.DataOutputStream(
+                    java.io.FileOutputStream(java.io.File(filesDir, "warp_dump.bin"))
+                ).use { o ->
+                    o.writeInt(l.cols)
+                    o.writeInt(l.rows)
+                    for (v in l.rgba) o.writeFloat(v)
+                }
+                android.util.Log.i(
+                    "Decal", "warp dumped ${l.cols}x${l.rows} bytes=${l.rgba.size * 4}"
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "warp dump failed", e)
             }
         }
         if (pendingAutoSave && !model.busy) {

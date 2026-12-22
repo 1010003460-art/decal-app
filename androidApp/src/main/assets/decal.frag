@@ -5,22 +5,26 @@ precision highp float;
 // 贴花合成片元着色器：Decal/Shaders.metal 的逐段 GLSL ES 3.00 翻译。
 //
 // 契约（与 Metal 版/Web 版一致）：
-//   · 5 张纹理槽位固定：0 照片 / 1 贴花(预乘) / 2 遮挡 / 3 光照场 / 4 弧长 LUT
+//   · 6 张纹理槽位固定：0 照片 / 1 贴花(预乘) / 2 遮挡 / 3 光照场 / 4 弧长 LUT / 5 折角参数
+//   · 4 号槽为 RGBA32F LUT（人脸 65×33 / 深度 33×16，尺寸由 uWarpSize 给）：
+//       R = u′ 横向弧长   G = v′ 纵向弧长   B = 朝向剔除 occ   A = 唇下接触阴影
+//     （深度/恒等源的 B=1、A=0，与旧 R32F 单通道行为等价）
 //   · uniform 语义同名同序；矩阵按行主序存储，上传时转置成列主序（见 DecalGL.kt）
 //   · 坐标：本 shader 内部统一成「左上原点像素坐标」，所以开头把 gl_FragCoord
 //     的 y 翻一次（GL 原点在左下）。其余公式与 Metal 版逐行同口径。
 //
 // 与 Metal 的差异只有一处：warp LUT 在 Metal 是 r32Float 硬件线性采样，
-// GLES 3.0 的 R32F 纹理不可硬件线性过滤 → 改为 texelFetch 手动双线性。
+// GLES 3.0 的浮点纹理不可硬件线性过滤 → 改为 texelFetch 手动双线性。
 // ============================================================================
 
 uniform sampler2D uPhoto;      // 原照片
 uniform sampler2D uDecal;      // 贴花图（预乘 alpha）
 uniform sampler2D uOccl;       // 遮挡 mask（未启用时绑 1×1 白）
-uniform sampler2D uLight;      // 光照场（32px 低频亮度）
-uniform sampler2D uWarp;       // 弧长 LUT（R32F，33×16）
+uniform sampler2D uLight;      // 光照场（128px 低频亮度）
+uniform highp sampler2D uWarp; // 弧长 LUT（RGBA32F：u′/v′/occ/接触阴影）
 uniform sampler2D uFold;       // 折角参数（16×1 R32F；非折角时全 0）
 
+uniform vec2  uWarpSize;       // LUT 网格尺寸 (cols, rows)
 uniform vec2  uCanvas;         // 目标画布像素尺寸
 uniform vec2  uImg;            // 照片像素尺寸
 uniform vec2  uOffset;         // 照片原点在画布上的偏移（像素）
@@ -40,26 +44,23 @@ out vec4 fragColor;
 const vec3 BG = vec3(0.043, 0.047, 0.055);
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-// 与 shared Warp.cols / Warp.rows 保持同一契约（33×16）
-const vec2 WARP_SIZE = vec2(33.0, 16.0);
-
-// 折角参数纹理（16×1 R32F，与弧长 LUT 同格式）按行主序存 16 个 float
+// 折角参数纹理（16×1 R32F）按行主序存 16 个 float
 float foldAt(int i) {
     return texelFetch(uFold, ivec2(i, 0), 0).r;
 }
 
-// LUT 手动双线性（R32F 不支持硬件线性过滤；代价只是 4 次 texelFetch）
-float warpAt(vec2 st) {
-    vec2 wmax = WARP_SIZE - vec2(1.0);
-    vec2 p = st * wmax;
+// LUT 手动四通道双线性（浮点纹理不支持硬件线性过滤；代价只是 4 次 texelFetch）
+vec4 warpAt(vec2 st) {
+    vec2 wmax = uWarpSize - vec2(1.0);
+    vec2 p = clamp(st, 0.0, 1.0) * wmax;
     vec2 i0 = clamp(floor(p), vec2(0.0), wmax);
     vec2 f = p - i0;
     ivec2 c0 = ivec2(i0);
     ivec2 c1 = ivec2(min(i0 + vec2(1.0), wmax));
-    float v00 = texelFetch(uWarp, ivec2(c0.x, c0.y), 0).r;
-    float v10 = texelFetch(uWarp, ivec2(c1.x, c0.y), 0).r;
-    float v01 = texelFetch(uWarp, ivec2(c0.x, c1.y), 0).r;
-    float v11 = texelFetch(uWarp, ivec2(c1.x, c1.y), 0).r;
+    vec4 v00 = texelFetch(uWarp, ivec2(c0.x, c0.y), 0);
+    vec4 v10 = texelFetch(uWarp, ivec2(c1.x, c0.y), 0);
+    vec4 v01 = texelFetch(uWarp, ivec2(c0.x, c1.y), 0);
+    vec4 v11 = texelFetch(uWarp, ivec2(c1.x, c1.y), 0);
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 }
 
@@ -235,14 +236,14 @@ void main() {
     vec2 e = vec2(c * d.x + s * d.y, -s * d.x + c * d.y);
     vec2 n0 = e / uHalf;
 
-    // ---- 弧长重映射 ----
-    float tw = warpAt(clamp(n0 * 0.5 + 0.5, 0.0, 1.0));
-    vec2 n = vec2(tw * 2.0 - 1.0, n0.y);
+    // ---- 弧长重映射（RGBA：u′ / v′ / 朝向剔除 / 唇下接触阴影）----
+    vec4 wp = warpAt(n0 * 0.5 + 0.5);
+    vec2 n = wp.xy * 2.0 - 1.0;
 
     // 边界与 AA 带宽必须用未重映射的 n0
     float m = max(abs(n0.x), abs(n0.y));
     float aa = max(fwidth(n0.x), fwidth(n0.y));
-    float cov = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, m)) * planeFade;
+    float cov = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, m)) * planeFade * wp.z;
 
     // ---- 接触阴影 ----
     float wN = uContactPx * aa;
@@ -277,6 +278,9 @@ void main() {
         // 阴影混环境色（混低频表面亮度，不混逐像素 base —— 暗部 haze 权重大时不会透出底图纹理）
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * uShade;
         paint = mix(paint, vec3(surf), haze);
+
+        // 人脸 LUT 的唇下接触阴影（A 通道，已含强度；深度/恒等源 A=0 时无效果）
+        paint *= 1.0 - wp.w;
 
         // ---- 图层混合模式（0 正常 = 旧版行为逐像素一致；1 溶解按像素哈希做随机阈值）----
         if (uBlend == 1) {

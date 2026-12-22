@@ -18,6 +18,8 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import com.wancai.decal.shared.BlendModes
 import com.wancai.decal.shared.DepthData
+import com.wancai.decal.shared.FaceLandmarks
+import com.wancai.decal.shared.FaceSurface
 import com.wancai.decal.shared.FoldDetect
 import com.wancai.decal.shared.FoldGeom
 import com.wancai.decal.shared.FoldVp
@@ -72,10 +74,20 @@ class DecalModel(
     val huMin = 0.06
     val huMax = 0.46
 
-    /** 平面时的恒等 LUT（2×1 斜坡的 33×16 等价物：每行线性 0..1）。 */
-    private val identityWarp = FloatArray(Warp.cols * Warp.rows) {
-        (it % Warp.cols).toFloat() / (Warp.cols - 1)
-    }
+    /** 人脸偏航比上限（鼻尖偏移/脸宽，约 >70° 正侧面时退回深度源）。 */
+    private val FACE_YAW_MAX = 1.35
+
+    /** 平面时的恒等 LUT：2×2 RGBA 双线性即可给出 (u,v,1,0)（u′=n0.x、v′=n0.y、occ=1、阴影=0）。 */
+    private val identityWarp = WarpLutData(
+        2, 2,
+        floatArrayOf(
+            0f, 0f, 1f, 0f, 1f, 0f, 1f, 0f,
+            0f, 1f, 1f, 0f, 1f, 1f, 1f, 0f,
+        )
+    )
+
+    /** 当前照片检出的 478 点人脸（已过滤正侧面）；换图替换、同图拖动重算 LUT 用。 */
+    private var faceLandmarks: List<FaceLandmarks> = emptyList()
 
     private var drag: Drag? = null
     /** 当前照片的灰度图（≤1280 长边），给折角识别的边缘吸附用。 */
@@ -111,6 +123,11 @@ class DecalModel(
     /** 前景分割遮挡（MediaPipe DeepLab-V3，同样首次用时懒加载）。 */
     private val occlusion by lazy { Occlusion(app) }
     var lastOcclMs = -1L
+        private set
+
+    /** 人脸网格（MediaPipe Face Landmarker，首次用时懒加载；模型缺失时不可用 → 只走深度路径）。 */
+    private val faceMesh by lazy { FaceMesh(app) }
+    var lastFaceMs = -1L
         private set
 
     private data class Drag(
@@ -153,26 +170,66 @@ class DecalModel(
         val f = s.fold
         renderer.foldData = f?.shaderData()
         if (f != null) {
-            // 折角两平面各用一套单应，不再叠弧长扭曲
+            // 折角两平面各用一套单应，不再叠弧长/曲面 LUT
             renderer.warpLut = identityWarp
             android.util.Log.i("Decal", "warp identity (fold mode)")
             requestRender?.invoke()
             return
         }
         val h = s.hMat
-        val d = s.depth
-        val lut = if (h != null && d != null) {
-            Warp.lut(d, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH)
-        } else null
-        renderer.warpLut = lut ?: identityWarp
-        if (lut != null) {
-            val base = (Warp.rows / 2) * Warp.cols
-            val mid = Warp.cols / 2
-            val du = (lut[base + mid + 1] - lut[base + mid]) * (Warp.cols - 1)
-            android.util.Log.i("Decal", "warp lut active, mid-row slope=%.3f (1=identity)".format(du))
-        } else {
-            android.util.Log.i("Decal", "warp identity (flat or no depth)")
+        val t0 = SystemClock.uptimeMillis()
+        // 选源顺序：C 人脸真 3D（覆盖率够）> B 深度双向 2D > 恒等
+        var src = "identity"
+        var out = identityWarp
+        var faceCov = -1.0
+        if (h != null && faceLandmarks.isNotEmpty()) {
+            val fl = FaceSurface.lut(
+                faceLandmarks, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH
+            )
+            if (fl != null) {
+                faceCov = fl.coverage
+                if (fl.usable) {
+                    out = WarpLutData(fl.cols, fl.rows, fl.rgba)
+                    src = "face"
+                }
+            }
         }
+        if (src != "face" && h != null) {
+            val d = s.depth
+            val bl = if (d != null) {
+                Warp.lut2D(d, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH)
+            } else null
+            if (bl != null) {
+                val n = bl.cols * bl.rows
+                val rgba = FloatArray(n * 4)
+                for (i in 0 until n) {
+                    rgba[i * 4] = bl.u[i]
+                    rgba[i * 4 + 1] = bl.v[i]
+                    rgba[i * 4 + 2] = 1f
+                }
+                out = WarpLutData(bl.cols, bl.rows, rgba)
+                src = "depth2d"
+            }
+        }
+        renderer.warpLut = out
+        var uMid = 1.0
+        if (src != "identity") {
+            val c0 = out.cols / 2
+            val r0 = out.rows / 2
+            val iL = (r0 * out.cols + c0 - 1) * 4
+            val iR = (r0 * out.cols + c0 + 1) * 4
+            uMid = ((out.rgba[iR] - out.rgba[iL]) * 0.5 * (out.cols - 1)).toDouble()
+        }
+        android.util.Log.i(
+            "Decal",
+            "warp src=$src grid=${out.cols}x${out.rows} faces=${faceLandmarks.size}" +
+                (if (faceCov >= 0.0) " faceCov=%.3f".format(faceCov) else "") +
+                (if (src != "identity") " uMid=%.3f".format(uMid) else "") +
+                " box=(%.4f,%.4f,%.4f,%.4f,%.1f) img=%.0fx%.0f".format(
+                    s.center.x, s.center.y, s.halfW, s.halfH, s.rot, s.imgW, s.imgH
+                ) +
+                " time=${SystemClock.uptimeMillis() - t0}ms"
+        )
         requestRender?.invoke()
     }
 
@@ -332,6 +389,17 @@ class DecalModel(
         return listOf(Pt(ix, iy), Pt(w - ix, iy), Pt(w - ix, h - iy), Pt(ix, h - iy))
     }
 
+    /** 粗略偏航（鼻尖相对两侧脸缘的横向偏移 / 脸宽）；正面≈0，正侧面≈±1.4。 */
+    private fun faceYawRatio(pts: FloatArray): Double {
+        if (pts.size < FaceSurface.nLandmarks * 3) return 0.0
+        val l = pts[234 * 3].toDouble()
+        val r = pts[454 * 3].toDouble()
+        val n = pts[1 * 3].toDouble()
+        val w = r - l
+        if (abs(w) < 1e-4) return 0.0
+        return (r + l - 2.0 * n) / w
+    }
+
     // ---------------------------------------------------------------- 载入照片 / 贴花
 
     fun setPhotoFromUri(uri: Uri) {
@@ -412,6 +480,26 @@ class DecalModel(
                     "avail=${depthModel.isAvailable} err=${depthModel.initError} " +
                     "dims=${depth?.width}x${depth?.height}"
             )
+            stage("正在识别人像…", 70)
+            val tFace = SystemClock.uptimeMillis()
+            val detected = try {
+                faceMesh.detect(bmp)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "face detect failed", e)
+                null
+            }
+            lastFaceMs = SystemClock.uptimeMillis() - tFace
+            // 只挡接近正侧面（|偏航比| > 1.35 约 >70°）：正面/四分之三侧脸都保留
+            val yaw = detected.orEmpty().map { faceYawRatio(it.pts) }
+            val faceList = detected.orEmpty()
+                .filterIndexed { i, _ -> abs(yaw[i]) <= FACE_YAW_MAX }
+                .map { FaceLandmarks(it.pts) }
+            android.util.Log.i(
+                "Decal",
+                "face infer ${lastFaceMs}ms raw=${detected?.size ?: -1} kept=${faceList.size} " +
+                    "yaw=[${yaw.joinToString(",") { "%.2f".format(it) }}] " +
+                    "avail=${faceMesh.isAvailable} err=${faceMesh.initError}"
+            )
             stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
             val aw = w.toDouble()
@@ -472,7 +560,7 @@ class DecalModel(
             stage("正在准备画布…", 96)
             bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, foldRun, autoQuad)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, foldRun, autoQuad)
                 busy = false
                 progressLabel = ""
                 progress = 0
@@ -483,11 +571,12 @@ class DecalModel(
 
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
-        grayImg: GrayImage?, foldRun: FoldRun, autoQuad: List<Pt>?,
+        grayImg: GrayImage?, faceList: List<FaceLandmarks>, foldRun: FoldRun, autoQuad: List<Pt>?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         gray = grayImg
+        faceLandmarks = faceList
         foldGen++
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes

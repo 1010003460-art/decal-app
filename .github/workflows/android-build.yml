@@ -61,6 +61,7 @@ jobs:
           unzip -l "$APK" > /tmp/apk.txt
           grep -q 'assets/depth_anything_v2_small_wi8_afp32.tflite' /tmp/apk.txt || { echo 'depth model missing'; exit 1; }
           grep -q 'assets/deeplab_v3.tflite' /tmp/apk.txt || { echo 'deeplab model missing'; exit 1; }
+          grep -q 'assets/face_landmarker.task' /tmp/apk.txt || { echo 'face model missing'; exit 1; }
           grep -q 'lib/arm64-v8a/libmediapipe_tasks_jni.so' /tmp/apk.txt || { echo 'mediapipe native lib missing'; exit 1; }
           grep -q 'assets/decal.frag' /tmp/apk.txt || { echo 'decal.frag missing'; exit 1; }
           grep -q 'assets/decal.vert' /tmp/apk.txt || { echo 'decal.vert missing'; exit 1; }
