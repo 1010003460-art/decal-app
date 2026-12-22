@@ -39,7 +39,8 @@ jobs:
           path: |
             androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
             androidApp/src/main/assets/deeplab_v3.tflite
-          key: android-models-depth-v2-small-wi8-v1-deeplab-v3
+            androidApp/src/main/assets/face_landmarker.task
+          key: android-models-depth-v2-small-wi8-v1-deeplab-v3-face-v1
 
       - name: Download models
         if: steps.cache-models.outputs.cache-hit != 'true'
