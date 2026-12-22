@@ -130,7 +130,7 @@ final class ButtonSmokeTests: XCTestCase {
         return (total, left)
     }
 
-    /// 弧长扭曲的运行时链路：r32 LUT 上传 + shader 查表。
+    /// 弧长扭曲的运行时链路：RGBA32F LUT 上传 + shader 手动双线性查表。
     ///
     /// 数学正确性由 `test/WarpCheck.swift` 保证（平面不扭、圆柱单调）。这里只验
     /// 「纹理绑对了、行列没反」—— 这是编译和纯数学都覆盖不到的那一段。
@@ -156,7 +156,7 @@ final class ButtonSmokeTests: XCTestCase {
         let hole = Self.countNonOrangeNearCenter(cg)
         XCTAssertGreaterThan(hole, 200,
                              "贴花中间的透明洞没了（非橙像素只有 \(hole)）—— "
-                             + "LUT 把整张贴花采成同一列了，查 r32 纹理格式和行列顺序")
+                             + "LUT 把整张贴花采成同一列了，查 RGBA32F 纹理格式和行列顺序")
     }
 
     /// 屏幕中心区（±12%）的非橙色像素数量。贴花探针的洞正好在这里，

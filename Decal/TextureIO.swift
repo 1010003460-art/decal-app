@@ -85,28 +85,32 @@ enum TextureIO {
         return t
     }
 
-    /// 单通道 float 纹理（弧长 LUT）。用 r32Float 而不是 r8Unorm：
-    /// LUT 存的是「这个像素该采贴花的哪个位置」，r8 的 1/255 量化在 1024px 贴花上
-    /// 就是 4px 的横向错位，边缘会被切出台阶。33×16×4 = 2KB，不值得为省这点内存失精度。
-    static func r32(_ v: [Float], width: Int, height: Int, device: MTLDevice) -> MTLTexture? {
-        guard width > 0, height > 0, v.count >= width * height else { return nil }
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float,
+    /// 四通道 float 纹理（弧长 LUT）：R = u′ 横向弧长、G = v′ 纵向弧长、
+    /// B = 朝向剔除 occ、A = 唇下接触阴影（与 Android decal.frag 槽 4 同语义）。
+    /// 用 rgba32Float 而不是 r8Unorm：r8 的 1/255 量化在 1024px 贴花上就是 4px 错位。
+    /// 深度源 B=1、A=0；iOS 本轮只接深度 B 路径，但格式/通道语义与 shared FaceSurface 对齐。
+    static func rgba32(_ v: [Float], width: Int, height: Int, device: MTLDevice) -> MTLTexture? {
+        guard width > 0, height > 0, v.count >= width * height * 4 else { return nil }
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
                                                          width: width, height: height,
                                                          mipmapped: false)
         d.usage = .shaderRead
         guard let t = device.makeTexture(descriptor: d) else { return nil }
         v.withUnsafeBytes { raw in
             t.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                      withBytes: raw.baseAddress!, bytesPerRow: width * 4)
+                      withBytes: raw.baseAddress!, bytesPerRow: width * 16)
         }
         return t
     }
 
-    /// 2×1 的斜坡纹理 [0, 1]。
-    /// 「没有深度图」时的恒等 LUT：按 u 采样它就是 u 本身，贴花照原样摊平。
-    /// 1×1 做不到这件事 —— 恒等映射的值依赖于位置，一个常量表达不了。
-    static func ramp(device: MTLDevice) -> MTLTexture? {
-        r32([0, 1], width: 2, height: 1, device: device)
+    /// 2×2 恒等 LUT：四个角分别是 (u′=0/1, v′=0/1)，B=1（不剔除）、A=0（无接触阴影）。
+    /// 平面 / 没有深度图时绑它：shader 手动双线性从 4 个角插出的就是 (n0.x, n0.y, 1, 0)，
+    /// 贴花照原样摊平。1×1 常量做不到 —— 恒等映射的值依赖位置。
+    static func warpIdentity(device: MTLDevice) -> MTLTexture? {
+        rgba32([
+            0, 0, 1, 0,   1, 0, 1, 0,
+            0, 1, 1, 0,   1, 1, 1, 0,
+        ], width: 2, height: 2, device: device)
     }
 
     /// 自己分配内存的 CGBitmapContext（data: nil 交给 CoreGraphics 管）

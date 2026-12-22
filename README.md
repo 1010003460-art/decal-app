@@ -70,14 +70,14 @@ Decal/
   Homography.swift    行主序 Mat3 + 8×8 高斯消元
   ContentView.swift   SwiftUI 面板 + Canvas 手柄 + PhotosPicker
   DepthModel.swift    深度推理（只依赖 CoreML，CI 里能直接编译跑）
-  Warp.swift          弧长重参数化 LUT（贴花卷上曲面；平面时自动恒等）
+  Warp.swift          双向弧长重参数化 LUT（33×16 RGBA32F u′·v′；平面时自动恒等；iOS 只接深度 B）
   DecalApp.swift      入口
   decal.html          Web 参考实现，**不进包**（旧版 WKWebView 外壳用的，留作对照/将来做安卓）
 Model/                深度模型占位目录（.mlmodelc 由 CI 用 coremlcompiler 现编，不入库）
 project.yml           XcodeGen 工程描述
 shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
-  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16；lut 单向 / lut2D 双向 u′·v′，新管线备用）
+  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16；lut2D 双向 u′·v′ 为 Android/iOS 深度路径，lut 单向保留兼容）
   FaceSurface.kt      人脸真 3D 曲面贴花 LUT（65×33 RGBA：478 点相机重建 + 898 三角光栅化 → 双向 3D 弧长 u′·v′ + 朝向剔除 + 唇下接触阴影）
   LightField.kt       128px 低频亮度场 + 3×3 模糊 + 全局参考白 anchorRef
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
@@ -90,7 +90,7 @@ androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView
   java/…/DecalState.kt      跨线程状态（@Volatile）
   java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
   java/…/Occlusion.kt       MediaPipe ImageSegmenter + DeepLab-V3 前景分割 → 遮挡 mask（模型不入库）
-  assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（含 R32F 手动双线性）
+  assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（槽 4 RGBA32F LUT 手动双线性，与 Metal 同口径）
   assets/depth_anything_v2_small_wi8_afp32.tflite  由 test/fetch_android_model.sh 下载，不入库
   assets/deeplab_v3.tflite  同上（前景分割，2.78MB，Apache-2.0）
 test/                 验证脚本（素材与产物已 gitignore）
@@ -152,7 +152,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 
 | 边界 | 说明 |
 |---|---|
-| **曲面只沿横向卷** | 弧长重映射只做贴花 u 方向（长边）。瓶子、栏杆这类圆柱体准；球面/脸颊这种双向弯曲只补了一半，纵向仍是平的 |
+| **纵向弧长已双向；人脸真 3D 仅 Android** | 深度路径双向（u′/v′，Android + iOS，`Warp.lut2D`）；人脸 478 点真 3D（朝向剔除 + 唇下接触阴影）仅 Android（需 MediaPipe Tasks Vision），iOS 无人脸路径、只在深度 2D 上卷；`Warp.swift` 单测由 CI 的 `WarpCheck` 跑，真机/模拟器尚未实测 iOS 新链路 |
 | **强度和真实弧度有偏差** | `gain=0.7` 是按瓶身标的经验值。极粗的柱子（可见弧小于半圆）会略弱，极细的管子会略强 |
 | **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |

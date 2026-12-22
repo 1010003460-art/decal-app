@@ -118,12 +118,13 @@ final class Editor: ObservableObject {
         showingDepth ? (decalBlank ?? decalTex) : decalTex
     }
 
-    // ---- 弧长 LUT（texture(4)）----
+    // ---- 弧长 LUT（texture(4)，RGBA32F）----
     /// 贴在曲面上时贴花要「卷起来」的映射表，见 Warp.swift。
-    /// 纯平面 / 没有深度图时为 nil，改绑下面那张恒等斜坡。
+    /// 通道语义与 Android 槽 4 一致：R=u′ G=v′ B=朝向剔除 A=唇下接触阴影（深度源 B=1 A=0）。
+    /// 纯平面 / 没有深度图时为 nil，改绑下面那张 2×2 恒等 LUT。
     private var warpTex: MTLTexture?
-    /// 2×1 的 [0,1] 斜坡：按 u 采样它就是 u，贴花照原样摊平。
-    /// 用纹理而不是 uniform 开关，理由和遮挡、光照场一样：112 字节一个字段都不能多。
+    /// 2×2 恒等 LUT：shader 手动双线性插出 (n0.x, n0.y, 1, 0)，贴花照原样摊平。
+    /// 用纹理而不是 uniform 开关，理由和遮挡、光照场一样：128 字节一个字段都不能多。
     private var warpRamp: MTLTexture?
     private var warpOn: MTLTexture? { warpTex ?? warpRamp }
 
@@ -203,7 +204,7 @@ final class Editor: ObservableObject {
         if occlOnes == nil { initError = "遮挡用的默认纹理创建失败" }
         lightFallback = TextureIO.solid(77, device: dev)   // ≈0.30 = anchor 下限 → kk 恒为 1
         decalBlank = TextureIO.transparent(device: dev)
-        warpRamp = TextureIO.ramp(device: dev)
+        warpRamp = TextureIO.warpIdentity(device: dev)
         if warpRamp == nil { initError = "弧长用的恒等纹理创建失败" }
 
         if let def = Editor.makeDefaultDecal() { setDecalCG(def) }
@@ -407,8 +408,8 @@ final class Editor: ObservableObject {
     /// 合成一张圆柱深度图并强制生成 LUT。
     ///
     /// 为什么必须单独造：probe 照片是纯色的，深度模型给它什么值不可控，
-    /// 大概率被判成平面 → warpTex 恒为 nil → 绑的是 2×1 斜坡。
-    /// 那样「r32 纹理上传 + shader 查表」这条链路一次都没被跑过，
+    /// 大概率被判成平面 → warpTex 恒为 nil → 绑的是 2×2 恒等 LUT。
+    /// 那样「rgba32 纹理上传 + shader 查表」这条链路一次都没被跑过，
     /// 格式写错、行列反了都不会被发现，只有真机贴到瓶子上才崩。
     func setProbeWarp() {
         guard hasPhoto, imgW > 0, imgH > 0 else { return }
@@ -636,9 +637,17 @@ final class Editor: ObservableObject {
         defer { invalidate() }
         guard let device, let depth = depthMap, let hMat, hasPhoto else { return }
         let (a, b) = decalHalf()
-        guard let lut = Warp.lut(depth: depth, hMat: hMat, center: center,
-                                 half: (a, b), rot: rot, imgW: imgW, imgH: imgH) else { return }
-        warpTex = TextureIO.r32(lut, width: Warp.cols, height: Warp.rows, device: device)
+        guard let lut = Warp.lut2D(depth: depth, hMat: hMat, center: center,
+                                   half: (a, b), rot: rot, imgW: imgW, imgH: imgH) else { return }
+        let n = lut.cols * lut.rows
+        var rgba = [Float](repeating: 0, count: n * 4)
+        for i in 0..<n {
+            rgba[i * 4] = lut.u[i]
+            rgba[i * 4 + 1] = lut.v[i]
+            rgba[i * 4 + 2] = 1        // 深度源无朝向剔除
+            rgba[i * 4 + 3] = 0        // 深度源无唇下接触阴影
+        }
+        warpTex = TextureIO.rgba32(rgba, width: lut.cols, height: lut.rows, device: device)
     }
 
     // ---------------------------------------------------------------- 手势

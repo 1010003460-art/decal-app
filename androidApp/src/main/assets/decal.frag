@@ -13,8 +13,8 @@ precision highp float;
 //   · 坐标：本 shader 内部统一成「左上原点像素坐标」，所以开头把 gl_FragCoord
 //     的 y 翻一次（GL 原点在左下）。其余公式与 Metal 版逐行同口径。
 //
-// 与 Metal 的差异只有一处：warp LUT 在 Metal 是 r32Float 硬件线性采样，
-// GLES 3.0 的浮点纹理不可硬件线性过滤 → 改为 texelFetch 手动双线性。
+// warp LUT 双端都是 RGBA32F + 手动双线性：GL 浮点纹理不可硬件线性过滤 → texelFetch 4 点；
+// Metal 用 nearest 采样 4 个 texel 中心。通道语义、网格映射、双端结果逐格一致。
 // ============================================================================
 
 uniform sampler2D uPhoto;      // 原照片
