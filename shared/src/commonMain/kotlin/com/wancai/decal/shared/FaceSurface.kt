@@ -75,7 +75,7 @@ object FaceSurface {
     const val camZ0 = 1.0
 
     /** 3D 弧长斜率上限（同原型 SLOPE_MAX）。 */
-    const val slopeMax = 2.0
+    const val slopeMax = 3.0
     /** 法线朝向剔除：facing < facingEps 完全透明。 */
     const val facingEps = 0.05
 
@@ -173,6 +173,7 @@ object FaceSurface {
     const val featSigmaMinPx = 3.0
     const val featSigmaMaxPx = 12.0
     const val featGain = 1.15
+    const val featDepthGain = 1.7
     const val aoK = 0.025
     const val aoMax = 0.35
     const val castK = 0.10
@@ -840,7 +841,7 @@ object FaceSurface {
                     max(ch - cl, 1)
                 val scG = (zs[r * cols + ch] - zs[r * cols + cl]) / max(dcPx, 1e-9)
                 val scD = (zDet[r * cols + ch] - zDet[r * cols + cl]) / max(dcPx, 1e-9)
-                val sc = clamp(scG + wf * (scD - scG), -slopeMax, slopeMax)
+                val sc = clamp(scG + wf * (scD - scG) * featDepthGain, -slopeMax, slopeMax)
                 stepC[k] = sqrt(1.0 + sc * sc)
 
                 val rl = if (r > 0) r - 1 else r
@@ -849,7 +850,7 @@ object FaceSurface {
                     max(rh - rl, 1)
                 val srG = (zs[rh * cols + c] - zs[rl * cols + c]) / max(drPx, 1e-9)
                 val srD = (zDet[rh * cols + c] - zDet[rl * cols + c]) / max(drPx, 1e-9)
-                val sr = clamp(srG + wf * (srD - srG), -slopeMax, slopeMax)
+                val sr = clamp(srG + wf * (srD - srG) * featDepthGain, -slopeMax, slopeMax)
                 stepR[k] = sqrt(1.0 + sr * sr)
             }
         }

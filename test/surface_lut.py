@@ -44,7 +44,7 @@ MAX_POINTS = 24000
 MIN_COLS, MAX_COLS = 17, 257
 MIN_ROWS, MAX_ROWS = 9, 257
 CAM_F, CAM_Z0 = 0.85, 1.0
-SLOPE_MAX = 2.0
+SLOPE_MAX = 3.0            # 3D 弧长斜率上限（五官增益后需要更大余量，避免陡处削顶）
 FACING_EPS = 0.05
 SIGMA_K = 0.11
 SIGMA_MIN_PX, SIGMA_MAX_PX = 8.0, 48.0
@@ -88,6 +88,7 @@ FEAT_SIGMA_K = 0.03       # 五官细节 z 轻平滑（px，×脸高；也用于
 FEAT_SIGMA_MIN_PX = 3.0
 FEAT_SIGMA_MAX_PX = 12.0
 FEAT_GAIN = 1.15          # mask 羽化后略增益补回边缘衰减
+FEAT_DEPTH_GAIN = 1.7     # 五官细节斜率相对全局平滑的偏差倍率（>1 五官更“深”：鼻梁/眼窝/唇更鼓）
 AO_K = 0.025              # 凹陷 AO：每 px 深度差 → 阴影
 AO_MAX = 0.35
 CAST_K = 0.10             # 投影阴影搜索距离（×脸高，向下）
@@ -320,8 +321,8 @@ def arc_from_z(gx, gy, zs, zd=None, w=None):
     if zd is not None and w is not None:
         sc_d = (zd[:, ch] - zd[:, cl]) / np.maximum(dc, 1e-9)
         sr_d = (zd[rh, :] - zd[rl, :]) / np.maximum(dr, 1e-9)
-        sc_raw = sc_raw + w * (sc_d - sc_raw)
-        sr_raw = sr_raw + w * (sr_d - sr_raw)
+        sc_raw = sc_raw + w * (sc_d - sc_raw) * FEAT_DEPTH_GAIN
+        sr_raw = sr_raw + w * (sr_d - sr_raw) * FEAT_DEPTH_GAIN
     sc = np.clip(sc_raw, -SLOPE_MAX, SLOPE_MAX)
     step_c = np.sqrt(1.0 + sc * sc)
     sr = np.clip(sr_raw, -SLOPE_MAX, SLOPE_MAX)
