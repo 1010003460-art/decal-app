@@ -89,6 +89,8 @@ FEAT_SIGMA_MIN_PX = 3.0
 FEAT_SIGMA_MAX_PX = 12.0
 FEAT_GAIN = 1.15          # mask 羽化后略增益补回边缘衰减
 FEAT_DEPTH_GAIN = 1.7     # 五官细节斜率相对全局平滑的偏差倍率（>1 五官更“深”：鼻梁/眼窝/唇更鼓）
+FEAT_YAW_LO = 0.25        # 偏航比 ≤ 此值：五官加深全量（接近正面）
+FEAT_YAW_HI = 0.80        # 偏航比 ≥ 此值：五官加深关闭（大侧脸 x 被透视压缩，细节斜率会被灌爆）
 AO_K = 0.025              # 凹陷 AO：每 px 深度差 → 阴影
 AO_MAX = 0.35
 CAST_K = 0.10             # 投影阴影搜索距离（×脸高，向下）
@@ -307,7 +309,7 @@ def _feature_mask(gx, gy, hulls):
     return out
 
 
-def arc_from_z(gx, gy, zs, zd=None, w=None):
+def arc_from_z(gx, gy, zs, zd=None, w=None, gain=None):
     """双向 3D 弧长；给 zd/w 时斜率按五官掩码混合（全局平滑 ↔ 五官细节）。"""
     rows, cols = gx.shape
     cc = np.arange(cols)
@@ -319,10 +321,12 @@ def arc_from_z(gx, gy, zs, zd=None, w=None):
     dr = np.hypot(gx[rh, :] - gx[rl, :], gy[rh, :] - gy[rl, :]) / np.maximum(rh - rl, 1)[:, None]
     sr_raw = (zs[rh, :] - zs[rl, :]) / np.maximum(dr, 1e-9)
     if zd is not None and w is not None:
+        g = FEAT_DEPTH_GAIN if gain is None else float(gain)
         sc_d = (zd[:, ch] - zd[:, cl]) / np.maximum(dc, 1e-9)
         sr_d = (zd[rh, :] - zd[rl, :]) / np.maximum(dr, 1e-9)
-        sc_raw = sc_raw + w * (sc_d - sc_raw) * FEAT_DEPTH_GAIN
-        sr_raw = sr_raw + w * (sr_d - sr_raw) * FEAT_DEPTH_GAIN
+        # 细节斜率按基准坡度平方衰减：侧脸/轮廓附近基准坡度大（透视压缩）时，细节不再被放大成褶皱
+        sc_raw = sc_raw + w * (sc_d - sc_raw) * g / (1.0 + sc_raw * sc_raw)
+        sr_raw = sr_raw + w * (sr_d - sr_raw) * g / (1.0 + sr_raw * sr_raw)
     sc = np.clip(sc_raw, -SLOPE_MAX, SLOPE_MAX)
     step_c = np.sqrt(1.0 + sc * sc)
     sr = np.clip(sr_raw, -SLOPE_MAX, SLOPE_MAX)
@@ -663,7 +667,11 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     fsig_y = fsig_px / max(hpx / (rows - 1), 1e-6)
     z_det = blur2d_aniso(zfill, fsig_y, fsig_x)
     w_feat = np.clip(blur2d_aniso(feat_raw, fsig_y, fsig_x) * FEAT_GAIN, 0.0, 1.0)
-    u, v = arc_from_z(gx, gy, zs, z_det, w_feat)
+    # 偏航比（鼻尖相对两侧脸缘，同 App faceYawRatio）：大侧脸关闭五官加深
+    px_ = pts[:, 0] * W
+    yaw_ratio = abs((px_[454] + px_[234] - 2.0 * px_[1]) / max(abs(px_[454] - px_[234]), 1e-9))
+    feat_eff = 1.0 + (FEAT_DEPTH_GAIN - 1.0) * float(clamp((FEAT_YAW_HI - yaw_ratio) / (FEAT_YAW_HI - FEAT_YAW_LO), 0.0, 1.0))
+    u, v = arc_from_z(gx, gy, zs, z_det, w_feat, feat_eff)
 
     # occ：脸内 = 覆盖率 × 朝向剔除；下颌 = 衣服/前景 alpha；其余 0
     nl = np.linalg.norm(nrm, axis=-1)
