@@ -168,4 +168,60 @@ class PlaneFitTest {
             assertTrue(p.x in 0.0..W && p.y in 0.0..H, "corner out of frame: $p")
         }
     }
+
+    @Test
+    fun groundPlaneWithHorizonInFrameFitsLowerQuad() {
+        // 街景地面：地平线在 0.46H（入画），下方路面深度朝下递增；上方是天空/远处杂物，路面中间有辆车（遮挡块）
+        val dw = 200; val dh = 150
+        val yh = 0.46
+        val v = FloatArray(dw * dh)
+        var seed = 123456789L
+        for (yy in 0 until dh) for (xx in 0 until dw) {
+            val X = (xx + 0.5) / dw
+            val Y = (yy + 0.5) / dh
+            seed = seed * 6364136223846793005L + 1442695040888963407L
+            val noise = 0.01 * (((seed ushr 40) % 1000L) / 1000.0 - 0.5)
+            // 透视路面在画面里是梯形：远处（靠地平线）窄、近处（靠底边）宽
+            val roadHalf = 0.12 + 0.5 * ((Y - yh) / (1.0 - yh)).coerceIn(0.0, 1.0)
+            val d = when {
+                Y < yh + 0.01 -> 1.5 + noise                      // 天空/远处
+                X in 0.32..0.52 && Y in 0.56..0.66 -> 0.45 + noise // 近处车辆挡住路面
+                kotlin.math.abs(X - 0.5) < roadHalf -> (Y - yh) + noise // 路面
+                else -> 1.8 + noise                               // 路两侧（绿化/店面）
+            }
+            v[yy * dw + xx] = d.toFloat()
+        }
+        val r = PlaneFit.detectGround(DepthData(v, dw, dh), W, H)
+        val fit = r.fit
+        assertNotNull(fit, "street ground rejected: ${r.message}")
+        assertTrue(fit.tiltDeg > 60.0, "ground tilt should be large: ${fit.tiltDeg}")
+        val q = fit.quad
+        assertNotNull(Homography.solve(q), "ground quad 必须能解单应")
+        for (p in q) assertTrue(p.x in 0.0..W && p.y in 0.0..H, "ground corner out of frame: $p")
+        // 路面透视：上窄下宽，且贴到底边附近
+        val topW = q[1].x - q[0].x
+        val botW = q[2].x - q[3].x
+        assertTrue(botW > topW * 1.15, "road should widen toward camera: top=$topW bot=$botW")
+        assertTrue(q[3].y > 0.9 * H && q[2].y > 0.9 * H, "quad should reach bottom: ${q[3].y},${q[2].y}")
+        assertTrue(q[0].y in 0.42 * H..0.62 * H, "quad top should start near horizon: ${q[0].y}")
+    }
+
+    @Test
+    fun portraitBodyPlaneRejectedByFarHorizon() {
+        // 人像胸像：下半部是「朝下倾斜」的毛衣平面，但它的水平零深度线远在画面上方（yh≈0.02H），
+        // 与内点块上沿（0.5H）差 0.48 图高 → 是近景主体不是地面，必须拒绝
+        val dw = 200; val dh = 150
+        val yh = 0.02
+        val v = FloatArray(dw * dh)
+        var seed = 555L
+        for (yy in 0 until dh) for (xx in 0 until dw) {
+            val Y = (yy + 0.5) / dh
+            seed = seed * 6364136223846793005L + 1442695040888963407L
+            val noise = 0.008 * (((seed ushr 40) % 1000L) / 1000.0 - 0.5)
+            val d = if (Y > 0.5) (Y - yh) + noise else 2.5 + noise   // 上半部：背景/人脸
+            v[yy * dw + xx] = d.toFloat()
+        }
+        val r = PlaneFit.detectGround(DepthData(v, dw, dh), W, H)
+        assertNull(r.fit, "portrait torso must not be treated as ground: ${r.message}")
+    }
 }

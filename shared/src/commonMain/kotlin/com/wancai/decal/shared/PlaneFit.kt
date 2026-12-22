@@ -27,6 +27,9 @@ class PlaneFitResult(
 
 class PlaneAttempt(val fit: PlaneFitResult?, val message: String)
 
+/** 街景「地面/主平面」自动贴合结果（云台水平、地平线允许入画）。 */
+class GroundAttempt(val fit: PlaneFitResult?, val message: String)
+
 /**
  * 贴花「自动按画面 3D 透视贴合」：
  *   1) 对框内深度（深度模型输出 = 相对逆深度，平面上线性）做单平面 RANSAC + 重拟合，得平面
@@ -253,6 +256,240 @@ object PlaneFit {
         if (area < 0.05 * imgW * imgH) return PlaneAttempt(null, "small-quad | $msg")
 
         return PlaneAttempt(PlaneFitResult(quad, nv, tilt, cov, centerIn, rms), msg)
+    }
+
+    // ---------------------------------------------------------------- 地面/主平面（地平线入画）
+
+    private const val G_Y0 = 0.42
+    private const val G_MIN_COV = 0.35
+    private const val G_MAX_RMS = 0.06
+    private const val G_MIN_TILT = 15.0
+    private const val G_MAX_TILT = 88.5
+    /** 地平线在画面里的倾斜上限：tan(20°)。 */
+    private const val G_MAX_ROLL = 0.364
+    private const val G_MIN_AREA = 0.06
+    private const val G_MIN_BOT = 0.82
+    /** 平面内点块上沿与地平线（深度=0）的距离范围（×图高）：接地平线的地面贴近 0；人像胸像等近景主体远离（>0.3）。 */
+    private const val G_GAP_LO = -0.06
+    private const val G_GAP_HI = 0.24
+
+    /**
+     * 街景/桌面这类「地平线入画、主平面不全占画面」的自动透视贴合（PlaneFit 拒绝后调用）。
+     * 与 PlaneFit 的差别：不要求中心窗口在平面上、允许地平线入画；只认深度朝下递增（c1>0）的朝下面，
+     * 并要求水平消失线贴近内点块上沿（人像毛衣/胸口这类「贴图下方、梯度向下」的近景平面会被 gap 拒掉）。
+     * 取最大内点连通块的图像轮廓四角（透视梯形）当贴花框；任何门禁失败返回 null。
+     */
+    fun detectGround(depth: DepthData, imgW: Double, imgH: Double): GroundAttempt {
+        val dw = depth.width
+        val dh = depth.height
+        if (dw <= 1 || dh <= 1 || imgW <= 0 || imgH <= 0) return GroundAttempt(null, "bad-size")
+        if (depth.values.size < dw * dh) return GroundAttempt(null, "bad-data")
+        val y0 = (G_Y0 * dh).toInt().coerceIn(1, dh - 8)
+        val cap = dw * dh
+        val xs = DoubleArray(cap)
+        val ys = DoubleArray(cap)
+        val zs = DoubleArray(cap)
+        var n = 0
+        for (yy in y0 until dh) {
+            val cy = yy + 0.5
+            val yImg = cy * imgH / dh
+            for (xx in 0 until dw) {
+                val z = depth.values[yy * dw + xx].toDouble()
+                if (z <= 1e-3) continue
+                xs[n] = (xx + 0.5) * imgW / dw
+                ys[n] = yImg
+                zs[n] = z
+                n++
+            }
+        }
+        if (n < MIN_VALID) return GroundAttempt(null, "few-valid n=$n")
+        val ux = DoubleArray(n) { xs[it] / imgW - 0.5 }
+        val vy = DoubleArray(n) { ys[it] / imgH - 0.5 }
+        val sorted = zs.copyOf(n).also { it.sort() }
+        val rng = max(percentile(sorted, 0.95) - percentile(sorted, 0.05), 1e-6)
+        val tau = max(TAU_FRAC * rng, 0.006)
+
+        val step = if (n > RANSAC_CAP) (n + RANSAC_CAP - 1) / RANSAC_CAP else 1
+        val ns = (n + step - 1) / step
+        val c = if (step == 1) {
+            ransacPlane(ux, vy, zs, n, tau)
+        } else {
+            ransacPlane(
+                DoubleArray(ns) { ux[it * step] },
+                DoubleArray(ns) { vy[it * step] },
+                DoubleArray(ns) { zs[it * step] }, ns, tau,
+            )
+        } ?: return GroundAttempt(null, "ransac-fail n=$n")
+        var c0 = c[0]
+        var c1 = c[1]
+        var c2 = c[2]
+        val inlier = BooleanArray(n)
+        repeat(4) {
+            var cnt = 0
+            for (i in 0 until n) {
+                val r = zs[i] - (c0 * ux[i] + c1 * vy[i] + c2)
+                if (abs(r) < tau) { inlier[i] = true; cnt++ } else inlier[i] = false
+            }
+            if (cnt >= 6) {
+                val re = fitPlane(ux, vy, zs, inlier, n) ?: return GroundAttempt(null, "refit-fail")
+                c0 = re[0]; c1 = re[1]; c2 = re[2]
+            }
+        }
+        var nIn = 0
+        var sq = 0.0
+        for (i in 0 until n) {
+            val r = zs[i] - (c0 * ux[i] + c1 * vy[i] + c2)
+            if (abs(r) < tau) { inlier[i] = true; nIn++; sq += r * r } else inlier[i] = false
+        }
+        if (nIn < 50) return GroundAttempt(null, "inliers=$nIn/$n")
+        val cov = nIn.toDouble() / n
+        val rms = sqrt(sq / nIn) / rng
+
+        val f = FoldGeom.FOCAL_RATIO * imgW
+        val nv = doubleArrayOf(c0 * f / imgW, c1 * f / imgH, c2)
+        val nlen = sqrt(dot(nv, nv))
+        if (nlen < 1e-12) return GroundAttempt(null, "degenerate-normal")
+        scale(nv, 1.0 / nlen)
+        if (nv[2] < 0) scale(nv, -1.0)
+        val tilt = Math.toDegrees(acos(nv[2].coerceIn(-1.0, 1.0)))
+        val msg = "n=(%.3f,%.3f,%.3f) tilt=%.1f cov=%.2f rms=%.3f (nIn=$nIn/$n)".format(
+            nv[0], nv[1], nv[2], tilt, cov, rms
+        )
+        // 地面：深度朝下递增（近处在下）→ c1>0；正对相机的墙/瓶子/桌面正对都不满足
+        if (c1 <= 1e-9) return GroundAttempt(null, "not-ground | $msg")
+        if (tilt < G_MIN_TILT || tilt > G_MAX_TILT) return GroundAttempt(null, "tilt | $msg")
+        if (cov < G_MIN_COV) return GroundAttempt(null, "low-cov | $msg")
+        if (rms > G_MAX_RMS) return GroundAttempt(null, "curved | $msg")
+        // 地平线（d=0）在画面里的倾斜：地面应大致水平（相机滚转 ≤20°）
+        if (abs(c0 * imgH / (c1 * imgW)) > G_MAX_ROLL) return GroundAttempt(null, "rolled-horizon | $msg")
+        val yhNorm = 0.5 - c2 / c1
+
+        // 内点掩码（下半部 → 最大 4 连通块）
+        val mask = BooleanArray(cap)
+        var cinIn = 0
+        var cinTot = 0
+        for (yy in y0 until dh) {
+            val vyi = (yy + 0.5) / dh - 0.5
+            val inCenterY = abs((yy + 0.5) / dh - 0.5) <= 0.1
+            for (xx in 0 until dw) {
+                val inCenter = inCenterY && abs((xx + 0.5) / dw - 0.5) <= 0.1
+                if (inCenter) cinTot++
+                val z = depth.values[yy * dw + xx].toDouble()
+                if (z <= 1e-3) continue
+                val uxi = (xx + 0.5) / dw - 0.5
+                if (abs(z - (c0 * uxi + c1 * vyi + c2)) < tau) {
+                    mask[yy * dw + xx] = true
+                    if (inCenter) cinIn++
+                }
+            }
+        }
+        val best = IntArray(cap)
+        var bestN = 0
+        val q = IntArray(cap)
+        for (idx in 0 until cap) {
+            if (!mask[idx]) continue
+            mask[idx] = false
+            var qh = 0
+            var qt = 0
+            q[qt++] = idx
+            while (qh < qt) {
+                val p = q[qh++]
+                val px = p % dw
+                val py = p / dw
+                if (px > 0) {
+                    val j = p - 1
+                    if (mask[j]) { mask[j] = false; q[qt++] = j }
+                }
+                if (px < dw - 1) {
+                    val j = p + 1
+                    if (mask[j]) { mask[j] = false; q[qt++] = j }
+                }
+                if (py > y0) {
+                    val j = p - dw
+                    if (mask[j]) { mask[j] = false; q[qt++] = j }
+                }
+                if (py < dh - 1) {
+                    val j = p + dw
+                    if (mask[j]) { mask[j] = false; q[qt++] = j }
+                }
+            }
+            if (qt > bestN) {
+                bestN = qt
+                q.copyInto(best, 0, 0, qt)
+            }
+        }
+        if (bestN == 0) return GroundAttempt(null, "no-comp | $msg")
+        val areaFrac = bestN.toDouble() / cap
+        if (areaFrac < G_MIN_AREA) return GroundAttempt(null, "small-comp | $msg")
+        var minY = dh - 1
+        var maxY = 0
+        var sTL = Double.MAX_VALUE
+        var sTR = Double.MAX_VALUE
+        var sBR = Double.MAX_VALUE
+        var sBL = Double.MAX_VALUE
+        var iTL = 0; var iTR = 0; var iBR = 0; var iBL = 0
+        for (k in 0 until bestN) {
+            val p = best[k]
+            val px = p % dw
+            val py = p / dw
+            if (py < minY) minY = py
+            if (py > maxY) maxY = py
+            val X = (px + 0.5) / dw
+            val Y = (py + 0.5) / dh
+            val a = X + Y
+            if (a < sTL) { sTL = a; iTL = p }
+            val b = -X + Y
+            if (b < sTR) { sTR = b; iTR = p }
+            val cc = -X - Y
+            if (cc < sBR) { sBR = cc; iBR = p }
+            val dd = X - Y
+            if (dd < sBL) { sBL = dd; iBL = p }
+        }
+        val topNorm = minY.toDouble() / dh
+        val botNorm = (maxY + 1.0) / dh
+        if (botNorm < G_MIN_BOT) return GroundAttempt(null, "not-to-bottom | $msg")
+        val gap = topNorm - yhNorm
+        if (gap < G_GAP_LO || gap > G_GAP_HI) {
+            return GroundAttempt(null, "horizon-far gap=%.2f yh=%.2f | $msg".format(gap, yhNorm))
+        }
+        fun refine(idx: Int): Pt {
+            val cxp = (idx % dw + 0.5) / dw
+            val cyp = (idx / dw + 0.5) / dh
+            var sx = 0.0
+            var sy = 0.0
+            var cnt = 0
+            for (k in 0 until bestN) {
+                val p = best[k]
+                val X = (p % dw + 0.5) / dw
+                val Y = (p / dw + 0.5) / dh
+                if (abs(X - cxp) <= 0.02 && abs(Y - cyp) <= 0.02) {
+                    sx += X; sy += Y; cnt++
+                }
+            }
+            return Pt(sx / cnt * imgW, sy / cnt * imgH)
+        }
+        val tl = refine(iTL)
+        val tr = refine(iTR)
+        val br = refine(iBR)
+        val bl = refine(iBL)
+        val quad = listOf(tl, tr, br, bl)
+        val area = polygonArea(quad)
+        if (area < G_MIN_AREA * imgW * imgH) return GroundAttempt(null, "small-quad | $msg")
+        fun cr(o: Pt, a: Pt, b: Pt): Double = (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+        val cs = doubleArrayOf(cr(tl, tr, br), cr(tr, br, bl), cr(br, bl, tl), cr(bl, tl, tr))
+        val sgn = if (cs[0] > 0) 1.0 else -1.0
+        for (v in cs) if (v * sgn <= 0) return GroundAttempt(null, "bad-quad | $msg")
+        if (tl.x >= tr.x || bl.x >= br.x || tl.y >= bl.y || tr.y >= br.y || bl.y < 0.86 * imgH || br.y < 0.86 * imgH) {
+            return GroundAttempt(null, "bad-order | $msg")
+        }
+        val centerIn = if (cinTot > 0) cinIn.toDouble() / cinTot else 0.0
+        return GroundAttempt(
+            PlaneFitResult(quad, nv, tilt, cov, centerIn, rms),
+            "ground n=(%.3f,%.3f,%.3f) tilt=%.1f cov=%.2f rms=%.3f area=%.2f gap=%.2f yh=%.2f quad=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f)".format(
+                nv[0], nv[1], nv[2], tilt, cov, rms, areaFrac, gap, yhNorm,
+                tl.x, tl.y, tr.x, tr.y, br.x, br.y, bl.x, bl.y,
+            ),
+        )
     }
 
     // ---------------------------------------------------------------- 数学小工具（与 FoldDetect 同口径）

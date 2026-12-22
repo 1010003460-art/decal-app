@@ -7,6 +7,9 @@ import SwiftUI
 import UIKit
 import Vision
 
+/// 图层混合模式（顺序与 shared BlendModes / Android 完全一致；Shaders.metal blendRGB 的 int 参数）
+let decalBlendNames: [String] = ["正常", "溶解", "变暗", "正片叠底", "颜色加深", "线性加深", "深色", "变亮", "滤色", "颜色减淡", "线性减淡（添加）", "浅色", "叠加", "柔光", "强光", "亮光", "线性光", "点光", "实色混合", "差值", "排除", "减去", "划分", "色相", "饱和度", "颜色", "明度"]
+
 // ============================================================================
 // 贴花渲染的全部状态与数学，都在这里。
 //
@@ -32,6 +35,7 @@ struct Uniforms {
     var contactPx: Float
     var anchor: Float
     var hinv: simd_float3x3
+    var blend: Int32
 }
 
 enum Tool { case corner, decal }
@@ -54,6 +58,8 @@ final class Editor: ObservableObject {
     @Published var shade: Double = 0.75
     /// 接触阴影默认关闭（0）：贴图字形几乎顶满画布时阴影环会贴成黑描边（Android 实测）。滑块仍可开。
     @Published var contact: Double = 0.0
+    /// 图层混合模式：0=正常，1=溶解，2..26 与 PS 列表同序（见 decalBlendNames）
+    @Published var blend: Int = 0
     @Published var hint: String = ""
     @Published var hasPhoto = false
     @Published var busy = false
@@ -798,8 +804,9 @@ final class Editor: ObservableObject {
                 contact: Float(contact),
                 contactPx: Float(contactImgPx() * Double(k * cs)),
                 anchor: Float(anchor),
-                hinv: hInv.msl
-            )
+                hinv: hInv.msl,
+            blend: Int32(blend)
+)
             enc.setRenderPipelineState(pipeline)
             enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
             // 看深度预览时：texture(0) 换成灰度深度图、texture(1) 换成全透明。
@@ -861,8 +868,9 @@ final class Editor: ObservableObject {
             contact: Float(contact),
             contactPx: Float(contactImgPx() * scale),
             anchor: Float(anchor),
-            hinv: hInv.msl
-        )
+            hinv: hInv.msl,
+        blend: Int32(blend)
+)
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         enc.setFragmentTexture(photoTex, index: 0)
