@@ -18,6 +18,9 @@ import kotlin.math.sqrt
  */
 class FaceLandmarks(val pts: FloatArray)
 
+/** 照片像素（非预乘 RGBA 字节、上到下）：下颌以下「按衣服区分」的肤色判据用。 */
+class PhotoRgba(val rgba: ByteArray, val width: Int, val height: Int)
+
 /**
  * 人脸 3D 贴花 LUT（A 方案），行主序 RGBA 交错：
  *   R = u′ 横向弧长坐标    G = v′ 纵向弧长坐标
@@ -44,13 +47,14 @@ class SurfaceLut(
  * 真 3D 人脸曲面贴花（「披挂式」）：
  *   MediaPipe 478 点 → 相机空间（假设焦距 camF×图宽、相机距 camZ0×图宽）
  *   → 898 个三角在贴花网格上光栅化（深度 / 法线 / 相机空间位置）
- *   → 脸轮廓内：3D 曲面；脸轮廓两侧与上方：裁掉（occ=0）
- *   → 下颌线以下：接深度图（前景门控 + 逐列接缝锚定 + 斜率对齐），贴纸自然垂到脖子
+ *   → 脸轮廓内：3D 曲面；脸轮廓两侧与上方：裁掉（occ=0；边缘用边界多边形 SDF 覆盖率抗锯齿）
+ *   → 下颌线以下：接深度图（前景门控 + 逐列接缝锚定 + 斜率对齐），且只保留
+ *     与下颌连通、判为颈部皮肤（YCbCr 暖肤色 + 下颌正下方暗影桥接）的格子 → 到衣领就停
  *   → 双向前景 z 平滑（σ≈11% 脸高）去掉唇/鼻的三角尖刺，再积 3D 弧长（u′ 沿列、v′ 沿行）
- *   → 朝向剔除 + 唇下/下颌接触阴影
+ *   → 朝向剔除 + 唇下/下颌接触阴影（3×3 子采样抗锯齿）
  *
  * 与旧 A 方案（外轮廓按最近列延拓、整块平铺）的区别：轮廓外不再假装是脸面，
- * 贴纸被脸挡住的地方就消失；下颌以下由深度模型续上，形成「从脸上垂下来」的观感。
+ * 贴纸被脸挡住的地方就消失；下颌以下沿脖子垂到衣领，形成「从脸上垂下来」的观感。
  */
 object FaceSurface {
 
@@ -101,6 +105,30 @@ object FaceSurface {
     /** 前景门控：深度 < fgLo×脸中位 = 背景（裁掉）；> fgHi× = 前景。 */
     const val depthFgLo = 0.35
     const val depthFgHi = 0.55
+
+    /** 轮廓边缘覆盖率抗锯齿：alpha = clamp(edgeAaPx + sdf_px, 0, 1)（图像 px）。 */
+    const val edgeAaPx = 0.5
+
+    /** 下颌阴影/下颌线列范围：下颌线 y ≥ yMax − jawColK×脸高，避免脸侧边界也投下颌影。 */
+    const val jawColK = 0.12
+
+    /**
+     * 下颌以下「按衣服区分」：YCbCr 色度判据（8bit 当量：Cr−Cb = warm）。
+     * 皮肤 warm > 4 且 Cr > 126 且 Cb < 133；衣物（蓝衬衫 / 灰毛衣 / 深蓝 T 恤）warm 明显为负。
+     * 下颌正下方深阴影（下巴投影）色度噪声大 → 暗且不偏蓝（Y < 0.22 && warm > −3）在下颌线下
+     * darkBridgeK×脸高 内视为皮肤桥接；再往下只认暖肤色，避免衣服口袋/下摆的暗部误选。
+     */
+    const val skinWarmMin = 4.0
+    const val skinCrMin = 126.0
+    const val skinCbMax = 133.0
+    const val shadowYMax = 0.22
+    const val shadowWarmMin = -3.0
+    const val darkBridgeK = 0.22
+    /** 每格 4×4 子采样判皮肤比例；3×3 均值平滑后 ≥ skinThresh 才算可通行，边缘格保留比例做 AA。 */
+    const val skinSub = 4
+    const val skinThresh = 0.5
+    /** 接触阴影（唇下 / 下颌）每格 3×3 子采样抗锯齿，细阴影带不再出锯齿。 */
+    const val shadowSub = 3
 
     /** 可用为人脸来源的最低覆盖率。 */
     const val minCoverage = 0.25
@@ -266,7 +294,8 @@ object FaceSurface {
     /**
      * 生成贴花框的 3D 曲面 LUT。
      * 网格语义与 Warp.lut 一致：贴花局部坐标 (center + R·e) 经 hMat → 图像像素。
-     * depth 非空时下颌以下接深度图（前景门控 + 逐列接缝锚定）；为空时下颌以下沿用脸面 z 平着垂下。
+     * depth 非空时下颌以下接深度图（前景门控 + 逐列接缝锚定）；photo 非空时下颌以下再按
+     * 皮肤/衣服裁切（只留与下颌连通的颈部皮肤）；两者皆空时下颌以下沿用脸面 z 平着垂下。
      * 多张脸时先检出的脸覆盖优先（已覆盖的格不会被后一张改写）。
      * 框外/无人脸/输入非法返回 null。
      */
@@ -280,6 +309,7 @@ object FaceSurface {
         imgW: Double,
         imgH: Double,
         depth: DepthData? = null,
+        photo: PhotoRgba? = null,
     ): SurfaceLut? {
         if (faces.isEmpty() || imgW <= 0 || imgH <= 0 || halfW <= 1e-6 || halfH <= 1e-6) return null
         val rad = rot * PI / 180.0
@@ -391,7 +421,14 @@ object FaceSurface {
         if (coveredCount == 0) return null
 
         // 3) 脸轮廓 / 下颌线：按列取最下面一个覆盖格；只有脸列范围内才垂到下颌以下
+        //    轮廓覆盖率 AA：边界多边形（三角网边界边）有向距离 → alpha = clamp(0.5 + sdf_px, 0, 1)
         val face = BooleanArray(n) { !z[it].isNaN() }
+        val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
+        val sdf = if (f0 != null) boundarySdf(f0.pts, gx, gy, n, imgW, imgH) else DoubleArray(n)
+        val faceA = DoubleArray(n) { k ->
+            val s = if (face[k]) sdf[k] else -sdf[k]
+            clamp(edgeAaPx + s, 0.0, 1.0)
+        }
         val jawRow = IntArray(cols) { -1 }
         var cMin = cols
         var cMax = -1
@@ -413,7 +450,6 @@ object FaceSurface {
 
         // 脸高（图像 px）：用第一张有效脸的 y 跨度；σ 与下颌阴影带宽按它定
         var faceHpx = 0.0
-        val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
         if (f0 != null) {
             var yMin = Double.MAX_VALUE
             var yMax = -Double.MAX_VALUE
@@ -424,7 +460,37 @@ object FaceSurface {
             }
             faceHpx = yMax - yMin
         }
-        if (faceHpx <= 1e-6) faceHpx = hPx
+        if (faceHpx <= 1e-6) faceHpx = 100.0
+
+        // 下颌线：下颌列 = 下颌边界 y ≥ yMax − jawColK×脸高；下颌阴影只沿这些列投（脸侧边界不算下颌）
+        val jawY = DoubleArray(cols) { Double.NaN }
+        val jawX = DoubleArray(cols) { Double.NaN }
+        run {
+            var yMax = -Double.MAX_VALUE
+            for (c in cMin..cMax) {
+                val jr = jawRow[c]
+                if (jr < 0) continue
+                val y = gy[jr * cols + c]
+                if (y > yMax) yMax = y
+            }
+            val lim = yMax - jawColK * faceHpx
+            for (c in cMin..cMax) {
+                val jr = jawRow[c]
+                if (jr < 0) continue
+                val y = gy[jr * cols + c]
+                if (y >= lim) {
+                    jawY[c] = y
+                    jawX[c] = gx[jr * cols + c]
+                }
+            }
+        }
+        // 下颌线折线（按 x 升序；np.interp 同口径），subsample 求下颌阴影用
+        val jawPts = ArrayList<Triple<Double, Double, Int>>()
+        for (c in cMin..cMax) if (!jawY[c].isNaN()) jawPts.add(Triple(jawX[c], jawY[c], c))
+        jawPts.sortBy { it.first }
+        val jawN = jawPts.size
+        val jawXs = DoubleArray(jawN) { jawPts[it].first }
+        val jawYs = DoubleArray(jawN) { jawPts[it].second }
 
         // 4) 下颌以下接深度图：前景门控 + 逐列接缝锚定 + 斜率回归（px/深度单位 × depthScale）
         val fg = DoubleArray(n) { 1.0 }
@@ -476,8 +542,119 @@ object FaceSurface {
             }
         }
 
-        // 5) 有效区 = 脸 ∪ 下颌前景；其余（两侧 / 上方 / 背景）裁掉
-        val valid = BooleanArray(n) { face[it] || (below[it] && fg[it] > 0.01) }
+        // 5) 下颌以下 alpha：有照片 → 皮肤（衣服）区分；无照片 → 只按深度前景门控
+        val belowA = DoubleArray(n)
+        if (photo != null && photo.width > 1 && photo.height > 1 &&
+            photo.rgba.size >= photo.width * photo.height * 4
+        ) {
+            // 每格 4×4 子采样：肤色（YCbCr 暖）/ 暗影桥接（仅颌线下 darkBridgeK×脸高 内）
+            val pw = photo.width
+            val ph = photo.height
+            val px = photo.rgba
+            val skinFrac = DoubleArray(n)
+            val darkFrac = DoubleArray(n)
+            val sub = DoubleArray(2)
+            for (iy in 0 until skinSub) {
+                val oy = (iy + 0.5) / skinSub
+                for (ix in 0 until skinSub) {
+                    val ox = (ix + 0.5) / skinSub
+                    for (r in 0 until rows) {
+                        for (c in 0 until cols) {
+                            subPoint(gx, gy, cols, rows, r, c, ox, oy, sub)
+                            val xi = sub[0].toInt().coerceIn(0, pw - 1)
+                            val yi = sub[1].toInt().coerceIn(0, ph - 1)
+                            val o = (yi * pw + xi) * 4
+                            val rr = (px[o].toInt() and 255) / 255.0
+                            val gg = (px[o + 1].toInt() and 255) / 255.0
+                            val bb = (px[o + 2].toInt() and 255) / 255.0
+                            val yy = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                            val cb = (0.564 * (bb - yy) + 0.5) * 255.0
+                            val cr = (0.713 * (rr - yy) + 0.5) * 255.0
+                            val warm = cr - cb
+                            val k = r * cols + c
+                            if (warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax) skinFrac[k] += 1.0
+                            if (yy < shadowYMax && warm > shadowWarmMin) darkFrac[k] += 1.0
+                        }
+                    }
+                }
+            }
+            val invSub = 1.0 / (skinSub * skinSub)
+            for (k in 0 until n) {
+                skinFrac[k] *= invSub
+                darkFrac[k] *= invSub
+            }
+            val cellPx = max(
+                hypot(gx[(rows - 1) * cols] - gx[0], gy[(rows - 1) * cols] - gy[0]) / max(rows - 1, 1),
+                1e-6,
+            )
+            val darkRows = (darkBridgeK * faceHpx / cellPx + 0.5).toInt()
+            val passF = DoubleArray(n)
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val k = r * cols + c
+                    val jr = jawRow[c]
+                    passF[k] = if (r > jr && r <= jr + darkRows) max(skinFrac[k], darkFrac[k]) else skinFrac[k]
+                }
+            }
+            val passS = boxBlur3(passF, cols, rows)
+            // 可通行格 = 下颌以下 ∩ 平滑皮肤比例 ≥ 阈值 ∩ 深度前景
+            val passable = BooleanArray(n) { below[it] && passS[it] >= skinThresh && fg[it] > 0.01 }
+            // 从下颌线向下 4 连通泛洪：只留与下颌连通的皮肤（衣领以下不再续）
+            val comp = BooleanArray(n)
+            val queue = IntArray(n)
+            var qh = 0
+            var qt = 0
+            for (c in cMin..cMax) {
+                val jr = jawRow[c]
+                if (jr < 0) continue
+                for (rr in jr + 1 until min(rows, jr + 4)) {
+                    val k = rr * cols + c
+                    if (passable[k] && !comp[k]) {
+                        comp[k] = true
+                        queue[qt++] = k
+                    }
+                }
+            }
+            while (qh < qt) {
+                val k = queue[qh++]
+                val r = k / cols
+                val c = k % cols
+                if (r + 1 < rows) {
+                    val q = k + cols
+                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                }
+                if (r > 0) {
+                    val q = k - cols
+                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                }
+                if (c + 1 < cols) {
+                    val q = k + 1
+                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                }
+                if (c > 0) {
+                    val q = k - 1
+                    if (passable[q] && !comp[q]) { comp[q] = true; queue[qt++] = q }
+                }
+            }
+            for (k in 0 until n) if (comp[k]) belowA[k] = fg[k]
+            // 边界格（贴着连通域、皮肤比例 0.02..0.5）：按比例给 alpha，衣服边界抗锯齿
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val k = r * cols + c
+                    if (comp[k] || passable[k] || !below[k]) continue
+                    val ps = passS[k]
+                    if (ps <= 0.02 || ps >= skinThresh) continue
+                    val nb = (r + 1 < rows && comp[k + cols]) || (r > 0 && comp[k - cols]) ||
+                        (c + 1 < cols && comp[k + 1]) || (c > 0 && comp[k - 1])
+                    if (nb) belowA[k] = ps * fg[k]
+                }
+            }
+        } else {
+            for (k in 0 until n) if (below[k]) belowA[k] = fg[k]
+        }
+
+        // 有效区 = 脸（含轮廓 AA 半覆盖格）∪ 下颌可见区；其余（两侧 / 上方 / 背景 / 衣服）裁掉
+        val valid = BooleanArray(n) { faceA[it] > 0.002 || belowA[it] > 0.002 }
         val zIn = DoubleArray(n) { if (valid[it]) zall[it] else Double.NaN }
         val zfill = fillNearest(zIn, cols, rows)
 
@@ -532,44 +709,56 @@ object FaceSurface {
             for (r in 0 until rows) vArc[r * cols + c] /= total
         }
 
-        // 8) occ：脸内朝向剔除；下颌 = 前景门控；其余 = 0（脸轮廓外、上方都裁掉）
+        // 8) occ：脸内 = 轮廓覆盖率 × 朝向剔除；下颌 = 皮肤/前景 alpha；其余 = 0
         val occ = DoubleArray(n)
         for (k in 0 until n) {
-            if (face[k]) {
+            if (faceA[k] > 0.002) {
                 val nx = nrm[k * 3]; val ny = nrm[k * 3 + 1]; val nz = nrm[k * 3 + 2]
                 val nl = sqrt(nx * nx + ny * ny + nz * nz)
                 val px = pos[k * 3]; val py = pos[k * 3 + 1]; val pz = pos[k * 3 + 2]
                 val pl = sqrt(px * px + py * py + pz * pz)
-                occ[k] = if (nl < 1e-9 || pl < 1e-9) 1.0 else {
-                    val facing = -(nx * px + ny * py + nz * pz) / (nl * pl)
+                val g = if (nl > 1e-9) {
+                    val facing = -(nx * px + ny * py + nz * pz) / max(nl * pl, 1e-12)
                     clamp(facing / facingEps, 0.0, 1.0)
-                }
-            } else if (below[k]) {
-                occ[k] = fg[k]
+                } else 1.0
+                occ[k] = faceA[k] * g
+            } else {
+                occ[k] = belowA[k]
             }
         }
 
-        // 9) 接触阴影：唇下（外唇下缘向下）+ 下颌（下颌线向下）
-        val shLip = contactShadow(faces[0].pts, gx, gy, imgW, imgH)
-        val jawBand = clamp(jawK * faceHpx, jawBandMinPx, jawBandMaxPx)
-        val jawY = DoubleArray(cols) { Double.NaN }
-        for (c in cMin..cMax) {
-            val jr = jawRow[c]
-            if (jr >= 0) jawY[c] = gy[jr * cols + c]
-        }
+        // 9) 接触阴影：唇下 + 下颌，每格 3×3 子采样抗锯齿
+        val band = clamp(jawK * faceHpx, jawBandMinPx, jawBandMaxPx)
+        val lp = if (f0 != null) lipParams(f0.pts, imgW, imgH) else null
+        val jawCount = jawXs.size
         val sh = DoubleArray(n)
-        for (k in 0 until n) {
-            if (!valid[k]) continue
-            var s = shLip[k]
-            val c = k % cols
-            if (below[k] && !jawY[c].isNaN()) {
-                val t = (gy[k] - jawY[c]) / jawBand
-                if (t > 0.0 && t < 1.0) {
-                    val sj = jawStr * (1.0 - t).pow(1.5)
-                    if (sj > s) s = sj
+        val sub2 = DoubleArray(2)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val k = r * cols + c
+                if (!valid[k]) continue
+                var acc = 0.0
+                for (iy in 0 until shadowSub) {
+                    val oy = (iy + 0.5) / shadowSub
+                    for (ix in 0 until shadowSub) {
+                        val ox = (ix + 0.5) / shadowSub
+                        subPoint(gx, gy, cols, rows, r, c, ox, oy, sub2)
+                        val x = sub2[0]
+                        val y = sub2[1]
+                        var s = if (lp != null) lipShadowAt(lp, x, y) else 0.0
+                        if (jawCount > 0 && x >= jawXs[0] && x <= jawXs[jawCount - 1]) {
+                            val jy = interp(x, jawXs, jawYs)
+                            val tt = (y - jy) / band
+                            if (tt > 0.0 && tt < 1.0) {
+                                val sj = jawStr * (1.0 - tt).pow(1.5)
+                                if (sj > s) s = sj
+                            }
+                        }
+                        acc += s
+                    }
                 }
+                sh[k] = acc / (shadowSub * shadowSub)
             }
-            sh[k] = s
         }
 
         // 10) 打包 RGBA
@@ -684,12 +873,119 @@ object FaceSurface {
         return out
     }
 
-    /** 唇下接触阴影强度网格（0 = 无；已 ×contactStr）：(1-t)^1.5，t=(y-唇下缘)/带宽。 */
-    private fun contactShadow(pts: FloatArray, gx: DoubleArray, gy: DoubleArray, imgW: Double, imgH: Double): DoubleArray {
-        val n = gx.size
-        val sh = DoubleArray(n)
+    /** 三角网边界边（只被 1 个三角用到），按首次出现顺序 pairs [a,b,...]。 */
+    private val boundaryEdgesCache: IntArray by lazy {
+        val cnt = LinkedHashMap<Int, Int>()
+        val order = ArrayList<Int>()
+        val triCount = triangles.size / 3
+        for (t in 0 until triCount) {
+            val a = triangles[t * 3]
+            val b = triangles[t * 3 + 1]
+            val c = triangles[t * 3 + 2]
+            for (e in 0 until 3) {
+                val u = when (e) { 0 -> a; 1 -> b; else -> c }
+                val v = when (e) { 0 -> b; 1 -> c; else -> a }
+                val key = if (u < v) u * nLandmarks + v else v * nLandmarks + u
+                val old = cnt[key]
+                if (old == null) {
+                    cnt[key] = 1
+                    order.add(key)
+                } else {
+                    cnt[key] = old + 1
+                }
+            }
+        }
+        val res = ArrayList<Int>()
+        for (key in order) {
+            if (cnt[key] == 1) {
+                res.add(key / nLandmarks)
+                res.add(key % nLandmarks)
+            }
+        }
+        IntArray(res.size) { res[it] }
+    }
+
+    /** 网格点到人脸网格边界多边形的最近距离（图像 px，无符号）。 */
+    private fun boundarySdf(
+        pts: FloatArray,
+        gx: DoubleArray,
+        gy: DoubleArray,
+        n: Int,
+        imgW: Double,
+        imgH: Double,
+    ): DoubleArray {
+        val d = DoubleArray(n) { 1e18 }
+        val ed = boundaryEdgesCache
+        for (i in 0 until ed.size / 2) {
+            val a = ed[i * 2]
+            val b = ed[i * 2 + 1]
+            val ax = pts[a * 3].toDouble() * imgW
+            val ay = pts[a * 3 + 1].toDouble() * imgH
+            val bx = pts[b * 3].toDouble() * imgW
+            val by = pts[b * 3 + 1].toDouble() * imgH
+            val vx = bx - ax
+            val vy = by - ay
+            val l2 = max(vx * vx + vy * vy, 1e-12)
+            for (k in 0 until n) {
+                val t = clamp(((gx[k] - ax) * vx + (gy[k] - ay) * vy) / l2, 0.0, 1.0)
+                val dd = hypot(gx[k] - (ax + t * vx), gy[k] - (ay + t * vy))
+                if (dd < d[k]) d[k] = dd
+            }
+        }
+        return d
+    }
+
+    /** 网格单元内 (ox,oy)∈[0,1] 处的图像坐标（格点双线性；末行/末列 clamp）。 */
+    private fun subPoint(
+        gx: DoubleArray,
+        gy: DoubleArray,
+        cols: Int,
+        rows: Int,
+        r: Int,
+        c: Int,
+        ox: Double,
+        oy: Double,
+        out: DoubleArray,
+    ) {
+        val r1 = if (r + 1 < rows) r + 1 else r
+        val c1 = if (c + 1 < cols) c + 1 else c
+        val k00 = r * cols + c
+        val k10 = r * cols + c1
+        val k01 = r1 * cols + c
+        val k11 = r1 * cols + c1
+        val w00 = (1 - ox) * (1 - oy)
+        val w10 = ox * (1 - oy)
+        val w01 = (1 - ox) * oy
+        val w11 = ox * oy
+        out[0] = w00 * gx[k00] + w10 * gx[k10] + w01 * gx[k01] + w11 * gx[k11]
+        out[1] = w00 * gy[k00] + w10 * gy[k10] + w01 * gy[k01] + w11 * gy[k11]
+    }
+
+    /** 3×3 均值（边缘 clamp）。 */
+    private fun boxBlur3(a: DoubleArray, cols: Int, rows: Int): DoubleArray {
+        val out = DoubleArray(rows * cols)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                var s = 0.0
+                for (dr in -1..1) {
+                    val rr = clampInt(r + dr, 0, rows - 1)
+                    for (dc in -1..1) {
+                        val cc = clampInt(c + dc, 0, cols - 1)
+                        s += a[rr * cols + cc]
+                    }
+                }
+                out[r * cols + c] = s / 9.0
+            }
+        }
+        return out
+    }
+
+    /** 唇下阴影参数：外缘（按 x 升序）x/y 与每点带宽 w = clamp(contactK×唇厚, 0, contactMaxPx)。 */
+    private class LipParams(val ox: DoubleArray, val oy: DoubleArray, val w: DoubleArray)
+
+    private fun lipParams(pts: FloatArray, imgW: Double, imgH: Double): LipParams? {
+        if (pts.size < nLandmarks * 3) return null
         val m = outerLower.size
-        if (pts.size < nLandmarks * 3) return sh
         val ox = DoubleArray(m)
         val oy = DoubleArray(m)
         val ix = DoubleArray(m)
@@ -711,20 +1007,22 @@ object FaceSurface {
         }
         // 外缘按 x 排序（带宽随 x 走）
         val oOrder = (0 until m).sortedBy { ox[it] }
-        val oxS = DoubleArray(m) { ox[oOrder[it]] }
-        val oyS = DoubleArray(m) { oy[oOrder[it]] }
-        val wS = DoubleArray(m) { w[oOrder[it]] }
-        for (k in 0 until n) {
-            val x = gx[k]
-            if (x < oxS[0] || x > oxS[m - 1]) continue
-            val oyAt = interp(x, oxS, oyS)
-            val wAt = interp(x, oxS, wS)
-            if (wAt <= 1e-6) continue
-            val t = (gy[k] - oyAt) / wAt
-            if (t <= 0.0 || t >= 1.0) continue
-            sh[k] = contactStr * (1.0 - t).pow(1.5)
-        }
-        return sh
+        return LipParams(
+            DoubleArray(m) { ox[oOrder[it]] },
+            DoubleArray(m) { oy[oOrder[it]] },
+            DoubleArray(m) { w[oOrder[it]] },
+        )
+    }
+
+    /** 单点唇下接触阴影强度（0..contactStr）：(1-t)^1.5，t=(y-唇下缘)/带宽。 */
+    private fun lipShadowAt(lp: LipParams, x: Double, y: Double): Double {
+        val m = lp.ox.size
+        if (x < lp.ox[0] || x > lp.ox[m - 1]) return 0.0
+        val oyAt = interp(x, lp.ox, lp.oy)
+        val wAt = interp(x, lp.ox, lp.w)
+        val t = (y - oyAt) / max(wAt, 1e-6)
+        if (t <= 0.0 || t >= 1.0) return 0.0
+        return contactStr * clamp(1.0 - t, 0.0, 1.0).pow(1.5)
     }
 
     /** xs 升序的线性插值，两端持出（np.interp 语义）。 */

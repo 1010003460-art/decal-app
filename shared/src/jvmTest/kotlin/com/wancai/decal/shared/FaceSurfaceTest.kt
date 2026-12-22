@@ -108,13 +108,19 @@ class FaceSurfaceTest {
         }
         val l = lut(pts) ?: error("cover failed")
         val c = l.cols / 2 // x = 329
+        val cell = 2.0 * halfH / (l.rows - 1)
         var anyShadow = false
         for (r in 0 until l.rows) {
-            val y = cy - halfH + 2.0 * halfH * r / (l.rows - 1)
-            val t = (y - 490.0) / 14.0
-            val exp = if (t > 0 && t < 1) 0.7 * (1 - t).pow(1.5) else 0.0
+            val y = cy - halfH + cell * r
+            // 3×3 子采样：格 r 在 y ∈ [y, y+cell] 内平均，逐子点求期望
+            var exp = 0.0
+            for (iy in 0 until FaceSurface.shadowSub) {
+                val ys = y + (iy + 0.5) / FaceSurface.shadowSub * cell
+                val t = (ys - 490.0) / 14.0
+                if (t > 0 && t < 1) exp += 0.7 * (1 - t).pow(1.5) / FaceSurface.shadowSub
+            }
             val got = l.contact(r, c).toDouble()
-            assertEquals(exp, got, 0.02, "contact r=$r y=$y exp=$exp got=$got")
+            assertEquals(exp, got, 5e-3, "contact r=$r y=$y exp=$exp got=$got")
             if (exp > 0.05) anyShadow = true
         }
         assertTrue(anyShadow, "唇下应有阴影格")

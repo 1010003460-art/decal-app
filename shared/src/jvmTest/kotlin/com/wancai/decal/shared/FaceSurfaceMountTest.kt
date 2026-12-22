@@ -88,7 +88,7 @@ class FaceSurfaceMountTest {
         val l = lut(flat(pts), 329.0, 490.0, 100.0, 100.0) ?: error("cover failed")
         val c = l.cols / 2
         val rows = l.rows
-        // 网格 y = 390..590 步长 2：下巴 ~560 → row 85；row 86..100 为下颌下方
+        // 网格 y = 390..590 步长 2（格 r 覆盖 [390+2r, 392+2r]）：下颌 ~560 → 格 85 跨下颌线（AA 半覆盖）
         val first = 86
         val last = rows - 1
         assertTrue(l.contact(first, c) > 0.5, "紧贴下巴阴影应强 ${l.contact(first, c)}")
@@ -100,7 +100,41 @@ class FaceSurfaceMountTest {
                 "下颌阴影应向下单调衰减 r=$r ${l.contact(r - 1, c)} -> ${l.contact(r, c)}",
             )
         }
-        assertTrue(l.contact(85, c) < 0.05, "下巴上方不应有下颌阴影 ${l.contact(85, c)}")
+        assertTrue(l.contact(85, c) in 0.05..0.69, "跨界格应是半覆盖过渡 ${l.contact(85, c)}")
+        assertTrue(l.contact(84, c) < 0.05, "下巴上方不应有下颌阴影 ${l.contact(84, c)}")
+    }
+
+    @Test
+    fun belowJawKeepsSkinAndClipsClothes() {
+        val pts = fixturePts() ?: return
+        // 合成照片：y < 575 为肤色 (210,160,130)，y ≥ 575 为蓝衣 (60,90,140)
+        val w = imgW.toInt()
+        val h = imgH.toInt()
+        val rgba = ByteArray(w * h * 4)
+        for (y in 0 until h) {
+            val cloth = y >= 575
+            val r = if (cloth) 60 else 210
+            val g = if (cloth) 90 else 160
+            val b = if (cloth) 140 else 130
+            var o = y * w * 4
+            for (x in 0 until w) {
+                rgba[o] = r.toByte(); rgba[o + 1] = g.toByte(); rgba[o + 2] = b.toByte(); rgba[o + 3] = 255.toByte()
+                o += 4
+            }
+        }
+        val photo = PhotoRgba(rgba, w, h)
+        // 框 y 390..590 步长 2（格 r 覆盖 [390+2r, 392+2r]）；下巴 ~560 → 格 85
+        val l = FaceSurface.lut(
+            listOf(FaceLandmarks(flat(pts))), ident, Pt(329.0, 490.0), 100.0, 100.0, 0.0, imgW, imgH,
+            null, photo,
+        ) ?: error("cover failed")
+        val c = l.cols / 2
+        // 下颌以下、仍是皮肤（y≈566）保留
+        assertTrue(l.occ(88, c) > 0.9, "下颌皮肤应保留 occ=${l.occ(88, c)}")
+        // 衣领以下蓝衣（y≈580）裁掉
+        assertEquals(0.0, l.occ(95, c).toDouble(), 1e-3, "衣服应裁掉 occ=${l.occ(95, c)}")
+        // 衣服区阴影/贴花不出现：底行 occ=0
+        assertEquals(0.0, l.occ(l.rows - 1, c).toDouble(), 1e-3, "底行衣服应裁掉")
     }
 
     @Test
