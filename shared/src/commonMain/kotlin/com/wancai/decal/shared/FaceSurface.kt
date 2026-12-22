@@ -152,6 +152,36 @@ object FaceSurface {
     val outerLower = intArrayOf(61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291)
     val innerLower = intArrayOf(78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308)
 
+    /**
+     * 五官 landmark 组（眉×2 / 眼×2 / 唇 / 鼻）：各组取凸包作掩码，掩码内用细节 z 算弧长 + 五官阴影。
+     * 顺序与 surface_lut.py FEATURE_GROUPS 一致（眼/眉/唇/鼻）。
+     */
+    private val featureGroups: Array<IntArray> = arrayOf(
+        intArrayOf(33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246),
+        intArrayOf(263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466),
+        intArrayOf(70, 63, 105, 66, 107, 55, 65, 52, 53, 46),
+        intArrayOf(300, 293, 334, 296, 336, 285, 295, 282, 283, 276),
+        intArrayOf(61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146),
+        intArrayOf(
+            168, 6, 197, 195, 5, 4, 1, 2, 98, 327, 294, 278, 344, 440, 275, 45, 220, 115, 48, 64,
+            129, 358, 279, 360, 363, 420, 49, 102, 331, 460, 305, 290, 328, 462, 326, 97,
+        ),
+    )
+
+    // 五官细节 z / 掩码羽化 / 投影阴影 / AO（与 surface_lut.py 同名常量一致）
+    const val featSigmaK = 0.03
+    const val featSigmaMinPx = 3.0
+    const val featSigmaMaxPx = 12.0
+    const val featGain = 1.15
+    const val aoK = 0.025
+    const val aoMax = 0.35
+    const val castK = 0.10
+    const val castMinPx = 6.0
+    const val castMaxPx = 40.0
+    const val castSlope = 0.28
+    const val castDepthPx = 18.0
+    const val castMax = 0.34
+
     /** canonical_face_model.obj 的 898 个三角（MediaPipe FACEMESH_TESSELATION，只用前 468 点）。 */
     val triangles: IntArray = intArrayOf(
         173, 155, 133, 246, 33, 7, 382, 398, 362, 263, 466, 249, 308, 415, 324, 78, 95, 191,
@@ -771,30 +801,55 @@ object FaceSurface {
         val zIn = DoubleArray(n) { if (valid[it]) zall[it] else Double.NaN }
         val zfill = fillNearest(zIn, cols, rows)
 
-        // 6) 前景 z 平滑（σ 按图像 px 换算成格）：去掉唇/鼻/眼窝的三角尖刺
+        // 6) 前景 z 平滑：全局 σ（脸整体弧度） + 五官细节 σ（眉/眼/鼻/唇掩码内保留起伏）
         val sigmaPx = clamp(sigmaK * faceHpx, sigmaMinPx, sigmaMaxPx)
         val sigX = sigmaPx / max(wPx / (cols - 1), 1e-6)
         val sigY = sigmaPx / max(hPx / (rows - 1), 1e-6)
         val zs = blur2d(zfill, cols, rows, sigY, sigX)
+        val featHulls = if (f0 != null) featureHulls(f0.pts, imgW, imgH) else emptyArray<DoubleArray>()
+        val featRaw = DoubleArray(n)
+        if (featHulls.isNotEmpty()) {
+            for (k in 0 until n) {
+                val x = gx[k]
+                val y = gy[k]
+                for (poly in featHulls) {
+                    if (inConvex(poly, x, y)) {
+                        featRaw[k] = 1.0
+                        break
+                    }
+                }
+            }
+        }
+        val fSigPx = clamp(featSigmaK * faceHpx, featSigmaMinPx, featSigmaMaxPx)
+        val fSigX = fSigPx / max(wPx / (cols - 1), 1e-6)
+        val fSigY = fSigPx / max(hPx / (rows - 1), 1e-6)
+        val zDet = blur2d(zfill, cols, rows, fSigY, fSigX)
+        val wTmp = blur2d(featRaw, cols, rows, fSigY, fSigX)
+        val wFeat = DoubleArray(n) { clamp(wTmp[it] * featGain, 0.0, 1.0) }
 
-        // 7) 双向 3D 弧长（斜率 = dz_px / 网格像素距离），逐行 / 逐列归一化
+        // 7) 双向 3D 弧长（斜率 = dz_px / 网格像素距离）：斜率按五官掩码混合（全局平滑 ↔ 五官细节）
         val stepC = DoubleArray(n)
         val stepR = DoubleArray(n)
         for (r in 0 until rows) {
             for (c in 0 until cols) {
                 val k = r * cols + c
+                val wf = wFeat[k]
                 val cl = if (c > 0) c - 1 else c
                 val ch = if (c < cols - 1) c + 1 else c
                 val dcPx = hypot(gx[r * cols + ch] - gx[r * cols + cl], gy[r * cols + ch] - gy[r * cols + cl]) /
                     max(ch - cl, 1)
-                val sc = clamp((zs[r * cols + ch] - zs[r * cols + cl]) / max(dcPx, 1e-9), -slopeMax, slopeMax)
+                val scG = (zs[r * cols + ch] - zs[r * cols + cl]) / max(dcPx, 1e-9)
+                val scD = (zDet[r * cols + ch] - zDet[r * cols + cl]) / max(dcPx, 1e-9)
+                val sc = clamp(scG + wf * (scD - scG), -slopeMax, slopeMax)
                 stepC[k] = sqrt(1.0 + sc * sc)
 
                 val rl = if (r > 0) r - 1 else r
                 val rh = if (r < rows - 1) r + 1 else r
                 val drPx = hypot(gx[rh * cols + c] - gx[rl * cols + c], gy[rh * cols + c] - gy[rl * cols + c]) /
                     max(rh - rl, 1)
-                val sr = clamp((zs[rh * cols + c] - zs[rl * cols + c]) / max(drPx, 1e-9), -slopeMax, slopeMax)
+                val srG = (zs[rh * cols + c] - zs[rl * cols + c]) / max(drPx, 1e-9)
+                val srD = (zDet[rh * cols + c] - zDet[rl * cols + c]) / max(drPx, 1e-9)
+                val sr = clamp(srG + wf * (srD - srG), -slopeMax, slopeMax)
                 stepR[k] = sqrt(1.0 + sr * sr)
             }
         }
@@ -874,6 +929,41 @@ object FaceSurface {
             }
         }
 
+        // 9b) 五官阴影：竖直投影（眉→眼窝、鼻底、下唇下）+ 凹陷 AO（眼窝），叠加到接触阴影
+        if (f0 != null) {
+            val cellYPx = hypot(gx[(rows - 1) * cols] - gx[0], gy[(rows - 1) * cols] - gy[0]) / max(rows - 1, 1)
+            val castPx = clamp(castK * faceHpx, castMinPx, castMaxPx)
+            val castJ = max(2, floor(castPx / max(cellYPx, 1e-6) + 0.5).toInt())
+            val cast = DoubleArray(n)
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val k = r * cols + c
+                    if (!valid[k]) continue
+                    val z0 = zDet[k]
+                    var best = 0.0
+                    var j = 1
+                    while (j <= castJ) {
+                        val rr = r - j
+                        if (rr < 0) break
+                        val q = rr * cols + c
+                        if (valid[q]) {
+                            val dd = z0 - zDet[q] - castSlope * j * cellYPx
+                            if (dd > best) best = dd
+                        }
+                        j++
+                    }
+                    cast[k] = min(1.0, best / castDepthPx) * castMax
+                }
+            }
+            val castS = boxBlur3(cast, cols, rows)
+            for (k in 0 until n) {
+                if (!valid[k]) continue
+                val ao = clamp(max(0.0, zDet[k] - zs[k]) * aoK, 0.0, aoMax) * wFeat[k]
+                val ex = max(castS[k], ao)
+                if (ex > 0.0) sh[k] += ex * (1.0 - sh[k])
+            }
+        }
+
         // 10) 打包 RGBA
         val rgba = FloatArray(n * 4)
         for (k in 0 until n) {
@@ -946,6 +1036,69 @@ object FaceSurface {
     }
 
     /** 同原型列延拓：列内线性插值 + 端点持出；无覆盖列复制最近覆盖列（并并列取靠前）。 */
+    /** 五官凸包（图像 px，x,y 交错）：每组按 (x,y) 排序做单调链，cross<=0 弹出（同 Python _convex_hull）。 */
+    private fun featureHulls(pts: FloatArray, imgW: Double, imgH: Double): Array<DoubleArray> =
+        Array(featureGroups.size) { gi ->
+            val idx = featureGroups[gi]
+            val m = idx.size
+            val px = DoubleArray(m * 2)
+            for (i in 0 until m) {
+                val v = idx[i]
+                px[i * 2] = pts[v * 3].toDouble() * imgW
+                px[i * 2 + 1] = pts[v * 3 + 1].toDouble() * imgH
+            }
+            val order = (0 until m).sortedWith(compareBy<Int> { px[it * 2] }.thenBy { px[it * 2 + 1] })
+            fun cross(o: Int, a: Int, b: Int): Double =
+                (px[a * 2] - px[o * 2]) * (px[b * 2 + 1] - px[o * 2 + 1]) -
+                    (px[a * 2 + 1] - px[o * 2 + 1]) * (px[b * 2] - px[o * 2])
+            val lo = IntArray(m + 1)
+            var lt = 0
+            for (q in order) {
+                while (lt >= 2 && cross(lo[lt - 2], lo[lt - 1], q) <= 0.0) lt--
+                lo[lt++] = q
+            }
+            val up = IntArray(m + 1)
+            var ut = 0
+            for (ii in m - 1 downTo 0) {
+                val q = order[ii]
+                while (ut >= 2 && cross(up[ut - 2], up[ut - 1], q) <= 0.0) ut--
+                up[ut++] = q
+            }
+            val out = DoubleArray((lt - 1 + ut - 1) * 2)
+            var o = 0
+            for (i in 0 until lt - 1) {
+                out[o++] = px[lo[i] * 2]
+                out[o++] = px[lo[i] * 2 + 1]
+            }
+            for (i in 0 until ut - 1) {
+                out[o++] = px[up[i] * 2]
+                out[o++] = px[up[i] * 2 + 1]
+            }
+            out
+        }
+
+    /** 凸多边形内测（所有边叉积同号；eps 同 Python _point_in_convex）。 */
+    private fun inConvex(poly: DoubleArray, x: Double, y: Double): Boolean {
+        val m = poly.size / 2
+        var sign = 0
+        for (i in 0 until m) {
+            val j = if (i + 1 < m) i + 1 else 0
+            val ax = poly[i * 2]
+            val ay = poly[i * 2 + 1]
+            val bx = poly[j * 2]
+            val by = poly[j * 2 + 1]
+            val cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+            if (cr > 1e-9) {
+                if (sign < 0) return false
+                sign = 1
+            } else if (cr < -1e-9) {
+                if (sign > 0) return false
+                sign = -1
+            }
+        }
+        return true
+    }
+
     private fun fillNearest(v: DoubleArray, cols: Int, rows: Int): DoubleArray {
         val out = DoubleArray(rows * cols) { Double.NaN }
         val colOk = BooleanArray(cols)

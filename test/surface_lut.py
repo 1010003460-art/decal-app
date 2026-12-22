@@ -74,6 +74,29 @@ EDGE_AA_PX = 0.5          # 轮廓覆盖率 = clamp(0.5 + sdf_px, 0, 1)
 SNAP_EPS = 1e-6           # 网格坐标距整数 < 此值 → 吸附取整（同 FaceSurface.snapCoord）
 SHADE = 0.75
 
+# ---- 五官（眉/眼/鼻/唇）：细节 z + 羽化 mask + 眼窝 AO + 竖直投影阴影 ----
+FEATURE_GROUPS = {
+    "eyeL": [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+    "eyeR": [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+    "browL": [70, 63, 105, 66, 107, 55, 65, 52, 53, 46],
+    "browR": [300, 293, 334, 296, 336, 285, 295, 282, 283, 276],
+    "lips": [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146],
+    "nose": [168, 6, 197, 195, 5, 4, 1, 2, 98, 327, 294, 278, 344, 440, 275, 45, 220, 115, 48, 64,
+             129, 358, 279, 360, 363, 420, 49, 102, 331, 460, 305, 290, 328, 462, 326, 97],
+}
+FEAT_SIGMA_K = 0.03       # 五官细节 z 轻平滑（px，×脸高；也用于 mask 羽化）
+FEAT_SIGMA_MIN_PX = 3.0
+FEAT_SIGMA_MAX_PX = 12.0
+FEAT_GAIN = 1.15          # mask 羽化后略增益补回边缘衰减
+AO_K = 0.025              # 凹陷 AO：每 px 深度差 → 阴影
+AO_MAX = 0.35
+CAST_K = 0.10             # 投影阴影搜索距离（×脸高，向下）
+CAST_MIN_PX = 6.0
+CAST_MAX_PX = 40.0
+CAST_SLOPE = 0.28         # 允许的自由斜率（光方向）
+CAST_DEPTH_PX = 18.0      # 遮挡深度（px）达到 → 满强度
+CAST_MAX = 0.34
+
 
 def load_pts():
     d = json.loads((HERE / "fixtures" / "face_landmarks.json").read_text(encoding="utf-8"))
@@ -219,17 +242,89 @@ def sample_depth(depth, gx, gy, dw, dh):
     return FW.bilinear(d, gx / W * w, gy / H * h)
 
 
-def arc_from_z(gx, gy, zs):
+def _convex_hull(points):
+    """单调链凸包（按 (x,y) 排序，cross<=0 弹出）；返回 [(x,y),…] 逆时针。"""
+    p = sorted(points)
+    if len(p) <= 2:
+        return p
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lo = []
+    for q in p:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0:
+            lo.pop()
+        lo.append(q)
+    up = []
+    for q in reversed(p):
+        while len(up) >= 2 and cross(up[-2], up[-1], q) <= 0:
+            up.pop()
+        up.append(q)
+    return lo[:-1] + up[:-1]
+
+
+def _feature_hulls(pts):
+    """五官凸包（图像 px）：眉 / 眼 / 鼻 / 唇，与 FaceSurface.featureHulls 同序同算法。"""
+    out = []
+    for idx in FEATURE_GROUPS.values():
+        out.append(_convex_hull([(float(pts[i, 0] * W), float(pts[i, 1] * H)) for i in idx]))
+    return out
+
+
+def _point_in_convex(poly, x, y):
+    """凸多边形内测（所有边叉积同号；与 Kotlin inConvex 同 eps）。"""
+    sign = 0
+    m = len(poly)
+    for i in range(m):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % m]
+        cr = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+        if cr > 1e-9:
+            if sign < 0:
+                return False
+            sign = 1
+        elif cr < -1e-9:
+            if sign > 0:
+                return False
+            sign = -1
+    return True
+
+
+def _feature_mask(gx, gy, hulls):
+    """五官掩码（0/1）：网格点落入任一五官凸包。"""
+    rows, cols = gx.shape
+    out = np.zeros((rows, cols))
+    for r in range(rows):
+        for c in range(cols):
+            x = gx[r, c]
+            y = gy[r, c]
+            for poly in hulls:
+                if _point_in_convex(poly, x, y):
+                    out[r, c] = 1.0
+                    break
+    return out
+
+
+def arc_from_z(gx, gy, zs, zd=None, w=None):
+    """双向 3D 弧长；给 zd/w 时斜率按五官掩码混合（全局平滑 ↔ 五官细节）。"""
     rows, cols = gx.shape
     cc = np.arange(cols)
     cl = np.maximum(cc - 1, 0); ch = np.minimum(cc + 1, cols - 1)
     dc = np.hypot(gx[:, ch] - gx[:, cl], gy[:, ch] - gy[:, cl]) / np.maximum(ch - cl, 1)
-    sc = np.clip((zs[:, ch] - zs[:, cl]) / np.maximum(dc, 1e-9), -SLOPE_MAX, SLOPE_MAX)
-    step_c = np.sqrt(1.0 + sc * sc)
+    sc_raw = (zs[:, ch] - zs[:, cl]) / np.maximum(dc, 1e-9)
     rr = np.arange(rows)
     rl = np.maximum(rr - 1, 0); rh = np.minimum(rr + 1, rows - 1)
     dr = np.hypot(gx[rh, :] - gx[rl, :], gy[rh, :] - gy[rl, :]) / np.maximum(rh - rl, 1)[:, None]
-    sr = np.clip((zs[rh, :] - zs[rl, :]) / np.maximum(dr, 1e-9), -SLOPE_MAX, SLOPE_MAX)
+    sr_raw = (zs[rh, :] - zs[rl, :]) / np.maximum(dr, 1e-9)
+    if zd is not None and w is not None:
+        sc_d = (zd[:, ch] - zd[:, cl]) / np.maximum(dc, 1e-9)
+        sr_d = (zd[rh, :] - zd[rl, :]) / np.maximum(dr, 1e-9)
+        sc_raw = sc_raw + w * (sc_d - sc_raw)
+        sr_raw = sr_raw + w * (sr_d - sr_raw)
+    sc = np.clip(sc_raw, -SLOPE_MAX, SLOPE_MAX)
+    step_c = np.sqrt(1.0 + sc * sc)
+    sr = np.clip(sr_raw, -SLOPE_MAX, SLOPE_MAX)
     step_r = np.sqrt(1.0 + sr * sr)
 
     u = np.zeros((rows, cols))
@@ -554,12 +649,20 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     hpx = 0.5 * (edge((gx[0, 0], gy[0, 0]), (gx[-1, 0], gy[-1, 0])) +
                  edge((gx[0, -1], gy[0, -1]), (gx[-1, -1], gy[-1, -1])))
 
-    # 前景 z 平滑
+    # 前景 z 平滑（全局）
     sigma_px = float(clamp(SIGMA_K * face_h_px, SIGMA_MIN_PX, SIGMA_MAX_PX))
     sig_x = sigma_px / max(wpx / (cols - 1), 1e-6)
     sig_y = sigma_px / max(hpx / (rows - 1), 1e-6)
     zs = blur2d_aniso(zfill, sig_y, sig_x)
-    u, v = arc_from_z(gx, gy, zs)
+    # 五官：眉/眼/鼻/唇凸包掩码（高斯羽化）+ 细节 z（轻平滑）→ 弧长斜率按掩码混合
+    feat_hulls = _feature_hulls(pts)
+    feat_raw = _feature_mask(gx, gy, feat_hulls)
+    fsig_px = float(clamp(FEAT_SIGMA_K * face_h_px, FEAT_SIGMA_MIN_PX, FEAT_SIGMA_MAX_PX))
+    fsig_x = fsig_px / max(wpx / (cols - 1), 1e-6)
+    fsig_y = fsig_px / max(hpx / (rows - 1), 1e-6)
+    z_det = blur2d_aniso(zfill, fsig_y, fsig_x)
+    w_feat = np.clip(blur2d_aniso(feat_raw, fsig_y, fsig_x) * FEAT_GAIN, 0.0, 1.0)
+    u, v = arc_from_z(gx, gy, zs, z_det, w_feat)
 
     # occ：脸内 = 覆盖率 × 朝向剔除；下颌 = 衣服/前景 alpha；其余 0
     nl = np.linalg.norm(nrm, axis=-1)
@@ -587,13 +690,39 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
             if iy == SHADOW_SUB // 2 and ix == SHADOW_SUB // 2:
                 sh_jaw_cc = sj
     sh /= SHADOW_SUB * SHADOW_SUB
+    # 五官阴影：①竖直投影（光从上方/前方：上方有更近的表面 → 本格变暗：眉→眼窝、鼻底、下唇下）
+    #          ②凹陷 AO（z_det 比全局平滑更远 = 凹进去：眼窝）
+    cell_px_y = float(np.hypot(gx[-1, 0] - gx[0, 0], gy[-1, 0] - gy[0, 0])) / max(rows - 1, 1)
+    cast_px = float(clamp(CAST_K * face_h_px, CAST_MIN_PX, CAST_MAX_PX))
+    cast_j = max(2, int(np.floor(cast_px / max(cell_px_y, 1e-6) + 0.5)))
+    cast = np.zeros((rows, cols))
+    for r in range(rows):
+        for c in range(cols):
+            if not valid[r, c]:
+                continue
+            z0 = z_det[r, c]
+            best = 0.0
+            for j in range(1, cast_j + 1):
+                rr = r - j
+                if rr < 0:
+                    break
+                if not valid[rr, c]:
+                    continue
+                dd = z0 - z_det[rr, c] - CAST_SLOPE * j * cell_px_y
+                if dd > best:
+                    best = dd
+            cast[r, c] = min(1.0, best / CAST_DEPTH_PX) * CAST_MAX
+    cast = box3(cast)
+    ao = np.clip(np.maximum(0.0, z_det - zs) * AO_K, 0.0, AO_MAX) * w_feat
+    feat_sh = np.maximum(cast, ao)
+    sh = sh + feat_sh * (1.0 - sh)
     sh = np.where(valid, sh, 0.0)
 
     out = dict(cols=cols, rows=rows, gx=gx, gy=gy, pts=pts, tris=tris,
                z=z, nrm=nrm, pos=pos, covered=covered, cov=cov,
                face=face, face_a=face_a, below=below, below_a=below_a, valid=valid, fg=fg,
                jaw_row=jaw_row, face_cols=face_cols, jaw_cols=jaw_cols,
-               zface=zface, zall=zall, zfill=zfill, zs=zs,
+               zface=zface, zall=zall, zfill=zfill, zs=zs, z_det=z_det, w_feat=w_feat,
                u=u, v=v, occ=occ, sh=sh, sh_jaw=sh_jaw_cc, b=fit_b,
                face_h_px=face_h_px, band=band)
     out.update(below_extra)
