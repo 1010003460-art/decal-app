@@ -28,6 +28,7 @@ import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.LightField
 import com.wancai.decal.shared.PlaneFit
 import com.wancai.decal.shared.Pt
+import com.wancai.decal.shared.PhotoRgba
 import com.wancai.decal.shared.Warp
 import kotlin.math.abs
 import kotlin.math.cos
@@ -183,8 +184,9 @@ class DecalModel(
         var out = identityWarp
         var faceCov = -1.0
         if (h != null && faceLandmarks.isNotEmpty()) {
+            val photo = renderer.photoData?.let { PhotoRgba(it.rgba, it.w, it.h) }
             val fl = FaceSurface.lut(
-                faceLandmarks, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH, s.depth
+                faceLandmarks, h, s.center, s.halfW, s.halfH, s.rot, s.imgW, s.imgH, s.depth, photo
             )
             if (fl != null) {
                 faceCov = fl.coverage

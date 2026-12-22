@@ -34,6 +34,27 @@ class FaceSurfaceGoldenTest {
         return DepthData(v, w, h)
     }
 
+    private fun readPhoto(): PhotoRgba? {
+        val f = find("test/face.png") ?: return null
+        val img = javax.imageio.ImageIO.read(f) ?: return null
+        val w = img.width
+        val h = img.height
+        val rgba = ByteArray(w * h * 4)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            img.getRGB(0, y, w, 1, row, 0, w)
+            for (x in 0 until w) {
+                val p = row[x]
+                val o = (y * w + x) * 4
+                rgba[o] = ((p shr 16) and 255).toByte()
+                rgba[o + 1] = ((p shr 8) and 255).toByte()
+                rgba[o + 2] = (p and 255).toByte()
+                rgba[o + 3] = 255.toByte()
+            }
+        }
+        return PhotoRgba(rgba, w, h)
+    }
+
     @Test
     fun matchesPythonPrototypeGridLut() {
         val inF = find("test/fixtures/face_surface_input.bin") ?: return
@@ -41,6 +62,7 @@ class FaceSurfaceGoldenTest {
         val pts = floats(inF)
         val golden = floats(lutF)
         val depth = readDepth() ?: return
+        val photo = readPhoto() ?: return
         assertTrue(pts.size == FaceSurface.nLandmarks * 3, "input size ${pts.size}")
 
         val imgW = 658.0
@@ -53,7 +75,7 @@ class FaceSurfaceGoldenTest {
         val lut = FaceSurface.lut(
             listOf(FaceLandmarks(pts)), ident,
             Pt((x0 + x1) / 2, (y0 + y1) / 2), (x1 - x0) / 2, (y1 - y0) / 2, 0.0, imgW, imgH,
-            depth,
+            depth, photo,
         )
         assertNotNull(lut)
         assertTrue(lut.cols == 127 && lut.rows == 64, "adaptive grid ${lut.cols}x${lut.rows}")

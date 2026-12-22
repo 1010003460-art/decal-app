@@ -1,17 +1,18 @@
 """A+B 人脸曲面贴合 shared 镜像（FaceSurface.kt 的 numpy 逐段对照）
 
-`shared/FaceSurface.kt` 把「真 3D 人脸 + 披挂式下颌续接」落到自适应网格 LUT 上：
+`shared/FaceSurface.kt` 把「真 3D 人脸 + 披挂式下颌续接 + 衣服区分」落到自适应网格 LUT 上：
   MediaPipe 478 点 → 相机空间 → 898 三角光栅化到网格点（z/法线/相机位置）
-  → 脸轮廓/下颌线：脸内=3D；两侧与上方=裁掉（occ=0）
-  → 下颌以下：接深度图（前景门控 + 逐列接缝锚定 + 斜率回归×0.5）→ 贴纸垂到脖子
+  → 脸轮廓/下颌线：脸内=3D（轮廓用边界多边形 SDF 做覆盖率 AA）；两侧与上方=裁掉
+  → 下颌以下：接深度图（前景门控 + 逐列接缝锚定 + 斜率回归×0.5），且只保留
+    与下颌连通、判为颈部皮肤（YCbCr 暖肤色，下颌正下方暗影桥接）的格子 → 在衣领处裁掉
   → 有效区 z 按 σ=11% 脸高 高斯平滑（去唇/鼻三角尖刺）
   → 双向 3D 弧长（u′ 沿列、v′ 沿行，斜率上限 2.0）
-  → 朝向剔除 occ + 唇下/下颌接触阴影 sh → RGBA 打包
+  → 朝向剔除 × 轮廓 AA + 唇下/下颌接触阴影（3×3 子采样抗锯齿）→ RGBA 打包
 
 本脚本用途：
   1. 写 golden：test/fixtures/face_surface_input.bin（478×3 float32）
                test/fixtures/face_surface_lut.bin（rows×cols×4 float32，与 SurfaceLut.rgba 同序）
-               （深度直接用 test/fold_proto/face.bin，GoldenTest 也读它）
+               （深度直接用 test/fold_proto/face.bin，照片直接用 test/face.png）
   2. 按 shader 双线性采样重渲染，出图 test/surface_lut_face.png
   3. 供 verify_phase2_lut.py 调用 build_grid 做 Android 运行时逐格对拍
 
@@ -20,6 +21,7 @@
 import json
 import pathlib
 import sys
+from collections import Counter, deque
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -51,12 +53,29 @@ JAW_K, JAW_STR = 0.10, 0.65
 JAW_BAND_MIN_PX, JAW_BAND_MAX_PX = 6.0, 40.0
 DEPTH_SCALE = 0.5
 DEPTH_FG_LO, DEPTH_FG_HI = 0.35, 0.55
+# 下颌裁切 / 衣服区分 / 抗锯齿
+JAW_COL_K = 0.12          # 下颌线列范围：下颌 y ≥ yMax − JAW_COL_K×脸高
+SKIN_WARM_MIN = 4.0       # Cr−Cb（8bit 单位）> 4：暖肤色
+SKIN_CR_MIN = 126.0
+SKIN_CB_MAX = 133.0
+SHADOW_Y_MAX = 0.22       # 下颌投影暗部桥接：Y < 0.22 且 warm > −3
+SHADOW_WARM_MIN = -3.0
+DARK_BRIDGE_K = 0.22      # 只在颌线下方 0.22×脸高 内桥接暗部
+SKIN_SUB = 4
+SKIN_THRESH = 0.5
+SHADOW_SUB = 3
+EDGE_AA_PX = 0.5          # 轮廓覆盖率 = clamp(0.5 + sdf_px, 0, 1)
 SHADE = 0.75
 
 
 def load_pts():
     d = json.loads((HERE / "fixtures" / "face_landmarks.json").read_text(encoding="utf-8"))
     return np.asarray(d["faces"][0]["pts"], dtype=np.float32), (d["width"], d["height"])
+
+
+def load_photo():
+    """照片 RGB 字节（H×W×3 uint8），与 Android PhotoRgba 的 R/G/B 通道一致。"""
+    return np.asarray(Image.open(HERE / "face.png").convert("RGB"), dtype=np.uint8)
 
 
 def clamp(v, lo, hi):
@@ -70,6 +89,29 @@ def grid_dims(wpx, hpx):
     cols = int(clamp(np.floor(wpx / cell + 0.5) + 1, MIN_COLS, MAX_COLS))
     rows = int(clamp(np.floor(hpx / cell + 0.5) + 1, MIN_ROWS, MAX_ROWS))
     return cols, rows
+
+
+def boundary_edges(tris):
+    """三角网边界边（只被一个三角用到的边），与 Kotlin boundaryEdges() 同序（按首次出现）。"""
+    cnt = Counter()
+    first = []
+    for a, b, c in tris:
+        for e in ((a, b), (b, c), (c, a)):
+            k = (e[0], e[1]) if e[0] < e[1] else (e[1], e[0])
+            if cnt[k] == 0:
+                first.append(k)
+            cnt[k] += 1
+    return [e for e in first if cnt[e] == 1]
+
+
+_BOUNDARY = None
+
+
+def boundary():
+    global _BOUNDARY
+    if _BOUNDARY is None:
+        _BOUNDARY = boundary_edges(FW.load_tris())
+    return _BOUNDARY
 
 
 def rasterize(pts, tris, gx, gy):
@@ -153,6 +195,12 @@ def blur2d_aniso(a, sig_y, sig_x):
     return out
 
 
+def box3(a):
+    """3×3 均值（边缘 clamp），与 Kotlin boxBlur3 同。"""
+    p = np.pad(a, 1, mode="edge")
+    return sum(p[i:i + a.shape[0], j:j + a.shape[1]] for i in range(3) for j in range(3)) / 9.0
+
+
 def sample_depth(depth, gx, gy, dw, dh):
     d, w, h = depth
     return FW.bilinear(d, gx / W * w, gy / H * h)
@@ -187,7 +235,7 @@ def arc_from_z(gx, gy, zs):
     return u, v
 
 
-def lip_contact(pts, gx, gy):
+def _lip_params(pts):
     ox = pts[FW.OUTER_LOWER, 0].astype(np.float64) * W
     oy = pts[FW.OUTER_LOWER, 1].astype(np.float64) * H
     ix = pts[FW.INNER_LOWER, 0].astype(np.float64) * W
@@ -196,15 +244,55 @@ def lip_contact(pts, gx, gy):
     thick = np.clip(oy - np.interp(ox, ix[order], iy[order]), 0.0, None)
     w = np.clip(CONTACT_K * thick, 0.0, CONTACT_MAX_PX)
     so = np.argsort(ox)
-    oy_at = np.interp(gx, ox[so], oy[so], left=np.nan, right=np.nan)
-    w_at = np.interp(gx, ox[so], w[so], left=0.0, right=0.0)
-    t = (gy - oy_at) / np.maximum(w_at, 1e-6)
-    sh = np.where(np.isfinite(oy_at) & (t > 0) & (t < 1), CONTACT_STR * np.clip(1.0 - t, 0.0, 1.0) ** 1.5, 0.0)
-    return sh
+    return ox[so], oy[so], w[so]
 
 
-def build_grid(gx, gy, pts, tris, depth=None):
-    """核心镜像：输入网格点（图像 px 坐标）+ 人脸点 + 可选深度，返回全部字段。"""
+def _lip_at(ox, oy, w, x, y):
+    """唇下阴影：x/y 可为数组（同 contactShadow 公式）。"""
+    inside = (x >= ox[0]) & (x <= ox[-1])
+    oy_at = np.interp(x, ox, oy)
+    w_at = np.interp(x, ox, w, left=0.0, right=0.0)
+    t = (y - oy_at) / np.maximum(w_at, 1e-6)
+    return np.where(inside & (t > 0) & (t < 1), CONTACT_STR * np.clip(1.0 - t, 0.0, 1.0) ** 1.5, 0.0)
+
+
+def lip_contact(pts, gx, gy):
+    ox, oy, w = _lip_params(pts)
+    return _lip_at(ox, oy, w, gx, gy)
+
+
+def _sub_xy(gx, gy, ox, oy):
+    """网格单元内 (ox,oy)∈[0,1] 处的坐标（格点双线性；末行/末列索引 clamp）。"""
+    rows, cols = gx.shape
+    r1 = np.minimum(np.arange(rows) + 1, rows - 1)
+    c1 = np.minimum(np.arange(cols) + 1, cols - 1)
+    w00 = (1 - ox) * (1 - oy); w10 = ox * (1 - oy)
+    w01 = (1 - ox) * oy; w11 = ox * oy
+
+    def bil(a):
+        return w00 * a + w10 * a[:, c1] + w01 * a[r1, :] + w11 * a[np.ix_(r1, c1)]
+
+    return bil(gx), bil(gy)
+
+
+def _sdf_to_boundary(pts, gx, gy, inside):
+    """网格点到人脸网格边界多边形（边界边）的距离；inside 为真取正、否则取负。"""
+    fx = gx.ravel(); fy = gy.ravel()
+    dmin = np.full(fx.size, 1e18)
+    for a, b in boundary():
+        ax, ay = float(pts[a, 0]) * W, float(pts[a, 1]) * H
+        bx, by = float(pts[b, 0]) * W, float(pts[b, 1]) * H
+        vx, vy = bx - ax, by - ay
+        l2 = max(vx * vx + vy * vy, 1e-12)
+        t = np.clip(((fx - ax) * vx + (fy - ay) * vy) / l2, 0.0, 1.0)
+        dd = np.hypot(fx - (ax + t * vx), fy - (ay + t * vy))
+        dmin = np.minimum(dmin, dd)
+    dmin = dmin.reshape(gx.shape)
+    return np.where(inside, dmin, -dmin)
+
+
+def build_grid(gx, gy, pts, tris, depth=None, photo=None):
+    """核心镜像：输入网格点（图像 px 坐标）+ 人脸点 + 可选深度/照片，返回全部字段。"""
     rows, cols = gx.shape
     n = rows * cols
     z, nrm, pos = rasterize(pts, tris, gx, gy)
@@ -213,7 +301,11 @@ def build_grid(gx, gy, pts, tris, depth=None):
     if not covered.any():
         return None
 
-    # 轮廓 / 下颌线
+    # ---- 1) 轮廓覆盖率 AA：边界多边形有向距离 → 面积覆盖率 ----
+    sdf = _sdf_to_boundary(pts, gx, gy, covered)
+    face_a = np.clip(EDGE_AA_PX + sdf, 0.0, 1.0)
+
+    # ---- 2) 轮廓 / 下颌线；下颌阴影列范围（下颌线 y ≥ yMax − JAW_COL_K×脸高）----
     jaw_row = np.full(cols, -1)
     for c in range(cols):
         rr = np.nonzero(covered[:, c])[0]
@@ -222,17 +314,25 @@ def build_grid(gx, gy, pts, tris, depth=None):
     face_cols = np.nonzero(jaw_row >= 0)[0]
     cmin, cmax = int(face_cols[0]), int(face_cols[-1])
     below = np.zeros((rows, cols), dtype=bool)
-    for c in range(cmin, cmax + 1):
-        jr = jaw_row[c]
-        if jr >= 0:
-            below[jr + 1:, c] = True
+    for c in face_cols:
+        below[int(jaw_row[c]) + 1:, c] = True
     face = covered
 
     face_h_px = float(pts[:, 1].max() - pts[:, 1].min()) * H
     if face_h_px <= 1e-6:
         face_h_px = 100.0
 
-    # 下颌以下深度续接
+    jaw_y_cols = gy[jaw_row[face_cols], face_cols]
+    ymax = float(jaw_y_cols.max())
+    jaw_sel = jaw_y_cols >= ymax - JAW_COL_K * face_h_px
+    jaw_cols = face_cols[jaw_sel]
+    jaw_xc = gx[jaw_row[jaw_cols], jaw_cols]
+    jaw_yc = gy[jaw_row[jaw_cols], jaw_cols]
+    _jo = np.argsort(jaw_xc, kind="stable")
+    jaw_xc = jaw_xc[_jo]
+    jaw_yc = jaw_yc[_jo]
+
+    # ---- 3) 下颌以下深度续接 ----
     zface = fill_nearest(z) * W
     zall = zface.copy()
     fg = np.ones((rows, cols))
@@ -256,7 +356,68 @@ def build_grid(gx, gy, pts, tris, depth=None):
             ok = below[rr, c] & (fg[rr, c] > 0.01)
             zall[rr[ok], c] = zs + b * (dgrid[rr[ok], c] - ds)
 
-    valid = face | (below & (fg > 0.01))
+    # ---- 4) 下颌以下可见区：衣服区分（皮肤连通域）或（无照片时）深度前景 ----
+    rr_idx = np.arange(rows)[:, None]
+    below_a = np.zeros((rows, cols))
+    if photo is not None:
+        im = photo.astype(np.float64) / 255.0
+        r_, g_, b_ = im[..., 0], im[..., 1], im[..., 2]
+        yy = 0.299 * r_ + 0.587 * g_ + 0.114 * b_
+        cb = (0.564 * (b_ - yy) + 0.5) * 255.0
+        cr = (0.713 * (r_ - yy) + 0.5) * 255.0
+        warm = cr - cb
+        is_skin = (warm > SKIN_WARM_MIN) & (cr > SKIN_CR_MIN) & (cb < SKIN_CB_MAX)
+        is_dark = (yy < SHADOW_Y_MAX) & (warm > SHADOW_WARM_MIN)
+        ph, pw = photo.shape[:2]
+        skin_frac = np.zeros((rows, cols))
+        dark_frac = np.zeros((rows, cols))
+        for iy in range(SKIN_SUB):
+            oy = (iy + 0.5) / SKIN_SUB
+            for ix in range(SKIN_SUB):
+                ox = (ix + 0.5) / SKIN_SUB
+                sx_, sy_ = _sub_xy(gx, gy, ox, oy)
+                xi = np.clip(sx_.astype(np.int32), 0, pw - 1)
+                yi = np.clip(sy_.astype(np.int32), 0, ph - 1)
+                skin_frac += is_skin[yi, xi]
+                dark_frac += is_dark[yi, xi]
+        skin_frac /= SKIN_SUB * SKIN_SUB
+        dark_frac /= SKIN_SUB * SKIN_SUB
+        cell_px = max(np.hypot(gx[-1, 0] - gx[0, 0], gy[-1, 0] - gy[0, 0]) / max(rows - 1, 1), 1e-6)
+        dark_rows = int(np.floor(DARK_BRIDGE_K * face_h_px / cell_px + 0.5))
+        in_dark = (rr_idx > jaw_row[None, :]) & (rr_idx <= jaw_row[None, :] + dark_rows)
+        pass_f = np.where(in_dark, np.maximum(skin_frac, dark_frac), skin_frac)
+        pass_s = box3(pass_f)
+        passable = below & (pass_s >= SKIN_THRESH) & (fg > 0.01)
+        comp = np.zeros((rows, cols), dtype=bool)
+        dq = deque()
+        for c in face_cols:
+            jr = int(jaw_row[c])
+            for rr in range(jr + 1, min(rows, jr + 4)):
+                if passable[rr, c] and not comp[rr, c]:
+                    comp[rr, c] = True
+                    dq.append((rr, c))
+        while dq:
+            rr, cc = dq.popleft()
+            for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                r2, c2 = rr + dr, cc + dc
+                if 0 <= r2 < rows and 0 <= c2 < cols and passable[r2, c2] and not comp[r2, c2]:
+                    comp[r2, c2] = True
+                    dq.append((r2, c2))
+        below_a[comp] = fg[comp]
+        nb = np.zeros((rows, cols), dtype=bool)
+        nb[1:, :] |= comp[:-1, :]
+        nb[:-1, :] |= comp[1:, :]
+        nb[:, 1:] |= comp[:, :-1]
+        nb[:, :-1] |= comp[:, 1:]
+        part = ~comp & below & ~passable & nb & (pass_s > 0.02) & (pass_s < SKIN_THRESH)
+        below_a[part] = pass_s[part] * fg[part]
+        below_extra = dict(comp=comp, skin_frac=skin_frac, pass_s=pass_s, dark_rows=dark_rows)
+    else:
+        below_a[below] = fg[below]
+        comp = None
+        below_extra = {}
+
+    valid = (face_a > 0.002) | (below_a > 0.002)
     zfill = fill_nearest(np.where(valid, zall, np.nan))
 
     # 网格像素尺寸（四条边平均，与 Kotlin 取四个映射角点一致）
@@ -274,33 +435,46 @@ def build_grid(gx, gy, pts, tris, depth=None):
     zs = blur2d_aniso(zfill, sig_y, sig_x)
     u, v = arc_from_z(gx, gy, zs)
 
-    # occ
+    # occ：脸内 = 覆盖率 × 朝向剔除；下颌 = 衣服/前景 alpha；其余 0
     nl = np.linalg.norm(nrm, axis=-1)
     pl = np.linalg.norm(pos, axis=-1)
     facing = -np.sum(nrm * pos, axis=-1) / np.maximum(nl * pl, 1e-12)
-    occ_face = np.where(nl > 1e-9, np.clip(facing / FACING_EPS, 0.0, 1.0), 1.0)
-    occ = np.where(face, occ_face, np.where(below, fg, 0.0))
+    fgate = np.where(nl > 1e-9, np.clip(facing / FACING_EPS, 0.0, 1.0), 1.0)
+    occ = np.where(face_a > 0.002, face_a * fgate, below_a)
 
-    # 接触阴影：唇下 + 下颌
-    sh = np.where(valid, lip_contact(pts, gx, gy), 0.0)
+    # 接触阴影：3×3 子采样抗锯齿（唇下 + 下颌）
+    sh = np.zeros((rows, cols))
     band = float(clamp(JAW_K * face_h_px, JAW_BAND_MIN_PX, JAW_BAND_MAX_PX))
-    jaw_y = np.full(cols, np.nan)
-    for c in face_cols:
-        jaw_y[c] = gy[int(jaw_row[c]), c]
-    t = (gy - jaw_y[None, :]) / band
-    ok = below & np.isfinite(jaw_y)[None, :] & (t > 0) & (t < 1)
-    sh_jaw = np.where(ok, JAW_STR * np.clip(1.0 - t, 0.0, 1.0) ** 1.5, 0.0)
-    sh = np.where(valid, np.maximum(sh, sh_jaw), 0.0)
+    lox, loy, lw = _lip_params(pts)
+    sh_jaw_cc = np.zeros((rows, cols))
+    for iy in range(SHADOW_SUB):
+        oy = (iy + 0.5) / SHADOW_SUB
+        for ix in range(SHADOW_SUB):
+            ox = (ix + 0.5) / SHADOW_SUB
+            sxs, sys_ = _sub_xy(gx, gy, ox, oy)
+            sl = _lip_at(lox, loy, lw, sxs, sys_)
+            inside = (sxs >= jaw_xc[0]) & (sxs <= jaw_xc[-1])
+            jy = np.interp(sxs, jaw_xc, jaw_yc)
+            tt = (sys_ - jy) / band
+            sj = np.where(inside & (tt > 0) & (tt < 1), JAW_STR * np.clip(1.0 - tt, 0.0, 1.0) ** 1.5, 0.0)
+            sh += np.maximum(sl, sj)
+            if iy == SHADOW_SUB // 2 and ix == SHADOW_SUB // 2:
+                sh_jaw_cc = sj
+    sh /= SHADOW_SUB * SHADOW_SUB
+    sh = np.where(valid, sh, 0.0)
 
-    return dict(cols=cols, rows=rows, gx=gx, gy=gy, pts=pts, tris=tris,
-                z=z, nrm=nrm, pos=pos, covered=covered, cov=cov,
-                face=face, below=below, valid=valid, fg=fg,
-                jaw_row=jaw_row, face_cols=face_cols, zface=zface, zall=zall, zfill=zfill, zs=zs,
-                u=u, v=v, occ=occ, sh=sh, sh_jaw=sh_jaw, b=fit_b,
-                face_h_px=face_h_px, band=band)
+    out = dict(cols=cols, rows=rows, gx=gx, gy=gy, pts=pts, tris=tris,
+               z=z, nrm=nrm, pos=pos, covered=covered, cov=cov,
+               face=face, face_a=face_a, below=below, below_a=below_a, valid=valid, fg=fg,
+               jaw_row=jaw_row, face_cols=face_cols, jaw_cols=jaw_cols,
+               zface=zface, zall=zall, zfill=zfill, zs=zs,
+               u=u, v=v, occ=occ, sh=sh, sh_jaw=sh_jaw_cc, b=fit_b,
+               face_h_px=face_h_px, band=band)
+    out.update(below_extra)
+    return out
 
 
-def build(box=BOX, pts=None, depth=None, tris=None):
+def build(box=BOX, pts=None, depth=None, tris=None, photo="auto"):
     if pts is None:
         pts, (lw, lh) = load_pts()
         assert (lw, lh) == (W, H)
@@ -308,10 +482,12 @@ def build(box=BOX, pts=None, depth=None, tris=None):
         tris = FW.load_tris()
     if depth is None:
         depth = FW.load_depth()
+    if photo == "auto":
+        photo = load_photo()
     x0, y0, x1, y1 = box
     cols, rows = grid_dims(x1 - x0, y1 - y0)
     gx, gy = np.meshgrid(np.linspace(x0, x1, cols), np.linspace(y0, y1, rows))
-    return build_grid(gx, gy, pts, tris, depth)
+    return build_grid(gx, gy, pts, tris, depth, photo)
 
 
 def sample_lut(grid, sx, sy):
@@ -379,13 +555,21 @@ def render_grid_lut(d, face, contact=True):
 
 def main():
     d = build()
+    face_a = d["face_a"]
+    covered = d["face"]
     print(f"网格 {d['cols']}x{d['rows']}  覆盖 {d['cov']*100:.1f}%  "
-          f"脸 {d['face'].mean()*100:.1f}% / 下颌 {d['below'].mean()*100:.1f}% / 裁掉 {(1-d['valid'].mean())*100:.1f}%")
+          f"脸 {covered.mean()*100:.1f}% / 下颌 {d['below'].mean()*100:.1f}% / 裁掉 {(1-d['valid'].mean())*100:.1f}%")
+    print(f"轮廓 AA: 部分覆盖 {(int(((face_a > 0.002) & (face_a < 0.998)).sum()))} 格  "
+          f"下颌可见 {int((d['below_a'] > 0.002).sum())} 格  下颌阴影列 {len(d['jaw_cols'])}")
+    if "comp" in d:
+        comp = d["comp"]
+        print(f"颈部连通域 {int(comp.sum())} 格  皮肤判据: 部分覆盖格 {int(((d['pass_s'] > 0.02) & (d['pass_s'] < SKIN_THRESH)).sum())}  "
+              f"暗部桥接行 {d['dark_rows']}")
     print(f"u' {d['u'].min():.3f}..{d['u'].max():.3f}  v' {d['v'].min():.3f}..{d['v'].max():.3f}  "
           f"σ={clamp(SIGMA_K*d['face_h_px'], SIGMA_MIN_PX, SIGMA_MAX_PX):.1f}px  下颌带宽={d['band']:.1f}px  b={d['b']:.2f}px/深度")
     print(f"occ: 脸内 min={d['occ'][d['face']].min():.3f}  下颌 max={d['occ'][d['below']].max():.3f}  "
           f"裁掉区 max={d['occ'][~d['valid']].max() if (~d['valid']).any() else 0.0:.3f}")
-    shv = d['sh'][d['valid']]
+    shv = d["sh"][d["valid"]]
     print(f"contact: valid 内 >0.05 占比 {(shv>0.05).mean()*100:.1f}%  max={shv.max():.3f}  "
           f"下颌 sh max={d['sh_jaw'].max():.3f}")
 
@@ -393,7 +577,6 @@ def main():
 
     face = FW.load_face()
     out_grid = render_grid_lut(d, face, contact=True)
-    out_nc = render_grid_lut(d, face, contact=False)
 
     def crop(img):
         return img[Y0 - 28:Y1 + 28, X0 - 28:X1 + 28]
