@@ -237,7 +237,10 @@ fragment float4 fs_main(VOut in [[stage_in]],
 
     float a = dt.a * cov;
     if (a > 0.002) {
-        float kk = mix(1.0, clamp(surf / max(u.anchor, 0.02), 0.25, 2.5), u.shade);
+        // 全局参考白锚点 + 128px 光照场 + 0.6 次幂压缩（下限 0.45 防暗部消失，上限 1.2 防高光烧白）
+        // 常数与 shared/LightField.kt、decal.frag 一致
+        float ratio = clamp(surf / max(u.anchor, 0.02), 0.15, 1.5);
+        float kk = mix(1.0, clamp(pow(ratio, 0.6), 0.45, 1.2), u.shade);
 
         // ---- 光照层 ----
         // 顺序不能换：整体系数 → 滚降 → 降饱和。
@@ -259,12 +262,10 @@ fragment float4 fs_main(VOut in [[stage_in]],
 
         // ---- 阴影混环境色 ----
         // 只降饱和会变灰发脏（污渍感）。阴影里真实发生的是周围表面的散射光渗进来，
-        // 所以往当前表面的颜色 base 上靠，而不是往灰上靠。
-        // 代价：base 是逐像素的，最暗处 haze 上限 0.26，会把底下的纹理带进来
-        // （实测高频残差 std 0.10 → 0.026，约 6.6/255，深色贴花上看不出来）。
-        // 要彻底消除得再传一张低频彩色图，那是一个新纹理，暂不做。
+        // 所以往低频表面亮度 surf 上靠（不再混逐像素 base：新锚点下暗部 kk 更低、haze
+        // 权重更大，混 base 会把底图砖缝/纹理透出来）。
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * u.shade;
-        paint = mix(paint, base, haze);
+        paint = mix(paint, float3(surf), haze);
 
         // ---- 图层混合模式（0 正常 = 旧版；1 溶解按像素哈希做随机阈值）----
         if (u.blend == 1) {

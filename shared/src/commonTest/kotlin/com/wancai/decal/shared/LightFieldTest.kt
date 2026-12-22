@@ -32,21 +32,23 @@ class LightFieldTest {
     }
 
     @Test
-    fun anchorReadsBlurredValueAndClamps() {
-        val w = 8
-        val h = 4
-        val blur = DoubleArray(w * h) { 0.5 }
-        blur[1 * w + 2] = 0.20
-        blur[3 * w + 7] = 0.99
-        blur[0] = 0.01
-        val imgW = 800.0
-        val imgH = 400.0
-        // 正向比例采样：x=250 → col = 250/800*7 = 2.1875 → round 2
-        assertEquals(0.20, LightField.anchorAt(blur, w, h, Pt(250.0, 100.0), imgW, imgH), 1e-12)
-        // 下限 0.03：低于下限的点被抬起
-        assertEquals(0.03, LightField.anchorAt(blur, w, h, Pt(0.0, 0.0), imgW, imgH), 1e-12)
-        // 越界坐标被 clamp 到边缘
-        val edge = LightField.anchorAt(blur, w, h, Pt(99999.0, 99999.0), imgW, imgH)
-        assertTrue(abs(edge - 0.99) < 1e-12)
+    fun anchorRefIsGlobalPercentileNotCenter() {
+        // 10 个格：9 个 0.4 + 1 个 0.9 → 90 分位（idx=round(9*0.9)=8）落在 0.4，
+        // 不是均值 0.45 也不是最大值 0.9；函数没有位置参数，天然与贴花中心无关。
+        val blur = DoubleArray(10) { 0.4 }
+        blur[7] = 0.9
+        assertEquals(0.4, LightField.anchorRef(blur), 1e-12)
+    }
+
+    @Test
+    fun anchorRefHasAbsoluteFloorForDarkPhotos() {
+        // 均匀暗图：90 分位 0.12 低于下限 → 抬到 0.30，暗场景里贴花也会整体压暗
+        val dark = DoubleArray(16) { 0.12 }
+        assertEquals(0.30, LightField.anchorRef(dark), 1e-12)
+        // 均匀亮图：参考白 = 该亮度，白贴纸保持正白（kk = 1）
+        val bright = DoubleArray(16) { 0.72 }
+        assertEquals(0.72, LightField.anchorRef(bright), 1e-12)
+        // 空输入兜底
+        assertEquals(0.30, LightField.anchorRef(DoubleArray(0)), 1e-12)
     }
 }

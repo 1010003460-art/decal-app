@@ -90,13 +90,13 @@ final class Editor: ObservableObject {
     private var occlTex: MTLTexture? { occlEnabled ? (occlMask ?? occlOnes) : occlOnes }
 
     // ---- 光照场（texture(3)）----
-    /// 低频亮度图（32px 宽，r8Unorm）。贴花的不透明感靠它。
+    /// 低频亮度图（128px 宽，r8Unorm）。贴花的不透明感靠它，同时负责跟随画面明暗。
     /// 用逐像素亮度做融合，贴花会把底下的砖缝、手写字、毛孔一起搬上来 ——
     /// 那是半透明叠加，不是印刷。实测贴花区内的高频残差 std ≈ 0.10~0.13，
     /// 在浅色/白色贴花上肉眼一眼能看出来。不透明贴纸只跟随「这块表面的整体受光」。
     private var lightTex: MTLTexture?
-    /// 1×1 中灰（51/255 = 0.2 = anchor 的初值）兜底：光照场没建出来时
-    /// kk = 0.2/0.2 = 1，贴花原样显示，不会整块变黑
+    /// 1×1 中灰（77/255 ≈ 0.30 = anchor 的下限）兜底：光照场没建出来时
+    /// kk = 0.3/0.3 = 1，贴花原样显示，不会整块变黑
     private var lightFallback: MTLTexture?
     private var lightOn: MTLTexture? { lightTex ?? lightFallback }
 
@@ -133,7 +133,7 @@ final class Editor: ObservableObject {
     private var hMat: Mat3?
     private var hInv: Mat3?
     private var jac = CGPoint(x: 1, y: 1)
-    private var anchor: Double = 0.2
+    private var anchor: Double = 0.30
     private var decalAspect: Double = 340.0 / 1024.0
 
     private(set) var stageSize: CGSize = .zero
@@ -154,12 +154,12 @@ final class Editor: ObservableObject {
     private let impact = UIImpactFeedbackGenerator(style: .light)
     private let notify = UINotificationFeedbackGenerator()
 
-    // 锚点亮度用的低分辨率灰度图（替代 Web 版的 128px 盒式模糊）
+    // 锚点亮度用的低分辨率灰度图（128px 宽；与 LightField.lowW 同值）
     private var lowLum: [Double] = []
-    /// 3×3 模糊后的版本，就是 lightTex 里存的那份数值。anchor 必须从这里取，
-    /// 否则和 shader 采样到的 surf 不是同一个量。
+    /// 3×3 模糊后的版本，就是 lightTex 里存的那份数值。
+    /// 全局参考白 anchor 从这里取（与 shader 采样到的 surf 同口径）。
     private var lowBlur: [Double] = []
-    private var lowW = 32
+    private var lowW = 128
     private var lowH = 1
 
     // ---------------------------------------------------------------- 初始化
@@ -201,7 +201,7 @@ final class Editor: ObservableObject {
         // 1×1 全白：shader 里 texture(2) 永远有东西可采，开关只换绑哪张图
         occlOnes = TextureIO.solid(255, device: dev)
         if occlOnes == nil { initError = "遮挡用的默认纹理创建失败" }
-        lightFallback = TextureIO.solid(51, device: dev)   // 0.2 → kk 恒为 1
+        lightFallback = TextureIO.solid(77, device: dev)   // ≈0.30 = anchor 下限 → kk 恒为 1
         decalBlank = TextureIO.transparent(device: dev)
         warpRamp = TextureIO.ramp(device: dev)
         if warpRamp == nil { initError = "弧长用的恒等纹理创建失败" }
@@ -471,7 +471,6 @@ final class Editor: ObservableObject {
         hInv = hMat?.inverse
         if hMat != nil {
             recomputeJ()
-            recomputeAnchor()
         }
         invalidate()
     }
@@ -528,12 +527,11 @@ final class Editor: ObservableObject {
 
     // ---------------------------------------------------------------- 锚点亮度
 
-    /// Web 版是 128px 图 + 3 次盒式模糊后取一个点。这里用 32px 图 + 3×3 平均，
-    /// 两者在「图宽的 4~5%」这个尺度上等价，而这个尺度是调参出来的主观量，
-    /// 不需要逐位一致。（要严格一致就把 128px 模糊搬过来，但多 60 行。）
+    /// 128px 降采样 + 3×3 均值模糊，和 shared/LightField.kt / Android buildLight 同口径
+    /// （k 值/锚点公式由 test/light_check.py 第 6 项锁住）。
     private func buildLowLum(_ cg: CGImage) {
-        lowW = 32
-        lowH = max(1, Int((32.0 * imgH / max(1, imgW)).rounded()))
+        lowW = 128
+        lowH = max(1, Int((128.0 * imgH / max(1, imgW)).rounded()))
         var buf = [UInt8](repeating: 0, count: lowW * lowH * 4)
         var out = [Double](repeating: 0.2, count: lowW * lowH)
 
@@ -555,9 +553,9 @@ final class Editor: ObservableObject {
     }
 
     /// lowLum → 光照场纹理。
-    /// 直接拿 32px 的 lowLum 当纹理会在贴花上出斑块：CGContext 缩小 100 倍以上是**稀疏采样**
+    /// 直接拿低分辨率 lowLum 当纹理会在贴花上出斑块：CGContext 缩小 100 倍以上是**稀疏采样**
     /// 不是面积平均（原来的 3×3 只覆盖锚点那一个点，全图没处理过）。
-    /// 全图 3×3 模糊一遍，32×21×9 ≈ 6k 次浮点，只在换照片时跑一次。
+    /// 全图 3×3 模糊一遍，128×~96×9 ≈ 110k 次浮点，只在换照片时跑一次。
     private func buildLightTex() {
         guard let device, lowW > 0, lowH > 0, lowLum.count >= lowW * lowH else { return }
         var px = [UInt8](repeating: 0, count: lowW * lowH)
@@ -578,10 +576,20 @@ final class Editor: ObservableObject {
             }
         }
         lowBlur = blurred
+        refreshAnchor()
         lightTex = px.withUnsafeBytes { raw in
             TextureIO.r8(bytes: raw.baseAddress!, width: lowW, height: lowH,
                          bytesPerRow: lowW, device: device)
         }
+    }
+
+    /// 全局参考白：模糊光照场的 90 分位亮度，下限 0.30。
+    /// 与 shared/LightField.kt 的 anchorRef 同公式、每张照片算一次，不随贴花位置变。
+    private func refreshAnchor() {
+        guard !lowBlur.isEmpty else { anchor = 0.30; return }
+        let sorted = lowBlur.sorted()
+        let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * 0.90).rounded())))
+        anchor = max(0.30, min(1.0, sorted[idx]))
     }
 
     /// 深度图 → 预览纹理。
@@ -631,26 +639,6 @@ final class Editor: ObservableObject {
         guard let lut = Warp.lut(depth: depth, hMat: hMat, center: center,
                                  half: (a, b), rot: rot, imgW: imgW, imgH: imgH) else { return }
         warpTex = TextureIO.r32(lut, width: Warp.cols, height: Warp.rows, device: device)
-    }
-
-    /// 锚点处的局部平均亮度 —— 与 Web 版 `recomputeAnchor` 取同一个量：模糊图上的单点。
-    /// 必须读 `lowBlur`（模糊后）而不是 `lowLum`（原始 32px）：shader 的 surf 采样的是
-    /// lightTex，也就是模糊后的值。两边口径不一致时，贴花中心处的 kk 不等于 1，
-    /// 「贴花中心亮度 = 它压着的表面亮度」这个定义就不成立了。
-    /// 实测 face.png 上模糊前后相对误差 21.2%（暗部），会直接变成整体过曝/欠曝。
-    private func recomputeAnchor() {
-        guard !lowBlur.isEmpty, let hMat, imgW > 0, imgH > 0 else { anchor = 0.2; return }
-        guard let p = hMat.map(Double(center.x), Double(center.y)),
-              p.x.isFinite, p.y.isFinite else { return }
-
-        let bx = min(lowW - 1, max(0, Int((Double(p.x) / imgW * Double(lowW - 1)).rounded())))
-        let byTop = min(lowH - 1, max(0, Int((Double(p.y) / imgH * Double(lowH - 1)).rounded())))
-        let by = byTop     // CGBitmapContext 的 data row 0 就是图像顶部（与 canvas getImageData 同）；
-                           // 原点在左下只影响 draw 的 rect 解释，不影响存储行序 —— 不要再翻一次
-
-        // lowBlur 本身已经是 3×3 平滑过的，单点取法不脆；再套一层 3×3 反而和 surf
-        // 的 3×3 又差一轮，口径重新错开。
-        anchor = max(0.03, lowBlur[by * lowW + bx])
     }
 
     // ---------------------------------------------------------------- 手势
@@ -778,7 +766,7 @@ final class Editor: ObservableObject {
             hitEdge = atEdge
             center = CGPoint(x: cx, y: cy)
             recomputeJ()
-            // 拖动中不更新锚点：基准跟着位置变，整张贴花会忽明忽暗。松手再算（见 touchEnd）
+            // 锚点是整张照片的参考白（载图算一次），拖动不改，只更新几何
             invalidate()
         }
     }
@@ -790,8 +778,8 @@ final class Editor: ObservableObject {
         // 捏合被打断（来电/切后台）不一定有 onEnded，复位放这里一处管住
         pinchBase = nil
         pinching = false
-        // 松手才定锚点，避免拖动时整张贴花亮度跳
-        if hasPhoto, hMat != nil { recomputeAnchor(); rebuildWarp() }
+        // 锚点是整张照片的参考白，不随拖动变化；松手只重算弧长 LUT
+        if hasPhoto, hMat != nil { rebuildWarp() }
     }
 
     // ---------------------------------------------------------------- 渲染

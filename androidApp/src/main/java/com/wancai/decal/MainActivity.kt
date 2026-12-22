@@ -103,6 +103,8 @@ class MainActivity : ComponentActivity() {
     private var pendingProbeDecal: String? = null
     /** 探针：首图就绪后直接应用一张渐变填充 + 渐变描边的文字贴花（验渲染/着色/导出）。 */
     private var pendingText = false
+    /** 探针：首图就绪后设「表面融合」强度（0..1），用于 0% vs 100% 导出对比。 */
+    private var pendingShade: String? = null
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -217,6 +219,7 @@ class MainActivity : ComponentActivity() {
                 pendingCorners = intent.getStringExtra("probe_corners")
                 pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
                 pendingText = intent.getBooleanExtra("probe_text", false)
+                pendingShade = intent.getStringExtra("probe_shade")
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
@@ -358,6 +361,16 @@ class MainActivity : ComponentActivity() {
                 android.util.Log.i("Decal", "depth dumped ${d.width}x${d.height}")
             } catch (e: Exception) {
                 android.util.Log.w("Decal", "depth dump failed", e)
+            }
+        }
+        pendingShade?.let { raw ->
+            if (!model.busy) {
+                pendingShade = null
+                val v = raw.toDoubleOrNull()
+                if (v != null) {
+                    model.setShade(v)
+                    android.util.Log.i("Decal", "probe shade=${state.shade}")
+                }
             }
         }
         if (pendingAutoSave && !model.busy) {

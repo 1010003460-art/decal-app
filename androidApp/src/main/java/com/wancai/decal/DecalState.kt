@@ -42,7 +42,8 @@ class DecalState {
     @Volatile var jacV = 1.0
     @Volatile var halfW = 0.30
     @Volatile var halfH = 0.10
-    @Volatile var anchor = 0.2
+    /** 全局参考白（模糊光照场 90 分位，下限 0.30；载图算一次，见 LightField.anchorRef）。 */
+    @Volatile var anchor = 0.30
     @Volatile var decalAspect = 340.0 / 1024.0
 
     // ---- 贴图「去黑」：手动操作（均匀黑底的商品图/截图；透明 PNG 不受影响）----
@@ -56,11 +57,6 @@ class DecalState {
     @Volatile var stageH = 0.0
 
     @Volatile var hasPhoto = false
-
-    // ---- 低频光照场（3×3 模糊后）----
-    @Volatile var lowBlur: DoubleArray = DoubleArray(0)
-    @Volatile var lowW = 0
-    @Volatile var lowH = 0
 
     // ---- 深度（LiteRT 接入后非空）----
     @Volatile var depth: DepthData? = null

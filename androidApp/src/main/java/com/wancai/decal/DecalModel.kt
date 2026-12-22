@@ -137,7 +137,6 @@ class DecalModel(
             s.jacU = ju
             s.jacV = jv
             recomputeHalf()
-            recomputeAnchor()
         }
         requestRender?.invoke()
     }
@@ -147,14 +146,6 @@ class DecalModel(
         val (a, b) = Homography.decalHalf(s.hu, s.jacU, s.jacV, s.decalAspect, huMax)
         s.halfW = a
         s.halfH = b
-    }
-
-    private fun recomputeAnchor() {
-        val s = state
-        val h = s.hMat ?: return
-        val p = state.fold?.uvToImage(state.center.x, state.center.y)
-            ?: h.map(s.center.x, s.center.y) ?: return
-        s.anchor = LightField.anchorAt(s.lowBlur, s.lowW, s.lowH, p, s.imgW, s.imgH)
     }
 
     private fun rebuildWarp() {
@@ -505,9 +496,8 @@ class DecalModel(
         s.autoFitted = autoQuad != null
         s.imgW = w.toDouble()
         s.imgH = h.toDouble()
-        s.lowW = light.w
-        s.lowH = light.h
-        s.lowBlur = light.blur
+        s.anchor = LightField.anchorRef(light.blur)
+        android.util.Log.i("Decal", "light anchor=%.3f low=%dx%d".format(s.anchor, light.w, light.h))
         renderer.photoData = ImgData(w, h, photoRgba)
         renderer.lightData = ImgData(light.w, light.h, light.rgba)
         renderer.occlData = occl
@@ -865,8 +855,7 @@ class DecalModel(
         val wasCorner = drag?.kind == 0
         if (drag == null) return
         drag = null
-        // 松手才定锚点/重算 LUT，拖动中不算（否则整张贴花会忽明忽暗、自己「呼吸」）
-        recomputeAnchor()
+        // 光照基准是整张照片的参考白（载图算一次），拖动不改锚点，只重算弧长 LUT
         rebuildWarp()
         // 折角在拖动中已随框更新（split 成功）就保留；只有折角丢失时才重新完整识别
         if (wasCorner && state.fold == null) scheduleFoldDetect()
@@ -980,7 +969,7 @@ class DecalModel(
         return GrayImage(data, w, h)
     }
 
-    /** 低频光照场：缩到 32px 宽 → 亮度 → 3×3 模糊 → RGBA 灰度纹理 + 模糊后数组（anchor 口径）。 */
+    /** 低频光照场：缩到 128px 宽 → 亮度 → 3×3 模糊 → RGBA 灰度纹理 + 模糊后数组（锚点口径）。 */
     private fun buildLight(bmp: Bitmap): LightData {
         val lw = LightField.lowW
         val lh = LightField.lowH(bmp.width.toDouble(), bmp.height.toDouble())

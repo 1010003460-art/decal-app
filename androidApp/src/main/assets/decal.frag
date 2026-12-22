@@ -259,7 +259,10 @@ void main() {
 
     float a = dt.a * cov;
     if (a > 0.002) {
-        float kk = mix(1.0, clamp(surf / max(uAnchor, 0.02), 0.25, 2.5), uShade);
+        // 全局参考白锚点 + 128px 光照场 + 0.6 次幂压缩（下限 0.45 防暗部消失，上限 1.2 防高光烧白）
+        // 常数与 shared/LightField.kt、Shaders.metal 一致
+        float ratio = clamp(surf / max(uAnchor, 0.02), 0.15, 1.5);
+        float kk = mix(1.0, clamp(pow(ratio, 0.6), 0.45, 1.2), uShade);
 
         // 顺序不能换：整体乘 → 滚降 → 降饱和
         vec3 paint = dt.rgb * kk;
@@ -271,9 +274,9 @@ void main() {
         float Lx = dot(paint, LUMA);
         paint = vec3(Lx) + (paint - vec3(Lx)) * chromaGain;
 
-        // 阴影混环境色
+        // 阴影混环境色（混低频表面亮度，不混逐像素 base —— 暗部 haze 权重大时不会透出底图纹理）
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * uShade;
-        paint = mix(paint, base, haze);
+        paint = mix(paint, vec3(surf), haze);
 
         // ---- 图层混合模式（0 正常 = 旧版行为逐像素一致；1 溶解按像素哈希做随机阈值）----
         if (uBlend == 1) {

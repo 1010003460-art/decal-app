@@ -19,7 +19,7 @@ iOS 自签安装（Sideloadly + 免费 Apple ID，7 天）；Android 直接装 d
         ↓
    逐像素逆采样：屏幕像素 → 图像像素 → 平面 uv → 贴花坐标
         ↓                                    Shaders.metal
-   L1 光照融合（低频光照场 + 两端降饱和）+ 接触阴影
+   L1 光照融合（128px 低频光照场 + 全局参考白 + 0.6 次幂软压缩 + 两端降饱和）+ 接触阴影
         ↓
    一次 draw call 出图；导出时同样的 shader 渲到 4096 内的离屏纹理
 ```
@@ -55,8 +55,8 @@ iOS 自签安装（Sideloadly + 免费 Apple ID，7 天）；Android 直接装 d
 套公式的 Python 版，出对照图用。
 
 LUT 只有 33×16（3KB），靠硬件双线性插值当低通 —— 深度模型的有效结构分辨率远低于
-像素，细网格只会把它的块状噪声搬成贴花上的锯齿。生成时机和 anchor 一致：松手/换图
-才重算，拖动中不动，否则贴纸会自己在「呼吸」。
+像素，细网格只会把它的块状噪声搬成贴花上的锯齿。生成时机和 anchor 一样不随拖动变：
+松手/换图才重算，拖动中不动，否则贴纸会自己在「呼吸」。
 
 **为什么用 Metal 而不是 Web**：同一套数学，原生能直接吃 CoreML（后面接深度遮挡）、
 系统分享、原生手势；也不再依赖 WKWebView 的 60fps 节流与内存上限。
@@ -78,11 +78,11 @@ project.yml           XcodeGen 工程描述
 shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
   Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16）
-  LightField.kt       32px 低频亮度场 + 3×3 模糊 + anchor
+  LightField.kt       128px 低频亮度场 + 3×3 模糊 + 全局参考白 anchorRef
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）+ 整图自动判断链 auto()
   PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
-  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest / PlaneFitTest（22 条，`./gradlew :shared:jvmTest`）
+  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest / PlaneFitTest（29 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
@@ -105,8 +105,10 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 着色器坐标 | Web 版与 numpy SVD-DLT + CPU 双线性的独立实现逐像素比（`test/ref_check.py`） | 三张真实照片，内部区域最大差 **0.49/255** |
 | 拖拽交互 | Web 版真实指针事件（`test/drag.js`） | 拖角 134.2 期望 / 134.0 实际 |
 | 导出 | 4096 上限离屏渲染 | Web 版 21ms；原生版待测 |
-| 光照层数学 | `test/light_check.py`（纯标准库，进 CI） | 亮度守恒 2e-16、饱和度只降不升、shade=0 完整退化 |
-| 光照层视觉 | `test/light_demo.py` 合成侧光砖墙 + 白贴纸 | 旧版白纸上透出砖缝格线（半透明感），新版实心且跟随明暗 |
+| 光照层数学 | `test/light_check.py`（纯标准库，进 CI） | 亮度守恒 2e-16、饱和度只降不升、shade=0 完整退化、全局参考白（surf==anchor→kk=1；阴影 0.3×→kk 0.486；深阴影下限 0.45、亮部封顶 1.2）；双端 shader 常数/公式逐字一致 |
+| 光照层视觉 | `test/light_demo.py` 合成侧光+窄软窗影砖墙 + 白贴纸 | 旧版(32px+中心锚点)：阴影不变暗、窄窗影凹陷 0.026；新版(128px+全局锚点+0.6次幂+下限0.45)：阴影 mean 0.779→0.566、窗影凹陷 0.229、无锐边透底（梯度p95 2.06/255） |
+| Android 光照实测 | `decal_test` 模拟器 4 图 ×（表面融合 0% / 100%）探针导出，像素采样（`test/android_probe/light_new/`） | wall_crop 贴花亮度 −19.8%、bottle −38.7%、face −44.4%、building −19.5%；日志 anchor 与 Python 参照差 ≤0.001（0.930/0.840/0.611/0.964，128×103 等） |
+| Android 光照暗部修正（脸上 X 变黑） | `decal_test` 模拟器 face.png 用户位置 MAX，旧/新 shader 同位置 A/B（`test/android_probe/light_fix/face_x_old_vs_new.png`） | 旧 pow(1.35) 无下限：脸部右下阴影 ratio≈0.16 → kk=0.12，X 变黑像被吞掉；改 0.6 次幂 + clamp 0.45..1.2：同位置 kk 0.45..1.09、X 保持暗青色可辨认（默认 shade 0.75）；`light_check` / `light_demo` 全 PASS |
 | 深度模型 | `test/DepthBootCheck.swift`（CI，5 秒，编真源码） | 加载 652ms / 推理 675ms / 518×392 / 值域 0.033..1.000 / 瓶身 0.799 vs 背景 0.059 |
 | 深度可视化 | 模拟器 UI 测试 `testDepthPreviewTurnsPhotoGrayscale` | 点「深度」后照片带饱和色比例掉到 <25%，贴花被顶掉 |
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
@@ -154,7 +156,9 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **街景地面自动贴合（GroundFit）** | Android 在 `FoldDetect.auto` 折角拒绝、`PlaneFit` 单平面拒绝后才走 `PlaneFit.detectGround`：只用下半部（y≥0.42H）深度 RANSAC 主平面（c1>0 朝下且水平消失线倾角≤20°、余差≤6%、覆盖≥35%、内点最大连通域≥6% 画面且触底 ≥82%、地平线离内点上沿 −0.06~+0.24 图高才认），把最大连通域轮廓四角当贴花框（无需平面 uv 矩形，允许地平线入画）；人像胸像这类「朝下倾斜但零深度线远在图外」的平面被 gap 门禁拒；只认朝下地面/桌面，不认墙、脸、瓶、建筑立面（`PlaneFitTest` 合成街景/人像 + `FoldBuildingTest.groundFitRejectsPortraitBottleAndFacade` 真素材；真实街景照片待用手机原图实测） |
 | **图层混合模式** | 27 种按 PS 默认列表实现（公式取 W3C Compositing 与 PS 一致口径；溶解是屏幕像素随机阈值，不是矢量随机）；只做贴花↔照片之间的混合，不影响「表面融合」先算出的贴花受光色，也没有单独的「不透明度」滑杆（不透明度仍来自贴图 alpha × 平面边界）；iOS 仅同步了混合模式，去黑与 GroundFit 仍只有 Android 版（iOS 还是 Vision 矩形自动框） |
 | **文字贴花** | 系统默认无衬线字体（粗体/常规二态；无字库选择、斜体、字距/行距/对齐控件）；填充与描边渐变都是双色线性渐变，整块文字共用一个外接框（不能每个字单独渐变）；描边是圆角连接的中心描边（填充盖住内侧，可见外描边 ≈ 设置宽度），无阴影/外发光/3D 斜角；文字替换当前贴花位图为单张纹理（改回图片点「贴图」重选）；「去黑」对文字不生效；Android 与 iOS 同公式实现，iOS 真机未验证 |
-| **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
+| **光照是低频的** | 贴花跟随 128px 光照场（对 4K 约 32px 粒度），能跟上软阴影/明暗过渡，但比这更细的硬边影（窗棂细线、树叶碎影）不会精确落到笔画上；128px 场仍可能带一点砖块/大色块级的低频明暗起伏（实测平均渗入 4.8/255、无锐边），不会透出砖缝锐线 |
+| **参考白是整张照片的 90 分位** | 用亮度而非色度：高饱和深色表面（红墙、深蓝瓶身）自身亮度低，贴花会被整体压暗；均匀白墙/棚拍保持原色不变；只跟亮度不做色温/彩色光跟随 |
+| **暗部有可见性下限** | `kk` 下限 0.45：深阴影里贴花最暗只压到 45% 亮度（不再继续变黑/消失），亮部封顶 1.2；极暗处会比纯乘法亮一些，是为可读性做的取舍 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
 | **检查更新是局域网临时服务** | 仅 Android debug 包：更新服务器是开发电脑上的 `test/publish_update.py` / `test/update_server.py`（端口 8765，后台运行），手机与电脑必须同一 Wi-Fi 且电脑开机、服务在跑；不走外网/应用商店，没有灰度、差分包与回滚（每次整包 ~103MB，局域网 8~9s）；覆盖安装要求同包名同 debug 签名；iOS 无此功能（iOS 仍走 CI 出未签名 ipa） |
@@ -185,7 +189,7 @@ push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
 
 ```bash
 bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校验）
-./gradlew :shared:jvmTest                 # 共享数学 22 条
+./gradlew :shared:jvmTest                 # 共享数学 29 条
 ./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```

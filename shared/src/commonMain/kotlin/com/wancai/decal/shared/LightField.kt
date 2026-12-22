@@ -5,14 +5,31 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 低频光照场：32px 宽灰度 + 3×3 模糊。
+ * 低频光照场：128px 宽灰度 + 3×3 模糊。
  *
- * 是 shader 里 texture(3) 的数据源，也是 anchor 的取值口径 ——
- * anchor 必须读「模糊后」的值：shader 的 surf 采的就是模糊后的纹理，
- * 两边口径不一致时「贴花中心亮度 = 表面亮度」不成立（face.png 实测差 21%）。
+ * 是 shader 里 texture(3) 的数据源。
+ *
+ * 锚点 anchor 是**整张照片的参考白**（模糊图的 90 分位亮度，下限 0.30），
+ * 每张照片算一次、不随贴花位置变。旧版取「贴花中心那一点」做基准，
+ * 会让均匀受光处 kk ≡ 1（滑杆拉到 100% 也没变化）、整块落在阴影里的贴花也不变暗。
+ *
+ * 与 shader 的换算（decal.frag / Shaders.metal 同公式）：
+ *   ratio = clamp(surf / max(anchor, 0.02), 0.15, 1.5)
+ *   kk    = mix(1.0, clamp(pow(ratio, 0.6), 0.45, 1.2), shade)
+ * 下限 0.45 是防「暗部消失」：纯按 ratio 乘（1.35 次幂）会把深阴影/肤色暗部的贴花
+ * 压到 0.08，脸部右下阴影里 X 几乎变黑被吞掉（实测 ratio≈0.16 → kk 0.12）。
+ * 0.6 次幂让暗部缓降、亮部封顶 1.2 防高光烧白。常数必须与两个 shader 逐字一致
+ * （test/light_check.py 会校验）。
  */
 object LightField {
-    const val lowW = 32
+    const val lowW = 128
+    const val anchorMin = 0.30
+    const val anchorPercentile = 0.90
+    const val ratioMin = 0.15
+    const val ratioMax = 1.5
+    const val kkGamma = 0.6
+    const val kkMin = 0.45
+    const val kkMax = 1.2
 
     fun lowH(imgW: Double, imgH: Double): Int =
         max(1, (lowW * imgH / max(1.0, imgW)).roundToInt())
@@ -39,12 +56,11 @@ object LightField {
         return out
     }
 
-    /** 锚点亮度：在模糊图上按比例取最近点，下限 0.03。p 是图像像素坐标。 */
-    fun anchorAt(lowBlur: DoubleArray, w: Int, h: Int, p: Pt, imgW: Double, imgH: Double): Double {
-        if (lowBlur.isEmpty() || w <= 0 || h <= 0 || imgW <= 0 || imgH <= 0) return 0.2
-        if (!p.x.isFinite() || !p.y.isFinite()) return 0.2
-        val bx = min(w - 1, max(0, (p.x / imgW * (w - 1)).roundToInt()))
-        val by = min(h - 1, max(0, (p.y / imgH * (h - 1)).roundToInt()))
-        return max(0.03, lowBlur[by * w + bx])
+    /** 全局参考白：模糊光照场的 90 分位亮度，下限 [anchorMin]。空输入返回下限。 */
+    fun anchorRef(blur: DoubleArray): Double {
+        if (blur.isEmpty()) return anchorMin
+        val s = blur.sortedArray()
+        val idx = ((s.size - 1) * anchorPercentile).roundToInt().coerceIn(0, s.size - 1)
+        return max(anchorMin, min(1.0, s[idx]))
     }
 }
