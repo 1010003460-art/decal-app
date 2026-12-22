@@ -77,12 +77,13 @@ Model/                深度模型占位目录（.mlmodelc 由 CI 用 coremlcomp
 project.yml           XcodeGen 工程描述
 shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
-  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16）
+  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16；lut 单向 / lut2D 双向 u′·v′，新管线备用）
+  FaceSurface.kt      人脸真 3D 曲面贴花 LUT（65×33 RGBA：478 点相机重建 + 898 三角光栅化 → 双向 3D 弧长 u′·v′ + 朝向剔除 + 唇下接触阴影）
   LightField.kt       128px 低频亮度场 + 3×3 模糊 + 全局参考白 anchorRef
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）+ 整图自动判断链 auto()
   PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
-  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest / PlaneFitTest（29 条，`./gradlew :shared:jvmTest`）
+  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest（40 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
@@ -113,8 +114,11 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 深度可视化 | 模拟器 UI 测试 `testDepthPreviewTurnsPhotoGrayscale` | 点「深度」后照片带饱和色比例掉到 <25%，贴花被顶掉 |
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
 | 弧长扭曲视觉 | `test/warp_lut.py`（Python 参照实现，出对照图） | 白墙 1.000（不扭）/ 瓶身 0.672 / 面颊 0.791 |
+| 双向弧长 LUT（深度 B） | `test/warp_lut.py` 升级 2D（u′+v′）+ `Warp2DTest` | 瓶身 u 中心 0.672 / 侧 1.350、v 恒等 dev 0.0002；面颊 u 中心 0.791、v 0.993；白墙 u 1.000（真实深度图 v 0.962，非严格共面）；合成平面恒等由 `Warp2DTest` 保证；归一化/gain/maxSlope 与 1D `Warp.lut()` 同源 |
+| 人脸真 3D 曲面 LUT（A 方案） | `test/surface_lut.py`（numpy 镜像）↔ `FaceSurfaceGoldenTest` | 65×33 网格 LUT 与 Kotlin 逐格相等（maxDiff **0.0**，coverage 0.656876 vs 0.6569）；u′ 中心 0.591 / 两侧 1.27、v′ 0.69..1.36；occ min 0.755（无背面）；接触阴影带宽 max 16.7px、强度 max 0.685；`FaceSurfaceTest` 平面恒等/横向柱面/唇带/旋转框 |
+| 网格 LUT ↔ 全分辨率 3D 原型 | `test/face_warp3d.py` ③ vs `test/surface_lut.py` ②（同框 257×131，1×） | MAE **9.60/255**（边缘/双线性差异），字形与唇下暗带观感一致（`test/surface_lut_face.png`） |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
-| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条 + FoldTest 4 条） | 16/16 通过，与 Swift / Python 版同口径 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 40 条） | 40/40 通过，与 Swift / Python 版同口径 |
 | Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
 | Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
 | Android 拖框（角点）交互 | building.png Q1 折角 + `input motionevent` DOWN/MOVE/UP 真拖右上手柄；bottle.png 回归 | 修前两处：① 首图后控制条出现 stage 2209→1734，`onSurfaceChanged` 只更新 GL 侧，overlay 仍按 2209 绘制 → 手柄偏移 237px、点可见手柄实际抓到别的角，框和贴花骤变（`OverlayView.onSizeChanged` 取自身尺寸后手柄回到 (694,929)/(876,952)/(887,1067)/(705,1062)，`fix1_before_c.png`）；② 拖角点清 `fold` 退回单应平面、松手再异步重检 → 贴花拉平再折回（`fix1_drag_release_c.png` vs `fix1_drag_after_c.png`）；现拖动中沿用上次折线+两平面 `FoldGeom.split` 同步重算（u0 0.566→0.533→0.508 连续上传、无 warp lut active），`fix2_grid.png` 四态贴花连续折弯不跳；bottle 回归 accepted=false、slope 0.567 不变 |

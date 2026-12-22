@@ -10,9 +10,13 @@
   test/warp2d_face_zoom.png         同上去掉原图缩小，放大贴花框对比
   stdout                            覆盖率、残差 rms、局部拉伸/压缩比等读数
 
+唇下遮挡：下唇边缘凸出，其下凹进去的皮肤被唇缘挡住。沿外唇下缘向下生成遮挡带
+      （宽 = OCC_K × 下唇厚度，嘴角收窄），带内贴花 alpha=0；唇上的字保留，带下皮肤上的字继续。
+
 说明：本脚本只做原型与定参，正式实现见 shared/Warp.kt（2D）、shared/FaceSurface.kt。
 """
 import json
+import os
 import pathlib
 import sys
 
@@ -31,13 +35,18 @@ ROWS, COLS = 16, 33
 
 # ---- 可调参数（Phase 0 定参后写进 shared 并锁死）----
 SIGMA_B = 2.0          # B：与 Warp.kt 一致，单位=LUT 格
-SIGMA_C = 1.5          # C：网格更干净，σ 小一点保留唇沟
+SIGMA_C = float(os.environ.get("SIGMA_C", "1.5"))  # C：网格更干净，σ 小一点保留唇沟
 GAIN_B = 0.7           # B：Warp.kt 既有经验常数
-GAIN_C = 0.8           # C：z 本身是像素尺度；0.8 是 Phase 0 定参（σ1.5 下观感最自然也保留唇沟）
+GAIN_C = float(os.environ.get("GAIN_C", "1.4"))    # C：1.4 为观感定参（0.8 横向几乎直，用户要更重；1.4 中心拉伸~0.67、两侧 1.5+，clamp 1.5%）
 Z_SCALE = 1.0          # C：z 倍率（MediaPipe z 与 x 同尺度，*图宽得像素）
-MAX_SLOPE = 1.5        # 新斜率上限（旧 B 是 3.0）
+MAX_SLOPE = 1.5        # B 斜率上限
+MAX_SLOPE_C = float(os.environ.get("MAX_SLOPE_C", "2.5"))  # C 斜率上限（网格更陡，上限放宽）
 FLAT_GATE = 0.02       # 与 Warp.kt 相同
 SHADE = 0.75           # 默认表面融合强度
+# 下唇外缘（61→…→291）与内缘（78→…→308），估计唇凸出量 = 下唇厚度
+OUTER_LOWER = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291]
+INNER_LOWER = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308]
+OCC_K = 0.7            # 遮挡带宽 = OCC_K × 下唇厚度（凸出越多、唇下遮挡越宽）
 
 LUMA = np.array(LC.LUMA, dtype=np.float32)
 
@@ -252,7 +261,7 @@ def make_decal(w=1024, h=340):
     return np.asarray(im, dtype=np.float32) / 255.0
 
 
-def render(face, decal, lut_u, lut_v, surf, anchor):
+def render(face, decal, lut_u, lut_v, surf, anchor, occ=None):
     out = face.copy()
     x0, y0, x1, y1 = int(X0), int(Y0), int(X1), int(Y1)
     ys, xs = np.mgrid[y0:y1, x0:x1]
@@ -276,6 +285,8 @@ def render(face, decal, lut_u, lut_v, surf, anchor):
         (decal[iy1, ix] * (1 - tx) + decal[iy1, ix1] * tx) * ty
     rgb = c[..., :3]
     a = c[..., 3:4]
+    if occ is not None:
+        a = a * (1.0 - occ[y0:y1, x0:x1, None])
     # 与 shader 同序的表面融合
     base = face[y0:y1, x0:x1]
     s = surf[y0:y1, x0:x1]
@@ -293,6 +304,27 @@ def render(face, decal, lut_u, lut_v, surf, anchor):
     paint = paint * (1 - haze) + s[..., None] * haze
     out[y0:y1, x0:x1] = base * (1 - a) + paint * a
     return out
+
+
+def lip_occluder(pts):
+    """唇下遮挡带：下唇边缘凸出，其下凹进去的皮肤被唇缘挡住。
+    带宽 w(x) = OCC_K × 下唇厚度(x)（内缘到外缘竖向距离，凸出量代理），沿外唇下缘向下延伸；
+    带内贴花 alpha=0：唇上的字保留，带下露出的皮肤上字继续。4× 超采样抗锯齿。"""
+    k = float(os.environ.get("OCC_K", str(OCC_K)))
+    ox = pts[OUTER_LOWER, 0] * IMG_W
+    oy = pts[OUTER_LOWER, 1] * IMG_H
+    ix = pts[INNER_LOWER, 0] * IMG_W
+    iy = pts[INNER_LOWER, 1] * IMG_H
+    order = np.argsort(ix)
+    thick = np.clip(oy - np.interp(ox, ix[order], iy[order]), 0.0, None)
+    w = np.clip(k * thick, 0.0, 24.0)
+    ss = 4
+    im = Image.new("L", (IMG_W * ss, IMG_H * ss), 0)
+    top = [(float(x * ss), float(y * ss)) for x, y in zip(ox, oy)]
+    bot = [(float(x * ss), float((y + ww) * ss)) for x, y, ww in zip(ox, oy, w)]
+    ImageDraw.Draw(im).polygon(top + bot[::-1], fill=255)
+    im = im.resize((IMG_W, IMG_H), Image.BOX)
+    return np.asarray(im, dtype=np.float32) / 255.0
 
 
 def crop(img):
@@ -340,7 +372,7 @@ def main():
     scale = span_c / halfW
     scale_v = span_c / halfH
     # 注意：arc_lut 内部已把残差除以 span，乘回 span/halfW 得到物理斜率
-    lut_cu, lut_cv, info_c = arc_lut(raw_c, valid_c, SIGMA_C, GAIN_C, scale, scale_v)
+    lut_cu, lut_cv, info_c = arc_lut(raw_c, valid_c, SIGMA_C, GAIN_C, scale, scale_v, MAX_SLOPE_C)
 
     # 混合：C 覆盖的格用 C，其余用 B（C 优先）
     cov_frac = float(valid_c.mean())
@@ -353,12 +385,13 @@ def main():
         lut_mu, lut_mv, info_m = lut_bu, lut_bv, info_b
 
     surf, anchor = LD.lowfreq(face, 128)
+    occ = lip_occluder(pts)
     ident = (np.tile(np.linspace(0, 1, COLS), (ROWS, 1)), np.tile(np.linspace(0, 1, ROWS)[:, None], (1, COLS)))
     panels = {
-        "off": render(face, make_decal(), *ident, surf, anchor),
-        "B": render(face, make_decal(), lut_bu, lut_bv, surf, anchor),
-        "C": render(face, make_decal(), lut_cu, lut_cv, surf, anchor),
-        "C+B": render(face, make_decal(), lut_mu, lut_mv, surf, anchor),
+        "off": render(face, make_decal(), *ident, surf, anchor, occ),
+        "B": render(face, make_decal(), lut_bu, lut_bv, surf, anchor, occ),
+        "C": render(face, make_decal(), lut_cu, lut_cv, surf, anchor, occ),
+        "C+B": render(face, make_decal(), lut_mu, lut_mv, surf, anchor, occ),
     }
 
     # ---- 读数 ----
@@ -405,8 +438,9 @@ def main():
     canvas = Image.new("RGB", (w * 2 + 6, h * 2 + 6), (255, 255, 255))
     for i, s in enumerate(strips):
         canvas.paste(s, ((i % 2) * (w + 6), (i // 2) * (h + 6)))
-    canvas.save(HERE / "warp2d_face.png")
-    print("saved test/warp2d_face.png", canvas.size)
+    out_path = HERE / os.environ.get("OUT", "warp2d_face.png")
+    canvas.save(out_path)
+    print(f"saved test/{out_path.name}", canvas.size)
 
 
 if __name__ == "__main__":
