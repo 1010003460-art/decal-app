@@ -4,7 +4,13 @@ import android.content.Context
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 
@@ -25,17 +31,97 @@ class UpdateInfo(
 object ApkUpdater {
     private const val PREFS = "decal_update"
     private const val KEY_URL = "update_base_url"
+    private const val DISCOVERY_PORT = 8765
+    private const val DISCOVERY_MAGIC = "DECAL_DISCOVER_V1"
+
+    /** 规整地址：去空白、缺协议补 http://、保证以 / 结尾。 */
+    fun normalizeBase(raw: String): String {
+        var t = raw.trim()
+        if (t.isEmpty()) return t
+        if (!t.contains("://")) t = "http://$t"
+        return if (t.endsWith("/")) t else "$t/"
+    }
 
     /** 当前生效的服务器地址：App 里改过就用改过的，否则用打包时写入的默认地址。 */
     fun baseUrl(ctx: Context): String {
         val saved = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_URL, null)
-        val u = if (!saved.isNullOrBlank()) saved else BuildConfig.UPDATE_BASE_URL
-        val t = u.trim()
-        return if (t.endsWith("/")) t else "$t/"
+        return normalizeBase(if (!saved.isNullOrBlank()) saved else BuildConfig.UPDATE_BASE_URL)
     }
 
     fun setBaseUrl(ctx: Context, url: String) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_URL, url.trim()).apply()
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_URL, normalizeBase(url)).apply()
+    }
+
+    /** 局域网 UDP 广播找更新服务（电脑换 Wi-Fi / 改 IP 后也能找到）；找到返回 base，否则 null。 */
+    fun discover(timeoutMs: Int = 2200): String? {
+        var sock: DatagramSocket? = null
+        try {
+            sock = DatagramSocket().apply {
+                broadcast = true
+                soTimeout = 350
+            }
+            val msg = DISCOVERY_MAGIC.toByteArray(Charsets.UTF_8)
+            val targets = LinkedHashSet<String>()
+            targets.add("255.255.255.255")
+            try {
+                for (ni in NetworkInterface.getNetworkInterfaces()) {
+                    if (!ni.isUp || ni.isLoopback) continue
+                    for (ia in ni.interfaceAddresses) {
+                        ia.broadcast?.hostAddress?.let { targets.add(it) }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            val addrs = targets.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
+            val buf = ByteArray(1024)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var nextSend = 0L
+            while (System.currentTimeMillis() < deadline) {
+                val now = System.currentTimeMillis()
+                if (now >= nextSend) {
+                    for (a in addrs) {
+                        try {
+                            sock.send(DatagramPacket(msg, msg.size, a, DISCOVERY_PORT))
+                        } catch (_: Exception) {
+                        }
+                    }
+                    nextSend = now + 500
+                }
+                try {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val j = JSONObject(String(pkt.data, 0, pkt.length, Charsets.UTF_8))
+                    if (j.optString("service") == "decal-update") {
+                        val b = normalizeBase(j.optString("base", ""))
+                        if (b.startsWith("http://") || b.startsWith("https://")) return b
+                    }
+                } catch (_: SocketTimeoutException) {
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            try {
+                sock?.close()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    /** 本机局域网 IPv4（报错时帮助判断手机和电脑是否在同一网段）。 */
+    fun localIpv4(): String {
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val a = ia.address
+                    if (a is Inet4Address && a.isSiteLocalAddress) return a.hostAddress ?: ""
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return ""
     }
 
     /** 拉取 <base>update.json；失败抛异常（调用方展示原因）。 */
