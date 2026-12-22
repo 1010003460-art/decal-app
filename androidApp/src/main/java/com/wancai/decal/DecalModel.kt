@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
+import com.wancai.decal.shared.BlendModes
 import com.wancai.decal.shared.DepthData
 import com.wancai.decal.shared.FoldDetect
 import com.wancai.decal.shared.FoldGeom
@@ -89,6 +90,11 @@ class DecalModel(
 
     /** 当前照片自动透视贴合出的四角框（PlaneFit / 自动折角命中时非空；重置时恢复它）。 */
     private var autoCorners: List<Pt>? = null
+
+    /** 贴图原始像素（非预乘 ARGB）：去黑底开关来回切时据此重算，不丢原图。 */
+    private var decalSrc: IntArray? = null
+    private var decalSrcW = 0
+    private var decalSrcH = 0
 
     /** 自动折角那一次的结果（折角几何 + 折线/两平面），reset 时连贴花一起恢复。 */
     private var autoFold: FoldRun? = null
@@ -206,6 +212,16 @@ class DecalModel(
 
     fun setContact(v: Double) {
         state.contact = v.coerceIn(0.0, 1.0)
+        requestRender?.invoke()
+        onUI?.invoke()
+    }
+
+    /** 图层混合模式（PS 全 27 种，索引见 shared BlendModes）。 */
+    fun setBlend(m: Int) {
+        val i = m.coerceIn(0, BlendModes.COUNT - 1)
+        if (state.blend == i) return
+        state.blend = i
+        android.util.Log.i("Decal", "blend mode=${BlendModes.NAMES[i]} ($i)")
         requestRender?.invoke()
         onUI?.invoke()
     }
@@ -447,6 +463,16 @@ class DecalModel(
                             } ?: "")
                     )
                     autoQuad = pa.fit?.quad
+                    if (autoQuad == null) {
+                        // 街道/桌面这类地平线入画的多平面场景：单平面 PlaneFit 会拒，退到「地面主平面」
+                        val tG = SystemClock.uptimeMillis()
+                        val ga = PlaneFit.detectGround(depth, aw, ah)
+                        android.util.Log.i(
+                            "Decal",
+                            "auto ground ${if (ga.fit != null) "ok" else "reject"} ${ga.message} ${SystemClock.uptimeMillis() - tG}ms"
+                        )
+                        autoQuad = ga.fit?.quad
+                    }
                 }
             }
             stage("正在准备画布…", 96)
@@ -617,9 +643,15 @@ class DecalModel(
             val w = bmp.width
             val h = bmp.height
             stage("正在处理贴图…", 70)
-            val rgba = bitmapToRgba(bmp, premultiply = true)
+            val src = IntArray(w * h)
+            bmp.getPixels(src, 0, w, 0, 0, w, h)
             bmp.recycle()
+            val rgba = decalRgba(src, w, h, removeBlack = false)
             main.post {
+                decalSrc = src
+                decalSrcW = w
+                decalSrcH = h
+                state.decalBlackRemoved = false
                 state.decalAspect = h.toDouble() / w
                 renderer.decalData = ImgData(w, h, rgba)
                 recomputeHalf()
@@ -632,6 +664,39 @@ class DecalModel(
                 toast("贴图已替换")
             }
         }.start()
+    }
+
+    /** 手动「去黑」（底栏 chip）：点一次去掉贴图的均匀黑底，再点一次恢复原图。不自动执行。 */
+    fun toggleBlackBg() {
+        val s = state
+        if (s.decalBlackRemoved) {
+            val px = decalSrc
+            if (px != null) {
+                renderer.decalData = ImgData(decalSrcW, decalSrcH, decalRgba(px, decalSrcW, decalSrcH, removeBlack = false))
+                requestRender?.invoke()
+            }
+            s.decalBlackRemoved = false
+            onUI?.invoke()
+            toast("已恢复原贴图")
+            return
+        }
+        val px = decalSrc
+        if (px == null) {
+            toast("当前没有可处理的贴图")
+            return
+        }
+        val mask = blackBgMask(px, decalSrcW, decalSrcH)
+        if (mask == null) {
+            toast("这张贴图没有识别到黑底（只处理四边均匀的近黑背景）")
+            return
+        }
+        val rgba = decalRgba(px, decalSrcW, decalSrcH, removeBlack = true, preMask = mask)
+        renderer.decalData = ImgData(decalSrcW, decalSrcH, rgba)
+        s.decalBlackRemoved = true
+        android.util.Log.i("Decal", "decal removeBlack ok ${decalSrcW}x${decalSrcH}")
+        requestRender?.invoke()
+        onUI?.invoke()
+        toast("已去掉黑色背景 · 再点「去黑」可恢复")
     }
 
     private fun installDefaultDecal() {
@@ -909,6 +974,123 @@ class DecalModel(
                 )
             }
         }
+    }
+
+    /**
+     * 贴图原始 ARGB 像素 → 预乘 RGBA 字节（上到下）。
+     * removeBlack=true 时把 preMask（手动「去黑」算好的黑底掩码）像素 alpha 置 0；
+     * 否则原样输出（透明 PNG 的 alpha 仍然保留）。
+     */
+    private fun decalRgba(
+        src: IntArray, w: Int, h: Int, removeBlack: Boolean, preMask: BooleanArray? = null,
+    ): ByteArray {
+        val n = w * h
+        val bg = if (!removeBlack) null else preMask ?: blackBgMask(src, w, h)
+        val out = ByteArray(n * 4)
+        var o = 0
+        for (i in 0 until n) {
+            val c = src[i]
+            val a = if (bg != null && bg[i]) 0 else ((c ushr 24) and 0xFF)
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            // 预乘（shader 里 dt.rgb /= dt.a 还原直通色）
+            out[o] = ((r * a + 127) / 255).toByte()
+            out[o + 1] = ((g * a + 127) / 255).toByte()
+            out[o + 2] = ((b * a + 127) / 255).toByte()
+            out[o + 3] = a.toByte()
+            o += 4
+        }
+        return out
+    }
+
+    /**
+     * 找「均匀黑底」的掩码：四边 ≥85% 是近黑低饱和像素（且原图本身不透明）才返回 true 掩码。
+     * 泛洪只从四边进入、只穿过近黑像素；去掉面积占比不在 3%~92% 的异常情况（全黑/主体太小）。
+     */
+    private fun blackBgMask(src: IntArray, w: Int, h: Int): BooleanArray? {
+        if (w < 16 || h < 16) return null
+        val n = w * h
+        // 已经有成片透明像素的 PNG 不处理（避免把已透明的图再报一次「去了黑底」）
+        var transparent = 0
+        for (i in 0 until n) if (((src[i] ushr 24) and 0xFF) < 250) transparent++
+        if (transparent > n / 20) return null
+
+        fun isDark(c: Int): Boolean {
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val mx = maxOf(r, g, b)
+            val mn = minOf(r, g, b)
+            return mx <= 40 && mx - mn <= 26
+        }
+
+        var border = 0
+        var dark = 0
+        for (x in 0 until w) {
+            border += 2
+            if (isDark(src[x])) dark++
+            if (isDark(src[(h - 1) * w + x])) dark++
+        }
+        for (y in 1 until h - 1) {
+            border += 2
+            if (isDark(src[y * w])) dark++
+            if (isDark(src[y * w + w - 1])) dark++
+        }
+        if (border == 0 || dark.toDouble() / border < 0.85) return null
+
+        val mask = BooleanArray(n)
+        val stack = IntArray(n)
+        var sp = 0
+        fun seed(x: Int, y: Int) {
+            val i = y * w + x
+            if (!mask[i] && isDark(src[i])) {
+                mask[i] = true
+                stack[sp++] = i
+            }
+        }
+        for (x in 0 until w) {
+            seed(x, 0)
+            seed(x, h - 1)
+        }
+        for (y in 1 until h - 1) {
+            seed(0, y)
+            seed(w - 1, y)
+        }
+        while (sp > 0) {
+            val i = stack[--sp]
+            val x = i % w
+            val y = i / w
+            if (x > 0) {
+                val j = i - 1
+                if (!mask[j] && isDark(src[j])) {
+                    mask[j] = true; stack[sp++] = j
+                }
+            }
+            if (x < w - 1) {
+                val j = i + 1
+                if (!mask[j] && isDark(src[j])) {
+                    mask[j] = true; stack[sp++] = j
+                }
+            }
+            if (y > 0) {
+                val j = i - w
+                if (!mask[j] && isDark(src[j])) {
+                    mask[j] = true; stack[sp++] = j
+                }
+            }
+            if (y < h - 1) {
+                val j = i + w
+                if (!mask[j] && isDark(src[j])) {
+                    mask[j] = true; stack[sp++] = j
+                }
+            }
+        }
+        var cnt = 0
+        for (m in mask) if (m) cnt++
+        val frac = cnt.toDouble() / n
+        if (frac < 0.03 || frac > 0.92) return null
+        return mask
     }
 
     /**

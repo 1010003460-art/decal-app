@@ -2,7 +2,8 @@
 using namespace metal;
 
 // 与 Editor.swift 的 `struct Uniforms` 逐字段同序、同类型。
-// 对齐检查：5 个 float2 = 40，6 个 float = 24 → 64，float3x3 (align 16) = 48 → 112。
+// 5 个 float2 = 40，6 个 float = 24 → 64，float3x3 (align 16) = 48 → 112，int blend → 116，对齐 16 → 128。
+// 与 Android decal.frag 的 uBlend 同一套枚举（0=正常；27 种 PS 混合模式）。
 struct Uniforms {
     float2 canvas;
     float2 img;
@@ -16,6 +17,7 @@ struct Uniforms {
     float contactPx;
     float anchor;
     float3x3 hinv;
+    int blend;
 };
 
 struct VOut {
@@ -33,6 +35,122 @@ vertex VOut vs_main(uint vid [[vertex_id]]) {
 // MSL 没有 GLSL 的 fwidth：屏幕导数绝对值之和。
 // 直接内联而不用辅助函数 —— 部分 MSL 版本会拒绝在非 fragment 上下文里出现 dfdx。
 #define FW(v) (fabs(dfdx(v)) + fabs(dfdy(v)))
+
+// ============================================================================
+// 图层混合模式（与 Photoshop / W3C Compositing 公式一致；逐行对齐 Android decal.frag）
+// 0 正常单独处理；1 溶解按像素哈希随机保留；2..26 全在 blendRGB 里。
+// ============================================================================
+float blendLum(float3 c) { return 0.30 * c.r + 0.59 * c.g + 0.11 * c.b; }
+
+float3 blendClip(float3 c) {
+    float l = blendLum(c);
+    float n = min(min(c.r, c.g), c.b);
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-6);
+    float x = max(max(c.r, c.g), c.b);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-6);
+    return c;
+}
+
+float3 blendSetLum(float3 c, float l) { return blendClip(c + (l - blendLum(c))); }
+
+float blendSat(float3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+
+float3 blendSetSat(float3 c, float s) {
+    float mn = min(min(c.r, c.g), c.b);
+    float mx = max(max(c.r, c.g), c.b);
+    float md = c.r + c.g + c.b - mn - mx;
+    float d = mx - mn;
+    if (d <= 1e-6) return float3(0.0);
+    float3 r;
+    r.r = c.r >= mx - 1e-6 ? s : (c.r <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    r.g = c.g >= mx - 1e-6 ? s : (c.g <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    r.b = c.b >= mx - 1e-6 ? s : (c.b <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    return r;
+}
+
+float blendBurnCh(float b, float s) {
+    if (b >= 1.0) return 1.0;
+    if (s <= 0.0) return 0.0;
+    return 1.0 - min(1.0, (1.0 - b) / s);
+}
+
+float blendDodgeCh(float b, float s) {
+    if (b <= 0.0) return 0.0;
+    if (s >= 1.0) return 1.0;
+    return min(1.0, b / (1.0 - s));
+}
+
+float blendSoftD(float cb) {
+    return cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(max(cb, 0.0));
+}
+
+float3 blendHardLight(float3 cb, float3 cs) {
+    float3 lo = 2.0 * cb * cs;
+    float3 hi = 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    return mix(hi, lo, step(cs, float3(0.5)));
+}
+
+float3 blendSoftLight(float3 cb, float3 cs) {
+    float3 lo = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    float3 dd = float3(blendSoftD(cb.r), blendSoftD(cb.g), blendSoftD(cb.b));
+    float3 hi = cb + (2.0 * cs - 1.0) * (dd - cb);
+    return mix(hi, lo, step(cs, float3(0.5)));
+}
+
+float3 blendVivid(float3 cb, float3 cs) {
+    float3 lo = float3(blendBurnCh(cb.r, 2.0 * cs.r), blendBurnCh(cb.g, 2.0 * cs.g), blendBurnCh(cb.b, 2.0 * cs.b));
+    float3 hi = float3(blendDodgeCh(cb.r, 2.0 * cs.r - 1.0), blendDodgeCh(cb.g, 2.0 * cs.g - 1.0), blendDodgeCh(cb.b, 2.0 * cs.b - 1.0));
+    return mix(hi, lo, step(cs, float3(0.5)));
+}
+
+float3 blendPin(float3 cb, float3 cs) {
+    float3 lo = min(cb, 2.0 * cs);
+    float3 hi = max(cb, 2.0 * cs - 1.0);
+    return mix(hi, lo, step(cs, float3(0.5)));
+}
+
+float3 blendDivide(float3 cb, float3 cs) {
+    return float3(
+        cb.r <= 0.0 ? 0.0 : (cs.r <= 0.0 ? 1.0 : min(1.0, cb.r / cs.r)),
+        cb.g <= 0.0 ? 0.0 : (cs.g <= 0.0 ? 1.0 : min(1.0, cb.g / cs.g)),
+        cb.b <= 0.0 ? 0.0 : (cs.b <= 0.0 ? 1.0 : min(1.0, cb.b / cs.b))
+    );
+}
+
+float3 blendRGB(int m, float3 cb, float3 cs) {
+    if (m == 2) return min(cb, cs);
+    if (m == 3) return cb * cs;
+    if (m == 4) return float3(blendBurnCh(cb.r, cs.r), blendBurnCh(cb.g, cs.g), blendBurnCh(cb.b, cs.b));
+    if (m == 5) return max(cb + cs - 1.0, 0.0);
+    if (m == 6) return blendLum(cb) <= blendLum(cs) ? cb : cs;
+    if (m == 7) return max(cb, cs);
+    if (m == 8) return cb + cs - cb * cs;
+    if (m == 9) return float3(blendDodgeCh(cb.r, cs.r), blendDodgeCh(cb.g, cs.g), blendDodgeCh(cb.b, cs.b));
+    if (m == 10) return min(cb + cs, 1.0);
+    if (m == 11) return blendLum(cb) >= blendLum(cs) ? cb : cs;
+    if (m == 12) return blendHardLight(cs, cb); // 叠加 = 交换两参的强光
+    if (m == 13) return blendSoftLight(cb, cs);
+    if (m == 14) return blendHardLight(cb, cs);
+    if (m == 15) return blendVivid(cb, cs);
+    if (m == 16) return clamp(cb + 2.0 * cs - 1.0, 0.0, 1.0);
+    if (m == 17) return blendPin(cb, cs);
+    if (m == 18) return step(float3(1.0), cb + cs);
+    if (m == 19) return abs(cb - cs);
+    if (m == 20) return cb + cs - 2.0 * cb * cs;
+    if (m == 21) return max(cb - cs, 0.0);
+    if (m == 22) return blendDivide(cb, cs);
+    if (m == 23) return blendSetLum(blendSetSat(cs, blendSat(cb)), blendLum(cb));
+    if (m == 24) return blendSetLum(blendSetSat(cb, blendSat(cs)), blendLum(cb));
+    if (m == 25) return blendSetLum(cs, blendLum(cb));
+    if (m == 26) return blendSetLum(cb, blendLum(cs));
+    return cs;
+}
+
+float blendHash(float2 p) {
+    float3 p3 = fract(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
 
 fragment float4 fs_main(VOut in [[stage_in]],
                         constant Uniforms &u [[buffer(0)]],
@@ -148,7 +266,13 @@ fragment float4 fs_main(VOut in [[stage_in]],
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * u.shade;
         paint = mix(paint, base, haze);
 
-        base = mix(base, paint, a);
+        // ---- 图层混合模式（0 正常 = 旧版；1 溶解按像素哈希做随机阈值）----
+        if (u.blend == 1) {
+            base = blendHash(floor(sp)) < a ? paint : base;
+        } else {
+            float3 blended = blendRGB(u.blend, base, paint);
+            base = mix(base, blended, a);
+        }
     }
 
     return float4(base, 1.0);

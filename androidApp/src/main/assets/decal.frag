@@ -33,6 +33,7 @@ uniform float uShade;          // 表面融合强度
 uniform float uContact;        // 接触阴影强度
 uniform float uContactPx;      // 接触阴影宽度（画布像素）
 uniform float uAnchor;         // 融合基准亮度
+uniform int   uBlend;          // 图层混合模式（0=正常；枚举同 shared BlendModes / PS 列表）
 
 out vec4 fragColor;
 
@@ -60,6 +61,125 @@ float warpAt(vec2 st) {
     float v01 = texelFetch(uWarp, ivec2(c0.x, c1.y), 0).r;
     float v11 = texelFetch(uWarp, ivec2(c1.x, c1.y), 0).r;
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+// ============================================================================
+// 图层混合模式（与 Photoshop / W3C Compositing 公式一致；cb=底照片，cs=贴花）
+// 0 正常单独处理；1 溶解在 main 里用像素哈希做随机阈值；2..26 全在这里。
+// iOS Decal/Shaders.metal 的 blendRGB() 逐行同公式；动这里必须同步改那边。
+// ============================================================================
+float blendLum(vec3 c) { return 0.30 * c.r + 0.59 * c.g + 0.11 * c.b; }
+
+vec3 blendClip(vec3 c) {
+    float l = blendLum(c);
+    float n = min(min(c.r, c.g), c.b);
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 1e-6);
+    float x = max(max(c.r, c.g), c.b);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 1e-6);
+    return c;
+}
+
+vec3 blendSetLum(vec3 c, float l) { return blendClip(c + (l - blendLum(c))); }
+
+float blendSat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+
+vec3 blendSetSat(vec3 c, float s) {
+    float mn = min(min(c.r, c.g), c.b);
+    float mx = max(max(c.r, c.g), c.b);
+    float md = c.r + c.g + c.b - mn - mx;
+    float d = mx - mn;
+    if (d <= 1e-6) return vec3(0.0);
+    vec3 r;
+    r.r = c.r >= mx - 1e-6 ? s : (c.r <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    r.g = c.g >= mx - 1e-6 ? s : (c.g <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    r.b = c.b >= mx - 1e-6 ? s : (c.b <= mn + 1e-6 ? 0.0 : (md - mn) / d * s);
+    return r;
+}
+
+float blendBurnCh(float b, float s) {
+    if (b >= 1.0) return 1.0;
+    if (s <= 0.0) return 0.0;
+    return 1.0 - min(1.0, (1.0 - b) / s);
+}
+
+float blendDodgeCh(float b, float s) {
+    if (b <= 0.0) return 0.0;
+    if (s >= 1.0) return 1.0;
+    return min(1.0, b / (1.0 - s));
+}
+
+float blendSoftD(float cb) {
+    return cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(max(cb, 0.0));
+}
+
+vec3 blendHardLight(vec3 cb, vec3 cs) {
+    vec3 lo = 2.0 * cb * cs;
+    vec3 hi = 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    return mix(hi, lo, step(cs, vec3(0.5)));
+}
+
+vec3 blendSoftLight(vec3 cb, vec3 cs) {
+    vec3 lo = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    // 逐通道套 D(cb)：写成 vec3 分量分别算，避免数组/循环依赖
+    vec3 dd = vec3(blendSoftD(cb.r), blendSoftD(cb.g), blendSoftD(cb.b));
+    vec3 hi = cb + (2.0 * cs - 1.0) * (dd - cb);
+    return mix(hi, lo, step(cs, vec3(0.5)));
+}
+
+vec3 blendVivid(vec3 cb, vec3 cs) {
+    vec3 lo = vec3(blendBurnCh(cb.r, 2.0 * cs.r), blendBurnCh(cb.g, 2.0 * cs.g), blendBurnCh(cb.b, 2.0 * cs.b));
+    vec3 hi = vec3(blendDodgeCh(cb.r, 2.0 * cs.r - 1.0), blendDodgeCh(cb.g, 2.0 * cs.g - 1.0), blendDodgeCh(cb.b, 2.0 * cs.b - 1.0));
+    return mix(hi, lo, step(cs, vec3(0.5)));
+}
+
+vec3 blendPin(vec3 cb, vec3 cs) {
+    vec3 lo = min(cb, 2.0 * cs);
+    vec3 hi = max(cb, 2.0 * cs - 1.0);
+    return mix(hi, lo, step(cs, vec3(0.5)));
+}
+
+vec3 blendDivide(vec3 cb, vec3 cs) {
+    return vec3(
+        cb.r <= 0.0 ? 0.0 : (cs.r <= 0.0 ? 1.0 : min(1.0, cb.r / cs.r)),
+        cb.g <= 0.0 ? 0.0 : (cs.g <= 0.0 ? 1.0 : min(1.0, cb.g / cs.g)),
+        cb.b <= 0.0 ? 0.0 : (cs.b <= 0.0 ? 1.0 : min(1.0, cb.b / cs.b))
+    );
+}
+
+vec3 blendRGB(int m, vec3 cb, vec3 cs) {
+    if (m == 2) return min(cb, cs);
+    if (m == 3) return cb * cs;
+    if (m == 4) return vec3(blendBurnCh(cb.r, cs.r), blendBurnCh(cb.g, cs.g), blendBurnCh(cb.b, cs.b));
+    if (m == 5) return max(cb + cs - 1.0, 0.0);
+    if (m == 6) return blendLum(cb) <= blendLum(cs) ? cb : cs;
+    if (m == 7) return max(cb, cs);
+    if (m == 8) return cb + cs - cb * cs;
+    if (m == 9) return vec3(blendDodgeCh(cb.r, cs.r), blendDodgeCh(cb.g, cs.g), blendDodgeCh(cb.b, cs.b));
+    if (m == 10) return min(cb + cs, 1.0);
+    if (m == 11) return blendLum(cb) >= blendLum(cs) ? cb : cs;
+    if (m == 12) return blendHardLight(cs, cb); // 叠加 = 交换两参的强光
+    if (m == 13) return blendSoftLight(cb, cs);
+    if (m == 14) return blendHardLight(cb, cs);
+    if (m == 15) return blendVivid(cb, cs);
+    if (m == 16) return clamp(cb + 2.0 * cs - 1.0, 0.0, 1.0);
+    if (m == 17) return blendPin(cb, cs);
+    if (m == 18) return step(vec3(1.0), cb + cs);
+    if (m == 19) return abs(cb - cs);
+    if (m == 20) return cb + cs - 2.0 * cb * cs;
+    if (m == 21) return max(cb - cs, 0.0);
+    if (m == 22) return blendDivide(cb, cs);
+    if (m == 23) return blendSetLum(blendSetSat(cs, blendSat(cb)), blendLum(cb));
+    if (m == 24) return blendSetLum(blendSetSat(cb, blendSat(cs)), blendLum(cb));
+    if (m == 25) return blendSetLum(cs, blendLum(cb));
+    if (m == 26) return blendSetLum(cb, blendLum(cs));
+    return cs;
+}
+
+// 溶解用的像素哈希（整数像素坐标 → [0,1)）：GLSL/MSL 用同一条公式
+float blendHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
 void main() {
@@ -155,7 +275,13 @@ void main() {
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * uShade;
         paint = mix(paint, base, haze);
 
-        base = mix(base, paint, a);
+        // ---- 图层混合模式（0 正常 = 旧版行为逐像素一致；1 溶解按像素哈希做随机阈值）----
+        if (uBlend == 1) {
+            base = blendHash(floor(sp)) < a ? paint : base;
+        } else {
+            vec3 blended = blendRGB(uBlend, base, paint);
+            base = mix(base, blended, a);
+        }
     }
 
     fragColor = vec4(base, 1.0);

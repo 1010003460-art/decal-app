@@ -76,6 +76,8 @@ class MainActivity : ComponentActivity() {
     private var chipDecal: TextView? = null
     private var chipOccl: TextView? = null
     private var chipDepth: TextView? = null
+    private var chipBlack: TextView? = null
+    private var chipBlend: TextView? = null
     private var btnSave: TextView? = null
 
     /** 检查更新/下载中，防重复点。 */
@@ -277,6 +279,8 @@ class MainActivity : ComponentActivity() {
         chipDecal?.let { setChipOn(it, s.mode == Tool.DECAL) }
         chipOccl?.let { setChipOn(it, s.occlEnabled) }
         chipDepth?.let { setChipOn(it, s.showingDepth) }
+        chipBlack?.let { setChipOn(it, s.decalBlackRemoved) }
+        chipBlend?.let { setChipOn(it, s.blend != 0) }
         btnSave?.text = if (model.busy) "…" else "保存"
 
         if (pendingOcclProbe && !model.busy) {
@@ -521,6 +525,12 @@ class MainActivity : ComponentActivity() {
         val depthChip = makeChip("深度") { model.toggleDepth() }
         chipDepth = depthChip
         row4.addView(depthChip, chipParams())
+        val blendChip = makeChip("混合") { chooseBlend() }
+        chipBlend = blendChip
+        row4.addView(blendChip, chipParams())
+        val blackChip = makeChip("去黑") { model.toggleBlackBg() }
+        chipBlack = blackChip
+        row4.addView(blackChip, chipParams())
 
         btnSave = TextView(this).apply {
             text = "保存"; textSize = 13f
@@ -574,6 +584,20 @@ class MainActivity : ComponentActivity() {
         box.addView(sb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         onMount(sb, v)
         return box
+    }
+
+    private fun chooseBlend() {
+        val names = com.wancai.decal.shared.BlendModes.NAMES.toTypedArray()
+        val cur = state.blend.coerceIn(0, names.size - 1)
+        AlertDialog.Builder(this)
+            .setTitle("图层混合模式（当前：${names[cur]}）")
+            .setSingleChoiceItems(names, cur) { d, which ->
+                model.setBlend(which)
+                Toast.makeText(this, "混合模式：${names[which]}", Toast.LENGTH_SHORT).show()
+                d.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun makeChip(text: String, onClick: () -> Unit): TextView =

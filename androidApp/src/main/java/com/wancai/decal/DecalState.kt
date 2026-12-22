@@ -28,6 +28,8 @@ class DecalState {
     /** 接触阴影默认关闭（0）：贴图字形几乎顶满画布时，4px 阴影环会贴成黑描边。滑块仍可手动开。 */
     @Volatile var contact = 0.0
     @Volatile var mode = Tool.CORNER
+    /** 图层混合模式（贴花叠在照片上的算法；0=正常，枚举见 shared BlendModes，与 PS 列表同序）。 */
+    @Volatile var blend = 0
 
     // ---- 派生 ----
     @Volatile var hMat: Mat3? = null
@@ -42,6 +44,10 @@ class DecalState {
     @Volatile var halfH = 0.10
     @Volatile var anchor = 0.2
     @Volatile var decalAspect = 340.0 / 1024.0
+
+    // ---- 贴图「去黑」：手动操作（均匀黑底的商品图/截图；透明 PNG 不受影响）----
+    /** 当前贴图是否已手动去掉黑底；默认不带自动处理，用户点底栏「去黑」才生效，再点恢复原图。 */
+    @Volatile var decalBlackRemoved = false
 
     // ---- 舞台（画布像素）----
     @Volatile var stageW = 0.0

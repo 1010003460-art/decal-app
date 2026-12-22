@@ -193,4 +193,25 @@ class FoldBuildingTest {
             assertNull(rf.detection, "face false fold: ${rf.message}")
         }
     }
+
+    /** 地面主平面（GroundFit）：现有素材全是近景主体/立面，不能误判成地面；无素材的 CI 自动跳过。 */
+    @Test
+    fun groundFitRejectsPortraitBottleAndFacade() {
+        val cases = listOf(
+            Triple("test/fold_proto/face.bin", "test/face.png", "face"),
+            Triple("test/fold_proto/bottle.bin", "test/bottle.png", "bottle"),
+            Triple("test/fold_proto/building.bin", "test/building.png", "building"),
+        )
+        var ran = 0
+        for ((bin, png, label) in cases) {
+            val fb = find(bin) ?: continue
+            val fp = find(png) ?: continue
+            val g = loadGray(fp)
+            val r = PlaneFit.detectGround(loadDepth(fb), g.width.toDouble(), g.height.toDouble())
+            println("ground $label -> ${r.fit != null} ${r.message}")
+            assertNull(r.fit, "$label false ground fit: ${r.message}")
+            ran++
+        }
+        if (ran == 0) return
+    }
 }

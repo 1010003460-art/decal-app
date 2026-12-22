@@ -73,6 +73,7 @@ class DecalRenderer(
     private var uContact = 0
     private var uContactPx = 0
     private var uAnchor = 0
+    private var uBlend = 0
 
     // 已上传过的引用（换了数据才重传；上下文重建后全部置 null 强制重传）
     private var uploadedPhoto: ImgData? = null
@@ -199,6 +200,7 @@ class DecalRenderer(
         uContact = GLES20.glGetUniformLocation(prog, "uContact")
         uContactPx = GLES20.glGetUniformLocation(prog, "uContactPx")
         uAnchor = GLES20.glGetUniformLocation(prog, "uAnchor")
+        uBlend = GLES20.glGetUniformLocation(prog, "uBlend")
         val mu = IntArray(1)
         GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_IMAGE_UNITS, mu, 0)
         android.util.Log.i(
@@ -392,6 +394,7 @@ class DecalRenderer(
             (4.0 * maxOf(state.imgW, state.imgH) / 1000.0 * scale).toFloat()
         )
         GLES20.glUniform1f(uAnchor, state.anchor.toFloat())
+        GLES20.glUniform1i(uBlend, state.blend)
 
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
         GLES20.glEnableVertexAttribArray(aPos)

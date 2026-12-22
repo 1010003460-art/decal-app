@@ -188,6 +188,20 @@ struct ContentView: View {
                 slider("表面融合", value: pbind(\.shade), range: 0...1) { "\(Int($0 * 100))%" }
                 slider("接触阴影", value: pbind(\.contact), range: 0...1) { "\(Int($0 * 100))%" }
             }
+            HStack(spacing: 8) {
+                Text("混合模式").font(.system(size: 11)).foregroundStyle(cDim)
+                Picker("混合模式", selection: Binding(
+                    get: { ed.blend },
+                    set: { ed.blend = $0; ed.invalidate() }
+                )) {
+                    ForEach(0..<decalBlendNames.count, id: \.self) { i in
+                        Text(decalBlendNames[i]).tag(i)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(.white)
+                Spacer(minLength: 0)
+            }
             HStack(spacing: 6) {
                 PhotosPicker(selection: $photoItem, matching: .images) {
                     Text("照片").chipBG()
