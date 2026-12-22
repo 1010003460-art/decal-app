@@ -99,6 +99,8 @@ class MainActivity : ComponentActivity() {
     private var pendingCorners: String? = null
     /** 探针：把深度模型原始输出落盘（files/depth_dump.bin），给离线折角识别原型用。 */
     private var pendingDumpDepth = false
+    /** 探针：首图就绪后设置贴花尺寸 hu（>0 才生效），用于让大留白竖图的人脸能完整入框。 */
+    private var pendingHu = -1f
     /** 探针：首图就绪后再换贴图（loadDecal 现在有 busy 守卫，不能和载图同时抢跑）。 */
     private var pendingProbeDecal: String? = null
     /** 探针：首图就绪后直接应用一张渐变填充 + 渐变描边的文字贴花（验渲染/着色/导出）。 */
@@ -216,6 +218,7 @@ class MainActivity : ComponentActivity() {
             intent.getStringExtra("probe_photo")?.let { path ->
                 pendingAutoSave = intent.getBooleanExtra("probe_save", false)
                 pendingDepth = intent.getBooleanExtra("probe_depth", false)
+                pendingHu = intent.getFloatExtra("probe_hu", -1f)
                 pendingOcclProbe = intent.getBooleanExtra("probe_occl", false)
                 pendingOcclOn = intent.getBooleanExtra("probe_occl_on", false)
                 pendingDecalMode = intent.getBooleanExtra("probe_decal_mode", false)
@@ -385,6 +388,11 @@ class MainActivity : ComponentActivity() {
             val p2 = pendingPhoto2!!
             pendingPhoto2 = null
             model.setPhotoFromFile(p2)
+        }
+        if (pendingHu > 0f && !model.busy) {
+            val v = pendingHu.toDouble()
+            pendingHu = -1f
+            model.setHu(v)
         }
         if (pendingDepth && !model.busy) {
             pendingDepth = false

@@ -167,6 +167,35 @@ class FaceSurfaceMountTest {
     }
 
     @Test
+    fun beigeClothesAreClippedByEdge() {
+        val pts = fixturePts() ?: return
+        // 合成照片：肤色 (210,160,130)，y ≥ 578 为米色衣 (230,205,185)——米色衣也满足基础判据与脸部参考限幅
+        val w = imgW.toInt()
+        val h = imgH.toInt()
+        val rgba = ByteArray(w * h * 4)
+        for (y in 0 until h) {
+            val cloth = y >= 578
+            val r = if (cloth) 230 else 210
+            val g = if (cloth) 205 else 160
+            val b = if (cloth) 185 else 130
+            var o = y * w * 4
+            for (x in 0 until w) {
+                rgba[o] = r.toByte(); rgba[o + 1] = g.toByte(); rgba[o + 2] = b.toByte(); rgba[o + 3] = 255.toByte()
+                o += 4
+            }
+        }
+        val photo = PhotoRgba(rgba, w, h)
+        val l = FaceSurface.lut(
+            listOf(FaceLandmarks(flat(pts))), ident, Pt(329.0, 490.0), 100.0, 100.0, 0.0, imgW, imgH,
+            null, photo,
+        ) ?: error("cover failed")
+        val c = l.cols / 2
+        assertTrue(l.occ(88, c) > 0.9, "下颌皮肤应保留 occ=${l.occ(88, c)}")
+        assertEquals(0.0, l.occ(95, c).toDouble(), 1e-3, "米色衣应被边界阻断裁掉 occ=${l.occ(95, c)}")
+        assertEquals(0.0, l.occ(l.rows - 1, c).toDouble(), 1e-3, "底行米色衣应裁掉")
+    }
+
+    @Test
     fun adaptiveGridScalesWithBoxAndBudget() {
         val pts = fixturePts() ?: return
         // 400×300：cell = sqrt(120000/24000)=2.236 → 180×135
