@@ -14,9 +14,16 @@ import javax.microedition.khronos.opengles.GL10
 class ImgData(val w: Int, val h: Int, val rgba: ByteArray)
 
 /**
+ * 弧长/曲面 LUT（行主序 RGBA32F，cols×rows）：
+ *   R = u′   G = v′   B = 朝向剔除 occ   A = 唇下接触阴影
+ * 人脸 3D 源 65×33（FaceSurface），深度 2D 源 33×16（Warp.lut2D，B=1/A=0），恒等 2×2。
+ */
+class WarpLutData(val cols: Int, val rows: Int, val rgba: FloatArray)
+
+/**
  * GLES 3.0 渲染器：对应 iOS 的 Editor.draw / exportImage。
  *
- * 纹理槽位契约与 Shaders.metal 一致：0 照片 / 1 贴花 / 2 遮挡 / 3 光照场 / 4 弧长 LUT。
+ * 纹理槽位契约与 Shaders.metal 一致：0 照片 / 1 贴花 / 2 遮挡 / 3 光照场 / 4 弧长 LUT / 5 折角参数。
  * 遮挡未启用（或这张图没分前景）时槽 2 绑 1×1 全白（采样恒为 1，等于不做事）。
  */
 class DecalRenderer(
@@ -33,8 +40,8 @@ class DecalRenderer(
     /** 遮挡 mask（1=可画 / 0=被前景挡；归一化 uv 采样与照片对齐）。null = 没分出来。 */
     @Volatile var occlData: ImgData? = null
 
-    /** 弧长 LUT（33×16 行主序）；平面时由 model 写恒等表。null 表示尚未设置。 */
-    @Volatile var warpLut: FloatArray? = null
+    /** 弧长 LUT（RGBA32F 行主序）；平面时由 model 写恒等表。null 表示尚未设置。 */
+    @Volatile var warpLut: WarpLutData? = null
 
     /** 折角参数（FoldGeom.shaderData() 的 16 个 float）；null = 普通单平面。 */
     @Volatile var foldData: FloatArray? = null
@@ -61,6 +68,7 @@ class DecalRenderer(
     private var uLight = 0
     private var uWarp = 0
     private var uFold = 0
+    private var uWarpSize = 0
     private var uCanvas = 0
     private var uImg = 0
     private var uOffset = 0
@@ -79,7 +87,7 @@ class DecalRenderer(
     private var uploadedPhoto: ImgData? = null
     private var uploadedDecal: ImgData? = null
     private var uploadedLight: ImgData? = null
-    private var uploadedWarp: FloatArray? = null
+    private var uploadedWarp: WarpLutData? = null
     private var uploadedFold: FloatArray? = null
     private var uploadedDepth: ImgData? = null
     private var uploadedOccl: ImgData? = null
@@ -187,6 +195,7 @@ class DecalRenderer(
         uLight = GLES20.glGetUniformLocation(prog, "uLight")
         uWarp = GLES20.glGetUniformLocation(prog, "uWarp")
         uFold = GLES20.glGetUniformLocation(prog, "uFold")
+        uWarpSize = GLES20.glGetUniformLocation(prog, "uWarpSize")
         android.util.Log.i("Decal", "uFold loc=$uFold foldTex=$foldTex")
         uCanvas = GLES20.glGetUniformLocation(prog, "uCanvas")
         uImg = GLES20.glGetUniformLocation(prog, "uImg")
@@ -290,13 +299,14 @@ class DecalRenderer(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
 
-    private fun uploadWarp(lut: FloatArray) {
-        val fb = ByteBuffer.allocateDirect(33 * 16 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        fb.put(lut).position(0)
+    private fun uploadWarp(lut: WarpLutData) {
+        val fb = ByteBuffer.allocateDirect(lut.cols * lut.rows * 4 * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        fb.put(lut.rgba).position(0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, warpTex)
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES30.GL_R32F, 33, 16, 0,
-            GLES30.GL_RED, GLES20.GL_FLOAT, fb
+        GLES30.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES30.GL_RGBA32F, lut.cols, lut.rows, 0,
+            GLES20.GL_RGBA, GLES20.GL_FLOAT, fb
         )
     }
 
@@ -371,6 +381,8 @@ class DecalRenderer(
         bindTex(3, lightTex, uLight)
         bindTex(4, warpTex, uWarp)
         bindTex(5, foldTex, uFold)
+        val wl = warpLut ?: return
+        GLES20.glUniform2f(uWarpSize, wl.cols.toFloat(), wl.rows.toFloat())
 
         GLES20.glUniform2f(uCanvas, canvasW.toFloat(), canvasH.toFloat())
         GLES20.glUniform2f(uImg, state.imgW.toFloat(), state.imgH.toFloat())

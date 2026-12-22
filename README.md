@@ -19,7 +19,7 @@ iOS 自签安装（Sideloadly + 免费 Apple ID，7 天）；Android 直接装 d
         ↓
    逐像素逆采样：屏幕像素 → 图像像素 → 平面 uv → 贴花坐标
         ↓                                    Shaders.metal
-   L1 光照融合（低频光照场 + 两端降饱和）+ 接触阴影
+   L1 光照融合（128px 低频光照场 + 全局参考白 + 0.6 次幂软压缩 + 两端降饱和）+ 接触阴影
         ↓
    一次 draw call 出图；导出时同样的 shader 渲到 4096 内的离屏纹理
 ```
@@ -55,8 +55,8 @@ iOS 自签安装（Sideloadly + 免费 Apple ID，7 天）；Android 直接装 d
 套公式的 Python 版，出对照图用。
 
 LUT 只有 33×16（3KB），靠硬件双线性插值当低通 —— 深度模型的有效结构分辨率远低于
-像素，细网格只会把它的块状噪声搬成贴花上的锯齿。生成时机和 anchor 一致：松手/换图
-才重算，拖动中不动，否则贴纸会自己在「呼吸」。
+像素，细网格只会把它的块状噪声搬成贴花上的锯齿。生成时机和 anchor 一样不随拖动变：
+松手/换图才重算，拖动中不动，否则贴纸会自己在「呼吸」。
 
 **为什么用 Metal 而不是 Web**：同一套数学，原生能直接吃 CoreML（后面接深度遮挡）、
 系统分享、原生手势；也不再依赖 WKWebView 的 60fps 节流与内存上限。
@@ -70,26 +70,27 @@ Decal/
   Homography.swift    行主序 Mat3 + 8×8 高斯消元
   ContentView.swift   SwiftUI 面板 + Canvas 手柄 + PhotosPicker
   DepthModel.swift    深度推理（只依赖 CoreML，CI 里能直接编译跑）
-  Warp.swift          弧长重参数化 LUT（贴花卷上曲面；平面时自动恒等）
+  Warp.swift          双向弧长重参数化 LUT（33×16 RGBA32F u′·v′；平面时自动恒等；iOS 只接深度 B）
   DecalApp.swift      入口
   decal.html          Web 参考实现，**不进包**（旧版 WKWebView 外壳用的，留作对照/将来做安卓）
 Model/                深度模型占位目录（.mlmodelc 由 CI 用 coremlcompiler 现编，不入库）
 project.yml           XcodeGen 工程描述
 shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM 测试共用）
   Homography.kt       行主序 Mat3 + 8×8 高斯消元 + 雅可比 + decalHalf
-  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16）
-  LightField.kt       32px 低频亮度场 + 3×3 模糊 + anchor
+  Warp.kt             深度场二维平面拟合 + 弧长 LUT（33×16；lut2D 双向 u′·v′ 为 Android/iOS 深度路径，lut 单向保留兼容）
+  FaceSurface.kt      人脸真 3D 披挂式 LUT（自适应 ~2px/格 ≤24000 格 RGBA：478 点相机重建 + 898 三角光栅化 → 脸轮廓裁剪 + 下颌以下接深度图续到脖子 → σ=11% 脸高 z 平滑 → 双向 3D 弧长 u′·v′ + 朝向剔除 + 唇下/下颌接触阴影）
+  LightField.kt       128px 低频亮度场 + 3×3 模糊 + 全局参考白 anchorRef
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）+ 整图自动判断链 auto()
   PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
-  commonTest/         HomographyTest / WarpTest / LightFieldTest / FoldTest / PlaneFitTest（22 条，`./gradlew :shared:jvmTest`）
+  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest / FaceSurfaceMountTest（45 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
   java/…/DecalState.kt      跨线程状态（@Volatile）
   java/…/DepthModel.kt      LiteRT 推理（686×518 NCHW，模型不入库）
   java/…/Occlusion.kt       MediaPipe ImageSegmenter + DeepLab-V3 前景分割 → 遮挡 mask（模型不入库）
-  assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（含 R32F 手动双线性）
+  assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（槽 4 RGBA32F LUT 手动双线性，与 Metal 同口径）
   assets/depth_anything_v2_small_wi8_afp32.tflite  由 test/fetch_android_model.sh 下载，不入库
   assets/deeplab_v3.tflite  同上（前景分割，2.78MB，Apache-2.0）
 test/                 验证脚本（素材与产物已 gitignore）
@@ -105,14 +106,23 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | 着色器坐标 | Web 版与 numpy SVD-DLT + CPU 双线性的独立实现逐像素比（`test/ref_check.py`） | 三张真实照片，内部区域最大差 **0.49/255** |
 | 拖拽交互 | Web 版真实指针事件（`test/drag.js`） | 拖角 134.2 期望 / 134.0 实际 |
 | 导出 | 4096 上限离屏渲染 | Web 版 21ms；原生版待测 |
-| 光照层数学 | `test/light_check.py`（纯标准库，进 CI） | 亮度守恒 2e-16、饱和度只降不升、shade=0 完整退化 |
-| 光照层视觉 | `test/light_demo.py` 合成侧光砖墙 + 白贴纸 | 旧版白纸上透出砖缝格线（半透明感），新版实心且跟随明暗 |
+| 光照层数学 | `test/light_check.py`（纯标准库，进 CI） | 亮度守恒 2e-16、饱和度只降不升、shade=0 完整退化、全局参考白（surf==anchor→kk=1；阴影 0.3×→kk 0.486；深阴影下限 0.45、亮部封顶 1.2）；双端 shader 常数/公式逐字一致 |
+| 光照层视觉 | `test/light_demo.py` 合成侧光+窄软窗影砖墙 + 白贴纸 | 旧版(32px+中心锚点)：阴影不变暗、窄窗影凹陷 0.026；新版(128px+全局锚点+0.6次幂+下限0.45)：阴影 mean 0.779→0.566、窗影凹陷 0.229、无锐边透底（梯度p95 2.06/255） |
+| Android 光照实测 | `decal_test` 模拟器 4 图 ×（表面融合 0% / 100%）探针导出，像素采样（`test/android_probe/light_new/`） | wall_crop 贴花亮度 −19.8%、bottle −38.7%、face −44.4%、building −19.5%；日志 anchor 与 Python 参照差 ≤0.001（0.930/0.840/0.611/0.964，128×103 等） |
+| Android 光照暗部修正（脸上 X 变黑） | `decal_test` 模拟器 face.png 用户位置 MAX，旧/新 shader 同位置 A/B（`test/android_probe/light_fix/face_x_old_vs_new.png`） | 旧 pow(1.35) 无下限：脸部右下阴影 ratio≈0.16 → kk=0.12，X 变黑像被吞掉；改 0.6 次幂 + clamp 0.45..1.2：同位置 kk 0.45..1.09、X 保持暗青色可辨认（默认 shade 0.75）；`light_check` / `light_demo` 全 PASS |
 | 深度模型 | `test/DepthBootCheck.swift`（CI，5 秒，编真源码） | 加载 652ms / 推理 675ms / 518×392 / 值域 0.033..1.000 / 瓶身 0.799 vs 背景 0.059 |
 | 深度可视化 | 模拟器 UI 测试 `testDepthPreviewTurnsPhotoGrayscale` | 点「深度」后照片带饱和色比例掉到 <25%，贴花被顶掉 |
 | 弧长扭曲数学 | `test/WarpCheck.swift`（CI，编真源码） | 平面 + 8bit 噪声的中心拉伸 0.9999；圆柱 0.609 且两侧斜率 1.36（中心 ×2.2）；LUT 每行严格单调 |
 | 弧长扭曲视觉 | `test/warp_lut.py`（Python 参照实现，出对照图） | 白墙 1.000（不扭）/ 瓶身 0.672 / 面颊 0.791 |
+| 双向弧长 LUT（深度 B） | `test/warp_lut.py` 升级 2D（u′+v′）+ `Warp2DTest` | 瓶身 u 中心 0.672 / 侧 1.350、v 恒等 dev 0.0002；面颊 u 中心 0.791、v 0.993；白墙 u 1.000（真实深度图 v 0.962，非严格共面）；合成平面恒等由 `Warp2DTest` 保证；归一化/gain/maxSlope 与 1D `Warp.lut()` 同源 |
+| 2D 归一化口径复核 | `test/warp2d_norm_check.py`（同数学只切 span：raw vs 残差自身） | 合成平面：raw maxdev u 3.6e-5 / v 1.2e-5（恒等），res 8.5e-2 / 5.8e-2（假弯，契约 FAIL）；噪声平面 raw 0.0000 / res 0.0889；常数深度+1e-6 噪声 raw 判平面→null / res 仍扭出 maxdev 0.1035；真实 bottle/face 用 res 会被动把中心拉伸从 0.672→0.581、0.791→0.729（gain 标定漂移） |
+| 人脸真 3D 曲面 LUT（A 方案） | `test/surface_lut.py`（numpy 镜像）↔ `FaceSurfaceGoldenTest` | 65×33 网格 LUT 与 Kotlin 逐格相等（maxDiff **0.0**，coverage 0.656876 vs 0.6569）；u′ 中心 0.591 / 两侧 1.27、v′ 0.69..1.36；occ min 0.755（无背面）；接触阴影带宽 max 16.7px、强度 max 0.685；`FaceSurfaceTest` 平面恒等/横向柱面/唇带/旋转框 |
+| 网格 LUT ↔ 全分辨率 3D 原型 | `test/face_warp3d.py` ③ vs `test/surface_lut.py` ②（同框 257×131，1×） | MAE **9.60/255**（边缘/双线性差异），字形与唇下暗带观感一致（`test/surface_lut_face.png`） |
 | 编译 | GitHub Actions macOS runner | 通过，`default.metallib` 已入包 |
-| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest 12 条 + FoldTest 4 条） | 16/16 通过，与 Swift / Python 版同口径 |
+| Android 曲面贴合接入（Phase 2） | `decal_test` 模拟器 face.png MAX（probe_corners 134,406,554,406,554,616,134,616 + `probe_dump_warp`） | `warp src=face grid=65x33 faceCov=0.732 uMid=0.601 time=24~77ms`；运行时 LUT 与 Python 镜像逐格对拍 u 4.3e-5 / v 9.3e-5 / occ 4.1e-3（夹具 5 位小数）/ sh 7.3e-4（`test/verify_phase2_lut.py`）；shader 全链路期望渲染 vs 导出 jpg：decal-only MAE 4.76/255、p50 2.4（`test/phase2_render_check.py`，`test/android_probe/phase2/`）；瓶身无人脸回退 `src=depth2d grid=33x16 uMid=0.566`、v 恒等 dev 2.6e-4；建筑折角 `warp identity (fold mode)` 2×2 恒等 LUT 正常；shader 槽 4 改 RGBA32F + `uWarpSize`：B 通道乘 alpha、A 通道乘贴花亮度（唇下接触阴影） |
+| 人脸披挂式升级（1+B，离线） | `test/surface_lut.py` ↔ `FaceSurfaceGoldenTest` / `FaceSurfaceMountTest` / `FaceSurfaceTest` | 主因：唇缘逐三角 z 尖刺 + u 逐行各自归一化 → 相邻行横向比例差 2.5×（只加密网格无效）；现 σ=clamp(0.11×脸高,8,48)=39.2px 高斯平滑前景 z 后再积分弧长，目标 ~2px/格自适应网格（MAX 框 127×64、整脸 126×193），脸轮廓两侧/上方裁掉（occ=0）、下颌以下接深度图（前景门控 `fg=clamp((d−0.35·med)/(0.20·med))`、逐列接缝锚定 `zFaceJaw + 0.5·b·(d−dJaw)`，b=−52.8px/深度）+ 下颌阴影带 clamp(0.10×脸高,6,40)=35.6px、强度 0.65×(1−t)^1.5；golden maxDiff 2.66e-5、coverage 0.661294；45/45 通过（新增：上方/两侧裁掉、下颌底部保留、深度背景裁掉、下颌阴影向下单调衰减、自适应网格随框缩放） |
+| Android 人脸披挂式（真实导出） | 模拟器 face.png 整脸棋盘格贴花（`decal_checker.png`，probe_corners 5,0,652,0,652,960,5,960 + `probe_dump_warp` + `probe_save`） | `warp src=face grid=126x193 faces=1 faceCov=0.405 uMid=0.551 box=(0.5,0.5,0.2892,0.3000,0.0) time=38ms`；运行时 LUT 对拍（`verify_phase2_lut.py --hu 0.30 --aspect 1.5390625` 按 App 同公式精确算 half）：u 7.2e-6 / v 5.9e-6 / occ 5.5e-3 / sh 1.7e-3 **PASS**；shader 全链路 vs 导出 `face_full_app.jpg`（`phase2_render_check.py --decal decal_checker.png --box … --crop 0,0,658,980`）：decal-only MAE 4.63/255、p50 2.0、p90 11.8（n=159923）；目视 `face_full_app.jpg`：额头/两颊/耳侧按脸轮廓裁掉、唇部字形平滑无锯齿、下颌阴影与下颌以下棋盘格随深度落到脖子（并继续覆盖到前景的毛衣至贴花框底）；MAX 框回归 `face_phase4.jpg` decal-only MAE 4.56/255、p50 2.4 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 45 条） | 45/45 通过，与 Swift / Python 版同口径 |
 | Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
 | Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
 | Android 拖框（角点）交互 | building.png Q1 折角 + `input motionevent` DOWN/MOVE/UP 真拖右上手柄；bottle.png 回归 | 修前两处：① 首图后控制条出现 stage 2209→1734，`onSurfaceChanged` 只更新 GL 侧，overlay 仍按 2209 绘制 → 手柄偏移 237px、点可见手柄实际抓到别的角，框和贴花骤变（`OverlayView.onSizeChanged` 取自身尺寸后手柄回到 (694,929)/(876,952)/(887,1067)/(705,1062)，`fix1_before_c.png`）；② 拖角点清 `fold` 退回单应平面、松手再异步重检 → 贴花拉平再折回（`fix1_drag_release_c.png` vs `fix1_drag_after_c.png`）；现拖动中沿用上次折线+两平面 `FoldGeom.split` 同步重算（u0 0.566→0.533→0.508 连续上传、无 warp lut active），`fix2_grid.png` 四态贴花连续折弯不跳；bottle 回归 accepted=false、slope 0.567 不变 |
@@ -144,7 +154,8 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 
 | 边界 | 说明 |
 |---|---|
-| **曲面只沿横向卷** | 弧长重映射只做贴花 u 方向（长边）。瓶子、栏杆这类圆柱体准；球面/脸颊这种双向弯曲只补了一半，纵向仍是平的 |
+| **纵向弧长已双向；人脸真 3D 仅 Android** | 深度路径双向（u′/v′，Android + iOS，`Warp.lut2D`）；人脸 478 点真 3D 披挂式仅 Android（需 MediaPipe Tasks Vision + 深度图），iOS 无人脸路径、只在深度 2D 上卷；`Warp.swift` 单测由 CI 的 `WarpCheck` 跑，真机/模拟器尚未实测 iOS 新链路 |
+| **人脸披挂式的边界** | z 平滑 σ=11% 脸高（MAX 框≈39px）会把小于它的鼻翼/唇珠起伏抹平（贴纸本来也跨不过去），保留下来的只有额头/脸颊/嘴唇/下巴的整体起伏；脸轮廓只按 478 点网格的每列最下覆盖格判定，头发/耳朵不单独建 3D；下颌以下只保留「脸列范围 ∩ 深度前景」，前景里的毛衣/衣领也跟着垂下来（不区分脖子与衣服），贴花框底部仍是硬边；整脸框 126×193 在主线程同步算 ~40~140ms（拖框/缩放可能掉帧）；MAX 小框仍是最佳体验 |
 | **强度和真实弧度有偏差** | `gain=0.7` 是按瓶身标的经验值。极粗的柱子（可见弧小于半圆）会略弱，极细的管子会略强 |
 | **遮挡只认前景实例** | `VNGenerateForegroundInstanceMaskRequest` 能挡人/车/箱子；细小的前景物（管道、桌角）会漏，墙上的海报本身可能被判前景。默认关闭，可一键退回 |
 | **Android 遮挡是语义分割（DeepLab-V3）** | MediaPipe 的 20 类 VOC 语义分割：人/车/猫狗/瓶子等认得出的类别算前景；认不出的不挡。**目标平面本身常是这些类**（比如瓶身 = bottle），开了遮挡贴花会被自己挡掉 → 默认关闭、可一键退回，贴瓶身时别开。整张图前景概率 <0.5 视为没分出来（返回空并提示）。mask 512 长边，边界比 iOS 的实例 mask 软 1~2px |
@@ -154,7 +165,9 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **街景地面自动贴合（GroundFit）** | Android 在 `FoldDetect.auto` 折角拒绝、`PlaneFit` 单平面拒绝后才走 `PlaneFit.detectGround`：只用下半部（y≥0.42H）深度 RANSAC 主平面（c1>0 朝下且水平消失线倾角≤20°、余差≤6%、覆盖≥35%、内点最大连通域≥6% 画面且触底 ≥82%、地平线离内点上沿 −0.06~+0.24 图高才认），把最大连通域轮廓四角当贴花框（无需平面 uv 矩形，允许地平线入画）；人像胸像这类「朝下倾斜但零深度线远在图外」的平面被 gap 门禁拒；只认朝下地面/桌面，不认墙、脸、瓶、建筑立面（`PlaneFitTest` 合成街景/人像 + `FoldBuildingTest.groundFitRejectsPortraitBottleAndFacade` 真素材；真实街景照片待用手机原图实测） |
 | **图层混合模式** | 27 种按 PS 默认列表实现（公式取 W3C Compositing 与 PS 一致口径；溶解是屏幕像素随机阈值，不是矢量随机）；只做贴花↔照片之间的混合，不影响「表面融合」先算出的贴花受光色，也没有单独的「不透明度」滑杆（不透明度仍来自贴图 alpha × 平面边界）；iOS 仅同步了混合模式，去黑与 GroundFit 仍只有 Android 版（iOS 还是 Vision 矩形自动框） |
 | **文字贴花** | 系统默认无衬线字体（粗体/常规二态；无字库选择、斜体、字距/行距/对齐控件）；填充与描边渐变都是双色线性渐变，整块文字共用一个外接框（不能每个字单独渐变）；描边是圆角连接的中心描边（填充盖住内侧，可见外描边 ≈ 设置宽度），无阴影/外发光/3D 斜角；文字替换当前贴花位图为单张纹理（改回图片点「贴图」重选）；「去黑」对文字不生效；Android 与 iOS 同公式实现，iOS 真机未验证 |
-| **光照是低频的** | 贴花跟随 32px 光照场（对 4K 是 128px 粒度），小于这个尺度的光照变化（一条细窄的窗影）不会体现在贴花上 |
+| **光照是低频的** | 贴花跟随 128px 光照场（对 4K 约 32px 粒度），能跟上软阴影/明暗过渡，但比这更细的硬边影（窗棂细线、树叶碎影）不会精确落到笔画上；128px 场仍可能带一点砖块/大色块级的低频明暗起伏（实测平均渗入 4.8/255、无锐边），不会透出砖缝锐线 |
+| **参考白是整张照片的 90 分位** | 用亮度而非色度：高饱和深色表面（红墙、深蓝瓶身）自身亮度低，贴花会被整体压暗；均匀白墙/棚拍保持原色不变；只跟亮度不做色温/彩色光跟随 |
+| **暗部有可见性下限** | `kk` 下限 0.45：深阴影里贴花最暗只压到 45% 亮度（不再继续变黑/消失），亮部封顶 1.2；极暗处会比纯乘法亮一些，是为可读性做的取舍 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
 | **检查更新是局域网临时服务** | 仅 Android debug 包：更新服务器是开发电脑上的 `test/publish_update.py` / `test/update_server.py`（端口 8765，后台运行），手机与电脑必须同一 Wi-Fi 且电脑开机、服务在跑；不走外网/应用商店，没有灰度、差分包与回滚（每次整包 ~103MB，局域网 8~9s）；覆盖安装要求同包名同 debug 签名；iOS 无此功能（iOS 仍走 CI 出未签名 ipa） |
@@ -185,7 +198,7 @@ push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
 
 ```bash
 bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校验）
-./gradlew :shared:jvmTest                 # 共享数学 22 条
+./gradlew :shared:jvmTest                 # 共享数学 29 条
 ./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```

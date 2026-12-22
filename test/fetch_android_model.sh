@@ -2,6 +2,7 @@
 # 下载 Android 端模型（都不入库；本地构建前跑一次，CI 由 android-build.yml 调同一脚本并缓存）：
 #   1) depth_anything_v2_small_wi8_afp32.tflite  深度 27.7MB  litert-community/depth-anything-v2-small  Apache-2.0
 #   2) deeplab_v3.tflite                         前景分割 2.78MB  MediaPipe image_segmenter (VOC 20 类)      Apache-2.0
+#   3) face_landmarker.task                     人脸网格 3.6MB   MediaPipe face_landmarker (478 点 3D)     Apache-2.0
 #   bash test/fetch_android_model.sh
 set -euo pipefail
 
@@ -57,3 +58,21 @@ if missing occl "$O_DEST" "$O_SHA"; then
   mv "$O_DEST.part" "$O_DEST"
 fi
 echo "ok: $O_DEST ($(wc -c < "$O_DEST") bytes)"
+
+# ------------------------------------------------------------------ 人脸网格
+F_NAME="face_landmarker.task"
+F_DEST="$ASSETS/$F_NAME"
+F_SHA="64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+if missing face "$F_DEST" "$F_SHA"; then
+  rm -f "$F_DEST.part"
+  echo "downloading face_landmarker ..."
+  curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/$F_NAME" \
+    -o "$F_DEST.part"
+  GOT="$(sha_of "$F_DEST.part")"
+  if [ "$GOT" != "$F_SHA" ]; then
+    echo "face_landmarker sha256 mismatch: got $GOT want $F_SHA" >&2; rm -f "$F_DEST.part"; exit 1
+  fi
+  mv "$F_DEST.part" "$F_DEST"
+fi
+echo "ok: $F_DEST ($(wc -c < "$F_DEST") bytes)"

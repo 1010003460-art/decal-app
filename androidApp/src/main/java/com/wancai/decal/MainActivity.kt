@@ -103,6 +103,12 @@ class MainActivity : ComponentActivity() {
     private var pendingProbeDecal: String? = null
     /** 探针：首图就绪后直接应用一张渐变填充 + 渐变描边的文字贴花（验渲染/着色/导出）。 */
     private var pendingText = false
+    /** 探针：首图就绪后设「表面融合」强度（0..1），用于 0% vs 100% 导出对比。 */
+    private var pendingShade: String? = null
+    /** 探针：把当前 LUT（cols/rows/RGBA floats）写到 files/warp_dump.bin，供与 Python 逐格对拍。 */
+    private var pendingDumpWarp = false
+    /** 探针：对指定图片跑人脸网格并落盘（files/face_landmarks.json），给离线形变原型用。 */
+    private var pendingFaceDump: String? = null
 
     private val pickPhoto = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.setPhotoFromUri(uri)
@@ -217,9 +223,12 @@ class MainActivity : ComponentActivity() {
                 pendingCorners = intent.getStringExtra("probe_corners")
                 pendingDumpDepth = intent.getBooleanExtra("probe_dump_depth", false)
                 pendingText = intent.getBooleanExtra("probe_text", false)
+                pendingShade = intent.getStringExtra("probe_shade")
+                pendingDumpWarp = intent.getBooleanExtra("probe_dump_warp", false)
                 model.setPhotoFromFile(path)
             }
             intent.getStringExtra("probe_decal")?.let { path -> pendingProbeDecal = path }
+            pendingFaceDump = intent.getStringExtra("probe_face_dump")
             // 检查更新探针：--es probe_update_url http://10.0.2.2:8765/ --ez probe_update true
             intent.getStringExtra("probe_update_url")?.let { u -> ApkUpdater.setBaseUrl(this, u) }
             if (intent.getBooleanExtra("probe_update", false)) {
@@ -268,6 +277,43 @@ class MainActivity : ComponentActivity() {
             loadingView.visibility = View.GONE
         }
 
+        pendingFaceDump?.let { path ->
+            pendingFaceDump = null
+            Thread {
+                try {
+                    val bmp = android.graphics.BitmapFactory.decodeFile(path)
+                        ?: throw IllegalArgumentException("decode failed: $path")
+                    val fm = FaceMesh(this)
+                    val faces = fm.detect(bmp)
+                    val root = org.json.JSONObject()
+                    root.put("width", bmp.width)
+                    root.put("height", bmp.height)
+                    root.put("available", fm.isAvailable)
+                    val arr = org.json.JSONArray()
+                    faces?.forEach { fc ->
+                        val fo = org.json.JSONObject()
+                        val pts = org.json.JSONArray()
+                        for (i in 0 until FaceMesh.N_LANDMARKS) {
+                            val p = org.json.JSONArray()
+                            for (k in 0 until 3) {
+                                val v = fc.pts[i * 3 + k].toDouble()
+                                p.put(Math.round(v * 1e5) / 1e5)
+                            }
+                            pts.put(p)
+                        }
+                        fo.put("pts", pts)
+                        fc.matrix?.let { m -> fo.put("matrix", org.json.JSONArray(m.toList())) }
+                        arr.put(fo)
+                    }
+                    root.put("faces", arr)
+                    java.io.File(filesDir, "face_landmarks.json")
+                        .writeText(root.toString(), Charsets.UTF_8)
+                    android.util.Log.i("Decal", "face dump ok: faces=${faces?.size ?: -1} ${bmp.width}x${bmp.height}")
+                } catch (e: Exception) {
+                    android.util.Log.w("Decal", "face dump failed", e)
+                }
+            }.start()
+        }
         controlBar.visibility = if (s.hasPhoto) View.VISIBLE else View.GONE
         emptyView.visibility = if (s.hasPhoto) View.GONE else View.VISIBLE
         if (!s.hasPhoto) return
@@ -358,6 +404,34 @@ class MainActivity : ComponentActivity() {
                 android.util.Log.i("Decal", "depth dumped ${d.width}x${d.height}")
             } catch (e: Exception) {
                 android.util.Log.w("Decal", "depth dump failed", e)
+            }
+        }
+        pendingShade?.let { raw ->
+            if (!model.busy) {
+                pendingShade = null
+                val v = raw.toDoubleOrNull()
+                if (v != null) {
+                    model.setShade(v)
+                    android.util.Log.i("Decal", "probe shade=${state.shade}")
+                }
+            }
+        }
+        if (pendingDumpWarp && !model.busy) {
+            pendingDumpWarp = false
+            val l = renderer.warpLut
+            if (l != null) try {
+                java.io.DataOutputStream(
+                    java.io.FileOutputStream(java.io.File(filesDir, "warp_dump.bin"))
+                ).use { o ->
+                    o.writeInt(l.cols)
+                    o.writeInt(l.rows)
+                    for (v in l.rgba) o.writeFloat(v)
+                }
+                android.util.Log.i(
+                    "Decal", "warp dumped ${l.cols}x${l.rows} bytes=${l.rgba.size * 4}"
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "warp dump failed", e)
             }
         }
         if (pendingAutoSave && !model.busy) {

@@ -21,6 +21,7 @@ shared/build/
 # 深度 27.7MB + DeepLab-V3 前景分割 2.78MB
 androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
 androidApp/src/main/assets/deeplab_v3.tflite
+androidApp/src/main/assets/face_landmarker.task
 androidApp/src/main/assets/*.part
 
 # Android 模拟器探针素材与截图（本地验证用）
@@ -37,6 +38,7 @@ test/*.json
 !test/bottle.png
 !test/face.png
 !test/building.png
+!test/fixtures/face_landmarks.json
 cdp_*/
 dist/
 

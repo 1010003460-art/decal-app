@@ -1,0 +1,808 @@
+package com.wancai.decal.shared
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * MediaPipe Face Landmarker 输出：478×3 交错归一化坐标
+ * （x,y ∈ [0,1] 按图像；z 与 x 同尺度，朝相机为负）。第 469..478 是虹膜点，三角拓扑不用。
+ */
+class FaceLandmarks(val pts: FloatArray)
+
+/**
+ * 人脸 3D 贴花 LUT（A 方案），行主序 RGBA 交错：
+ *   R = u′ 横向弧长坐标    G = v′ 纵向弧长坐标
+ *   B = 朝向剔除 occ       A = 唇下接触阴影强度（已 ×contactStr，0=无）
+ * 与 test/face_warp3d.py 的数学同源；与深度 B 路径的 2D LUT 同通道语义（B=1, A=0）。
+ */
+class SurfaceLut(
+    val cols: Int,
+    val rows: Int,
+    val rgba: FloatArray,
+    /** 三角网格落在贴花框内的采样点比例（0..1） */
+    val coverage: Double,
+) {
+    /** 覆盖率够不够当主来源（不足则上层回退深度 B）。 */
+    val usable: Boolean get() = coverage >= FaceSurface.minCoverage
+
+    fun u(r: Int, c: Int): Float = rgba[(r * cols + c) * 4]
+    fun v(r: Int, c: Int): Float = rgba[(r * cols + c) * 4 + 1]
+    fun occ(r: Int, c: Int): Float = rgba[(r * cols + c) * 4 + 2]
+    fun contact(r: Int, c: Int): Float = rgba[(r * cols + c) * 4 + 3]
+}
+
+/**
+ * 真 3D 人脸曲面贴花（「披挂式」）：
+ *   MediaPipe 478 点 → 相机空间（假设焦距 camF×图宽、相机距 camZ0×图宽）
+ *   → 898 个三角在贴花网格上光栅化（深度 / 法线 / 相机空间位置）
+ *   → 脸轮廓内：3D 曲面；脸轮廓两侧与上方：裁掉（occ=0）
+ *   → 下颌线以下：接深度图（前景门控 + 逐列接缝锚定 + 斜率对齐），贴纸自然垂到脖子
+ *   → 双向前景 z 平滑（σ≈11% 脸高）去掉唇/鼻的三角尖刺，再积 3D 弧长（u′ 沿列、v′ 沿行）
+ *   → 朝向剔除 + 唇下/下颌接触阴影
+ *
+ * 与旧 A 方案（外轮廓按最近列延拓、整块平铺）的区别：轮廓外不再假装是脸面，
+ * 贴纸被脸挡住的地方就消失；下颌以下由深度模型续上，形成「从脸上垂下来」的观感。
+ */
+object FaceSurface {
+
+    const val nLandmarks = 478
+
+    /** 自适应网格：目标 ~2px/格，总格数封顶（框大时放大格距，拖框重算要快）。 */
+    const val targetCellPx = 2.0
+    const val maxPoints = 24000
+    const val minCols = 17
+    const val maxCols = 257
+    const val minRows = 9
+    const val maxRows = 257
+
+    /** 相机假设：焦距 = camF × 图宽，相机距 = camZ0 × 图宽（宽度归一化单位）。 */
+    const val camF = 0.85
+    const val camZ0 = 1.0
+
+    /** 3D 弧长斜率上限（同原型 SLOPE_MAX）。 */
+    const val slopeMax = 2.0
+    /** 法线朝向剔除：facing < facingEps 完全透明。 */
+    const val facingEps = 0.05
+
+    /**
+     * z 平滑（图像 px）：σ = clamp(sigmaK × 脸高, sigmaMinPx, sigmaMaxPx)。
+     * MediaPipe z 在唇/鼻/眼窝处逐三角起伏剧烈，直接积分弧长会让相邻行的横向比例差很多 →
+     * 字形笔画被上下行错开成锯齿。贴纸本身也不会逐颗跟小于 σ 的凹凸（像布/胶带跨过）。
+     */
+    const val sigmaK = 0.11
+    const val sigmaMinPx = 8.0
+    const val sigmaMaxPx = 48.0
+
+    /** 唇下接触阴影：带宽 = contactK × 下唇厚度；强度 = contactStr。 */
+    const val contactK = 0.7
+    const val contactStr = 0.7
+    const val contactMaxPx = 30.0
+
+    /** 下颌接触阴影（下颌线向下）：带宽 = clamp(jawK × 脸高, jawMin, jawMax) px。 */
+    const val jawK = 0.10
+    const val jawStr = 0.65
+    const val jawBandMinPx = 6.0
+    const val jawBandMaxPx = 40.0
+
+    /**
+     * 下颌以下深度续接：z 斜率 = depthScale × (脸网格 z 对深度回归斜率)。
+     * 单目深度只是相对尺度，直接用回归斜率会把脖子拉得过弯；0.5 与脸网格 Z 尺度折中。
+     */
+    const val depthScale = 0.5
+    /** 前景门控：深度 < fgLo×脸中位 = 背景（裁掉）；> fgHi× = 前景。 */
+    const val depthFgLo = 0.35
+    const val depthFgHi = 0.55
+
+    /** 可用为人脸来源的最低覆盖率。 */
+    const val minCoverage = 0.25
+
+    /** 下唇外缘（61→…→291）与内缘（78→…→308），用于估计唇厚 = 凸出量。 */
+    val outerLower = intArrayOf(61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291)
+    val innerLower = intArrayOf(78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308)
+
+    /** canonical_face_model.obj 的 898 个三角（MediaPipe FACEMESH_TESSELATION，只用前 468 点）。 */
+    val triangles: IntArray = intArrayOf(
+        173, 155, 133, 246, 33, 7, 382, 398, 362, 263, 466, 249, 308, 415, 324, 78, 95, 191,
+        356, 389, 264, 127, 34, 162, 368, 264, 389, 139, 162, 34, 267, 0, 302, 37, 72, 0,
+        11, 302, 0, 11, 0, 72, 349, 451, 350, 120, 121, 231, 452, 350, 451, 232, 231, 121,
+        267, 302, 269, 37, 39, 72, 303, 269, 302, 73, 72, 39, 357, 343, 350, 128, 121, 114,
+        277, 350, 343, 47, 114, 121, 350, 452, 357, 121, 128, 232, 453, 357, 452, 233, 232, 128,
+        299, 333, 297, 69, 67, 104, 332, 297, 333, 103, 104, 67, 175, 152, 396, 175, 171, 152,
+        377, 396, 152, 148, 152, 171, 381, 384, 382, 154, 155, 157, 398, 382, 384, 173, 157, 155,
+        280, 347, 330, 50, 101, 118, 348, 330, 347, 119, 118, 101, 269, 303, 270, 39, 40, 73,
+        304, 270, 303, 74, 73, 40, 9, 336, 151, 9, 151, 107, 337, 151, 336, 108, 107, 151,
+        344, 278, 360, 115, 131, 48, 279, 360, 278, 49, 48, 131, 262, 431, 418, 32, 194, 211,
+        424, 418, 431, 204, 211, 194, 304, 408, 270, 74, 40, 184, 409, 270, 408, 185, 184, 40,
+        272, 310, 407, 42, 183, 80, 415, 407, 310, 191, 80, 183, 322, 270, 410, 92, 186, 40,
+        409, 410, 270, 185, 40, 186, 347, 449, 348, 118, 119, 229, 450, 348, 449, 230, 229, 119,
+        434, 432, 430, 214, 210, 212, 422, 430, 432, 202, 212, 210, 313, 314, 18, 83, 18, 84,
+        17, 18, 314, 17, 84, 18, 307, 375, 306, 77, 76, 146, 291, 306, 375, 61, 146, 76,
+        259, 387, 260, 29, 30, 160, 388, 260, 387, 161, 160, 30, 286, 414, 384, 56, 157, 190,
+        398, 384, 414, 173, 190, 157, 418, 424, 406, 194, 182, 204, 335, 406, 424, 106, 204, 182,
+        367, 416, 364, 138, 135, 192, 434, 364, 416, 214, 192, 135, 391, 423, 327, 165, 98, 203,
+        358, 327, 423, 129, 203, 98, 298, 301, 284, 68, 54, 71, 251, 284, 301, 21, 71, 54,
+        4, 275, 5, 4, 5, 45, 281, 5, 275, 51, 45, 5, 254, 373, 253, 24, 23, 144,
+        374, 253, 373, 145, 144, 23, 320, 321, 307, 90, 77, 91, 375, 307, 321, 146, 91, 77,
+        280, 425, 411, 50, 187, 205, 427, 411, 425, 207, 205, 187, 421, 313, 200, 201, 200, 83,
+        18, 200, 313, 18, 83, 200, 335, 321, 406, 106, 182, 91, 405, 406, 321, 181, 91, 182,
+        405, 321, 404, 181, 180, 91, 320, 404, 321, 90, 91, 180, 17, 314, 16, 17, 16, 84,
+        315, 16, 314, 85, 84, 16, 425, 266, 426, 205, 206, 36, 423, 426, 266, 203, 36, 206,
+        369, 396, 400, 140, 176, 171, 377, 400, 396, 148, 171, 176, 391, 269, 322, 165, 92, 39,
+        270, 322, 269, 40, 39, 92, 417, 465, 413, 193, 189, 245, 464, 413, 465, 244, 245, 189,
+        257, 258, 386, 27, 159, 28, 385, 386, 258, 158, 28, 159, 260, 388, 467, 30, 247, 161,
+        466, 467, 388, 246, 161, 247, 248, 456, 419, 3, 196, 236, 399, 419, 456, 174, 236, 196,
+        333, 298, 332, 104, 103, 68, 284, 332, 298, 54, 68, 103, 285, 8, 417, 55, 193, 8,
+        168, 417, 8, 168, 8, 193, 340, 261, 346, 111, 117, 31, 448, 346, 261, 228, 31, 117,
+        285, 417, 441, 55, 221, 193, 413, 441, 417, 189, 193, 221, 327, 460, 326, 98, 97, 240,
+        328, 326, 460, 99, 240, 97, 277, 355, 329, 47, 100, 126, 371, 329, 355, 142, 126, 100,
+        309, 392, 438, 79, 218, 166, 439, 438, 392, 219, 166, 218, 381, 382, 256, 154, 26, 155,
+        341, 256, 382, 112, 155, 26, 360, 279, 420, 131, 198, 49, 429, 420, 279, 209, 49, 198,
+        365, 364, 379, 136, 150, 135, 394, 379, 364, 169, 135, 150, 355, 277, 437, 126, 217, 47,
+        343, 437, 277, 114, 47, 217, 443, 444, 282, 223, 52, 224, 283, 282, 444, 53, 224, 52,
+        281, 275, 363, 51, 134, 45, 440, 363, 275, 220, 45, 134, 431, 262, 395, 211, 170, 32,
+        369, 395, 262, 140, 32, 170, 337, 299, 338, 108, 109, 69, 297, 338, 299, 67, 69, 109,
+        335, 273, 321, 106, 91, 43, 375, 321, 273, 146, 43, 91, 348, 450, 349, 119, 120, 230,
+        451, 349, 450, 231, 230, 120, 467, 359, 342, 247, 113, 130, 446, 342, 359, 226, 130, 113,
+        282, 283, 334, 52, 105, 53, 293, 334, 283, 63, 53, 105, 250, 458, 462, 20, 242, 238,
+        461, 462, 458, 241, 238, 242, 276, 353, 300, 46, 70, 124, 383, 300, 353, 156, 124, 70,
+        325, 292, 324, 96, 95, 62, 308, 324, 292, 78, 62, 95, 283, 276, 293, 53, 63, 46,
+        300, 293, 276, 70, 46, 63, 447, 264, 345, 227, 116, 34, 372, 345, 264, 143, 34, 116,
+        352, 345, 346, 123, 117, 116, 340, 346, 345, 111, 116, 117, 1, 19, 274, 1, 44, 19,
+        354, 274, 19, 125, 19, 44, 248, 281, 456, 3, 236, 51, 363, 456, 281, 134, 51, 236,
+        425, 426, 427, 205, 207, 206, 436, 427, 426, 216, 206, 207, 380, 381, 252, 153, 22, 154,
+        256, 252, 381, 26, 154, 22, 391, 393, 269, 165, 39, 167, 267, 269, 393, 37, 167, 39,
+        199, 428, 200, 199, 200, 208, 421, 200, 428, 201, 208, 200, 330, 329, 266, 101, 36, 100,
+        371, 266, 329, 142, 100, 36, 422, 432, 273, 202, 43, 212, 287, 273, 432, 57, 212, 43,
+        290, 250, 328, 60, 99, 20, 462, 328, 250, 242, 20, 99, 258, 286, 385, 28, 158, 56,
+        384, 385, 286, 157, 56, 158, 342, 446, 353, 113, 124, 226, 265, 353, 446, 35, 226, 124,
+        257, 386, 259, 27, 29, 159, 387, 259, 386, 160, 159, 29, 430, 422, 431, 210, 211, 202,
+        424, 431, 422, 204, 202, 211, 445, 342, 276, 225, 46, 113, 353, 276, 342, 124, 113, 46,
+        424, 422, 335, 204, 106, 202, 273, 335, 422, 43, 202, 106, 306, 292, 307, 76, 77, 62,
+        325, 307, 292, 96, 62, 77, 366, 447, 352, 137, 123, 227, 345, 352, 447, 116, 227, 123,
+        302, 268, 303, 72, 73, 38, 271, 303, 268, 41, 38, 73, 371, 358, 266, 142, 36, 129,
+        423, 266, 358, 203, 129, 36, 327, 294, 460, 98, 240, 64, 455, 460, 294, 235, 64, 240,
+        294, 331, 278, 64, 48, 102, 279, 278, 331, 49, 102, 48, 303, 271, 304, 73, 74, 41,
+        272, 304, 271, 42, 41, 74, 427, 436, 434, 207, 214, 216, 432, 434, 436, 212, 216, 214,
+        304, 272, 408, 74, 184, 42, 407, 408, 272, 183, 42, 184, 394, 430, 395, 169, 170, 210,
+        431, 395, 430, 211, 210, 170, 395, 369, 378, 170, 149, 140, 400, 378, 369, 176, 140, 149,
+        296, 334, 299, 66, 69, 105, 333, 299, 334, 104, 105, 69, 417, 168, 351, 193, 122, 168,
+        6, 351, 168, 6, 168, 122, 280, 411, 352, 50, 123, 187, 376, 352, 411, 147, 187, 123,
+        319, 320, 325, 89, 96, 90, 307, 325, 320, 77, 90, 96, 285, 295, 336, 55, 107, 65,
+        296, 336, 295, 66, 65, 107, 404, 320, 403, 180, 179, 90, 319, 403, 320, 89, 90, 179,
+        330, 348, 329, 101, 100, 119, 349, 329, 348, 120, 119, 100, 334, 293, 333, 105, 104, 63,
+        298, 333, 293, 68, 63, 104, 323, 454, 366, 93, 137, 234, 447, 366, 454, 227, 234, 137,
+        16, 315, 15, 16, 15, 85, 316, 15, 315, 86, 85, 15, 429, 279, 358, 209, 129, 49,
+        331, 358, 279, 102, 49, 129, 15, 316, 14, 15, 14, 86, 317, 14, 316, 87, 86, 14,
+        8, 285, 9, 8, 9, 55, 336, 9, 285, 107, 55, 9, 329, 349, 277, 100, 47, 120,
+        350, 277, 349, 121, 120, 47, 252, 253, 380, 22, 153, 23, 374, 380, 253, 145, 23, 153,
+        402, 403, 318, 178, 88, 179, 319, 318, 403, 89, 179, 88, 351, 6, 419, 122, 196, 6,
+        197, 419, 6, 197, 6, 196, 324, 318, 325, 95, 96, 88, 319, 325, 318, 89, 88, 96,
+        397, 367, 365, 172, 136, 138, 364, 365, 367, 135, 138, 136, 288, 435, 397, 58, 172, 215,
+        367, 397, 435, 138, 215, 172, 438, 439, 344, 218, 115, 219, 278, 344, 439, 48, 219, 115,
+        271, 311, 272, 41, 42, 81, 310, 272, 311, 80, 81, 42, 5, 281, 195, 5, 195, 51,
+        248, 195, 281, 3, 51, 195, 273, 287, 375, 43, 146, 57, 291, 375, 287, 61, 57, 146,
+        396, 428, 175, 171, 175, 208, 199, 175, 428, 199, 208, 175, 268, 312, 271, 38, 41, 82,
+        311, 271, 312, 81, 82, 41, 444, 445, 283, 224, 53, 225, 276, 283, 445, 46, 225, 53,
+        254, 339, 373, 24, 144, 110, 390, 373, 339, 163, 110, 144, 295, 282, 296, 65, 66, 52,
+        334, 296, 282, 105, 52, 66, 346, 448, 347, 117, 118, 228, 449, 347, 448, 229, 228, 118,
+        454, 356, 447, 234, 227, 127, 264, 447, 356, 34, 127, 227, 336, 296, 337, 107, 108, 66,
+        299, 337, 296, 69, 66, 108, 151, 337, 10, 151, 10, 108, 338, 10, 337, 109, 108, 10,
+        278, 439, 294, 48, 64, 219, 455, 294, 439, 235, 219, 64, 407, 415, 292, 183, 62, 191,
+        308, 292, 415, 78, 191, 62, 358, 371, 429, 129, 209, 142, 355, 429, 371, 126, 142, 209,
+        345, 372, 340, 116, 111, 143, 265, 340, 372, 35, 143, 111, 388, 390, 466, 161, 246, 163,
+        249, 466, 390, 7, 163, 246, 352, 346, 280, 123, 50, 117, 347, 280, 346, 118, 117, 50,
+        295, 442, 282, 65, 52, 222, 443, 282, 442, 223, 222, 52, 19, 94, 354, 19, 125, 94,
+        370, 354, 94, 141, 94, 125, 295, 285, 442, 65, 222, 55, 441, 442, 285, 221, 55, 222,
+        419, 197, 248, 196, 3, 197, 195, 248, 197, 195, 197, 3, 359, 263, 255, 130, 25, 33,
+        249, 255, 263, 7, 33, 25, 275, 274, 440, 45, 220, 44, 457, 440, 274, 237, 44, 220,
+        300, 383, 301, 70, 71, 156, 368, 301, 383, 139, 156, 71, 417, 351, 465, 193, 245, 122,
+        412, 465, 351, 188, 122, 245, 466, 263, 467, 246, 247, 33, 359, 467, 263, 130, 33, 247,
+        389, 251, 368, 162, 139, 21, 301, 368, 251, 71, 21, 139, 374, 386, 380, 145, 153, 159,
+        385, 380, 386, 158, 159, 153, 379, 394, 378, 150, 149, 169, 395, 378, 394, 170, 169, 149,
+        351, 419, 412, 122, 188, 196, 399, 412, 419, 174, 196, 188, 426, 322, 436, 206, 216, 92,
+        410, 436, 322, 186, 92, 216, 387, 373, 388, 160, 161, 144, 390, 388, 373, 163, 144, 161,
+        393, 326, 164, 167, 164, 97, 2, 164, 326, 2, 97, 164, 354, 370, 461, 125, 241, 141,
+        462, 461, 370, 242, 141, 241, 0, 267, 164, 0, 164, 37, 393, 164, 267, 167, 37, 164,
+        11, 12, 302, 11, 72, 12, 268, 302, 12, 38, 12, 72, 386, 374, 387, 159, 160, 145,
+        373, 387, 374, 144, 145, 160, 12, 13, 268, 12, 38, 13, 312, 268, 13, 82, 13, 38,
+        293, 300, 298, 63, 68, 70, 301, 298, 300, 71, 70, 68, 340, 265, 261, 111, 31, 35,
+        446, 261, 265, 226, 35, 31, 380, 385, 381, 153, 154, 158, 384, 381, 385, 157, 158, 154,
+        280, 330, 425, 50, 205, 101, 266, 425, 330, 36, 101, 205, 423, 391, 426, 203, 206, 165,
+        322, 426, 391, 92, 165, 206, 429, 355, 420, 209, 198, 126, 437, 420, 355, 217, 126, 198,
+        391, 327, 393, 165, 167, 98, 326, 393, 327, 97, 98, 167, 457, 438, 440, 237, 220, 218,
+        344, 440, 438, 115, 218, 220, 382, 362, 341, 155, 112, 133, 463, 341, 362, 243, 133, 112,
+        457, 461, 459, 237, 239, 241, 458, 459, 461, 238, 241, 239, 434, 430, 364, 214, 135, 210,
+        394, 364, 430, 169, 210, 135, 414, 463, 398, 190, 173, 243, 362, 398, 463, 133, 243, 173,
+        262, 428, 369, 32, 140, 208, 396, 369, 428, 171, 208, 140, 457, 274, 461, 237, 241, 44,
+        354, 461, 274, 125, 44, 241, 316, 403, 317, 86, 87, 179, 402, 317, 403, 178, 179, 87,
+        315, 404, 316, 85, 86, 180, 403, 316, 404, 179, 180, 86, 314, 405, 315, 84, 85, 181,
+        404, 315, 405, 180, 181, 85, 313, 406, 314, 83, 84, 182, 405, 314, 406, 181, 182, 84,
+        418, 406, 421, 194, 201, 182, 313, 421, 406, 83, 182, 201, 366, 401, 323, 137, 93, 177,
+        361, 323, 401, 132, 177, 93, 408, 407, 306, 184, 76, 183, 292, 306, 407, 62, 183, 76,
+        408, 306, 409, 184, 185, 76, 291, 409, 306, 61, 76, 185, 410, 409, 287, 186, 57, 185,
+        291, 287, 409, 61, 185, 57, 436, 410, 432, 216, 212, 186, 287, 432, 410, 57, 186, 212,
+        434, 416, 427, 214, 207, 192, 411, 427, 416, 187, 192, 207, 264, 368, 372, 34, 143, 139,
+        383, 372, 368, 156, 139, 143, 457, 459, 438, 237, 218, 239, 309, 438, 459, 79, 239, 218,
+        352, 376, 366, 123, 137, 147, 401, 366, 376, 177, 147, 137, 4, 1, 275, 4, 45, 1,
+        274, 275, 1, 44, 1, 45, 428, 262, 421, 208, 201, 32, 418, 421, 262, 194, 32, 201,
+        327, 358, 294, 98, 64, 129, 331, 294, 358, 102, 129, 64, 367, 435, 416, 138, 192, 215,
+        433, 416, 435, 213, 215, 192, 455, 439, 289, 235, 59, 219, 392, 289, 439, 166, 219, 59,
+        328, 462, 326, 99, 97, 242, 370, 326, 462, 141, 242, 97, 326, 370, 2, 97, 2, 141,
+        94, 2, 370, 94, 141, 2, 460, 455, 305, 240, 75, 235, 289, 305, 455, 59, 235, 75,
+        448, 339, 449, 228, 229, 110, 254, 449, 339, 24, 110, 229, 261, 446, 255, 31, 25, 226,
+        359, 255, 446, 130, 226, 25, 449, 254, 450, 229, 230, 24, 253, 450, 254, 23, 24, 230,
+        450, 253, 451, 230, 231, 23, 252, 451, 253, 22, 23, 231, 451, 252, 452, 231, 232, 22,
+        256, 452, 252, 26, 22, 232, 256, 341, 452, 26, 232, 112, 453, 452, 341, 233, 112, 232,
+        413, 464, 414, 189, 190, 244, 463, 414, 464, 243, 244, 190, 441, 413, 286, 221, 56, 189,
+        414, 286, 413, 190, 189, 56, 441, 286, 442, 221, 222, 56, 258, 442, 286, 28, 56, 222,
+        442, 258, 443, 222, 223, 28, 257, 443, 258, 27, 28, 223, 444, 443, 259, 224, 29, 223,
+        257, 259, 443, 27, 223, 29, 259, 260, 444, 29, 224, 30, 445, 444, 260, 225, 30, 224,
+        260, 467, 445, 30, 225, 247, 342, 445, 467, 113, 247, 225, 250, 309, 458, 20, 238, 79,
+        459, 458, 309, 239, 79, 238, 290, 305, 392, 60, 166, 75, 289, 392, 305, 59, 75, 166,
+        460, 305, 328, 240, 99, 75, 290, 328, 305, 60, 75, 99, 376, 433, 401, 147, 177, 213,
+        435, 401, 433, 215, 213, 177, 250, 290, 309, 20, 79, 60, 392, 309, 290, 166, 60, 79,
+        411, 416, 376, 187, 147, 192, 433, 376, 416, 213, 192, 147, 341, 463, 453, 112, 233, 243,
+        464, 453, 463, 244, 243, 233, 453, 464, 357, 233, 128, 244, 465, 357, 464, 245, 244, 128,
+        412, 343, 465, 188, 245, 114, 357, 465, 343, 128, 114, 245, 437, 343, 399, 217, 174, 114,
+        412, 399, 343, 188, 114, 174, 363, 440, 360, 134, 131, 220, 344, 360, 440, 115, 220, 131,
+        456, 420, 399, 236, 174, 198, 437, 399, 420, 217, 198, 174, 456, 363, 420, 236, 198, 134,
+        360, 420, 363, 131, 134, 198, 361, 401, 288, 132, 58, 177, 435, 288, 401, 215, 177, 58,
+        353, 265, 383, 124, 156, 35, 372, 383, 265, 143, 35, 156, 255, 249, 339, 25, 110, 7,
+        390, 339, 249, 163, 7, 110, 261, 255, 448, 31, 228, 25, 339, 448, 255, 110, 25, 228,
+        14, 317, 13, 14, 13, 87, 312, 13, 317, 82, 87, 13, 317, 402, 312, 87, 82, 178,
+        311, 312, 402, 81, 178, 82, 402, 318, 311, 178, 81, 88, 310, 311, 318, 80, 88, 81,
+        318, 324, 310, 88, 80, 95, 415, 310, 324, 191, 95, 80,
+    )
+
+    /**
+     * 生成贴花框的 3D 曲面 LUT。
+     * 网格语义与 Warp.lut 一致：贴花局部坐标 (center + R·e) 经 hMat → 图像像素。
+     * depth 非空时下颌以下接深度图（前景门控 + 逐列接缝锚定）；为空时下颌以下沿用脸面 z 平着垂下。
+     * 多张脸时先检出的脸覆盖优先（已覆盖的格不会被后一张改写）。
+     * 框外/无人脸/输入非法返回 null。
+     */
+    fun lut(
+        faces: List<FaceLandmarks>,
+        hMat: Mat3,
+        center: Pt,
+        halfW: Double,
+        halfH: Double,
+        rot: Double,
+        imgW: Double,
+        imgH: Double,
+        depth: DepthData? = null,
+    ): SurfaceLut? {
+        if (faces.isEmpty() || imgW <= 0 || imgH <= 0 || halfW <= 1e-6 || halfH <= 1e-6) return null
+        val rad = rot * PI / 180.0
+        val ca = cos(rad)
+        val sa = sin(rad)
+
+        // 0) 贴花框的图像像素尺寸 → 自适应网格
+        fun corner(ex: Double, ey: Double): Pt? =
+            hMat.map(center.x + ca * ex - sa * ey, center.y + sa * ex + ca * ey)
+        val p00 = corner(-halfW, -halfH) ?: return null
+        val p10 = corner(halfW, -halfH) ?: return null
+        val p01 = corner(-halfW, halfH) ?: return null
+        val p11 = corner(halfW, halfH) ?: return null
+        fun dist(a: Pt, b: Pt): Double = hypot(a.x - b.x, a.y - b.y)
+        val wPx = (dist(p00, p10) + dist(p01, p11)) * 0.5
+        val hPx = (dist(p00, p01) + dist(p10, p11)) * 0.5
+        if (wPx <= 1e-6 || hPx <= 1e-6) return null
+        val dims = gridDims(wPx, hPx)
+        val cols = dims[0]
+        val rows = dims[1]
+        val n = rows * cols
+
+        // 1) 网格点 → 图像像素
+        val gx = DoubleArray(n)
+        val gy = DoubleArray(n)
+        for (r in 0 until rows) {
+            val ey = (2.0 * r / (rows - 1) - 1.0) * halfH
+            for (c in 0 until cols) {
+                val ex = (2.0 * c / (cols - 1) - 1.0) * halfW
+                val p = hMat.map(center.x + ca * ex - sa * ey, center.y + sa * ex + ca * ey) ?: return null
+                gx[r * cols + c] = p.x
+                gy[r * cols + c] = p.y
+            }
+        }
+
+        // 2) 网格点光栅化：z（相机空间，宽度归一化）、法线（未归一化）、相机空间点。
+        //    图像空间分桶：每个三角只查它 bbox 覆盖的桶（24k 格 × 898 三角不能盲扫）。
+        val z = DoubleArray(n) { Double.NaN }
+        val nrm = DoubleArray(n * 3)
+        val pos = DoubleArray(n * 3)
+        var coveredCount = 0
+        val bucketPx = max(16.0, sqrt(imgW * imgH / 8192.0))
+        val bw = max(1, (imgW / bucketPx).toInt() + 1)
+        val bh = max(1, (imgH / bucketPx).toInt() + 1)
+        val nb = bw * bh
+        val counts = IntArray(nb)
+        val bIdx = IntArray(n)
+        for (k in 0 until n) {
+            val bx = clampInt((gx[k] / bucketPx).toInt(), 0, bw - 1)
+            val by = clampInt((gy[k] / bucketPx).toInt(), 0, bh - 1)
+            val b = by * bw + bx
+            bIdx[k] = b
+            counts[b]++
+        }
+        val start = IntArray(nb + 1)
+        for (i in 0 until nb) start[i + 1] = start[i] + counts[i]
+        val cursor = start.copyOf()
+        val order = IntArray(n)
+        for (k in 0 until n) {
+            val b = bIdx[k]
+            order[cursor[b]++] = k
+        }
+        val triCount = triangles.size / 3
+        for (face in faces) {
+            if (face.pts.size < nLandmarks * 3) continue
+            val P = cameraspace(face.pts, imgW, imgH)
+            val vn = vertexNormals(P)
+            val sx = DoubleArray(nLandmarks) { face.pts[it * 3].toDouble() * imgW }
+            val sy = DoubleArray(nLandmarks) { face.pts[it * 3 + 1].toDouble() * imgH }
+            for (t in 0 until triCount) {
+                val i0 = triangles[t * 3]
+                val i1 = triangles[t * 3 + 1]
+                val i2 = triangles[t * 3 + 2]
+                val ax = sx[i0]; val ay = sy[i0]
+                val bx = sx[i1]; val by = sy[i1]
+                val cx = sx[i2]; val cy = sy[i2]
+                val den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+                if (abs(den) < 1e-9) continue
+                val xMin = min(ax, min(bx, cx)); val xMax = max(ax, max(bx, cx))
+                val yMin = min(ay, min(by, cy)); val yMax = max(ay, max(by, cy))
+                val bx0 = clampInt((xMin / bucketPx).toInt(), 0, bw - 1)
+                val bx1 = clampInt((xMax / bucketPx).toInt(), 0, bw - 1)
+                val by0 = clampInt((yMin / bucketPx).toInt(), 0, bh - 1)
+                val by1 = clampInt((yMax / bucketPx).toInt(), 0, bh - 1)
+                for (bb in by0..by1) for (ab in bx0..bx1) {
+                    val b = bb * bw + ab
+                    for (ii in start[b] until start[b + 1]) {
+                        val k = order[ii]
+                        if (!z[k].isNaN()) continue
+                        val qx = gx[k]; val qy = gy[k]
+                        if (qx < xMin || qx > xMax || qy < yMin || qy > yMax) continue
+                        val w0 = ((by - cy) * (qx - cx) + (cx - bx) * (qy - cy)) / den
+                        val w1 = ((cy - ay) * (qx - cx) + (ax - cx) * (qy - cy)) / den
+                        val w2 = 1.0 - w0 - w1
+                        if (w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6) continue
+                        z[k] = w0 * P[i0 * 3 + 2] + w1 * P[i1 * 3 + 2] + w2 * P[i2 * 3 + 2]
+                        nrm[k * 3] = w0 * vn[i0 * 3] + w1 * vn[i1 * 3] + w2 * vn[i2 * 3]
+                        nrm[k * 3 + 1] = w0 * vn[i0 * 3 + 1] + w1 * vn[i1 * 3 + 1] + w2 * vn[i2 * 3 + 1]
+                        nrm[k * 3 + 2] = w0 * vn[i0 * 3 + 2] + w1 * vn[i1 * 3 + 2] + w2 * vn[i2 * 3 + 2]
+                        pos[k * 3] = w0 * P[i0 * 3] + w1 * P[i1 * 3] + w2 * P[i2 * 3]
+                        pos[k * 3 + 1] = w0 * P[i0 * 3 + 1] + w1 * P[i1 * 3 + 1] + w2 * P[i2 * 3 + 1]
+                        pos[k * 3 + 2] = w0 * P[i0 * 3 + 2] + w1 * P[i1 * 3 + 2] + w2 * P[i2 * 3 + 2]
+                        coveredCount++
+                    }
+                }
+            }
+        }
+        val coverage = coveredCount.toDouble() / n
+        if (coveredCount == 0) return null
+
+        // 3) 脸轮廓 / 下颌线：按列取最下面一个覆盖格；只有脸列范围内才垂到下颌以下
+        val face = BooleanArray(n) { !z[it].isNaN() }
+        val jawRow = IntArray(cols) { -1 }
+        var cMin = cols
+        var cMax = -1
+        for (c in 0 until cols) {
+            var last = -1
+            for (r in 0 until rows) if (face[r * cols + c]) last = r
+            jawRow[c] = last
+            if (last >= 0) {
+                if (c < cMin) cMin = c
+                if (c > cMax) cMax = c
+            }
+        }
+        val below = BooleanArray(n)
+        for (c in cMin..cMax) {
+            val jr = jawRow[c]
+            if (jr < 0) continue
+            for (r in jr + 1 until rows) below[r * cols + c] = true
+        }
+
+        // 脸高（图像 px）：用第一张有效脸的 y 跨度；σ 与下颌阴影带宽按它定
+        var faceHpx = 0.0
+        val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
+        if (f0 != null) {
+            var yMin = Double.MAX_VALUE
+            var yMax = -Double.MAX_VALUE
+            for (i in 0 until nLandmarks) {
+                val y = f0.pts[i * 3 + 1] * imgH
+                if (y < yMin) yMin = y
+                if (y > yMax) yMax = y
+            }
+            faceHpx = yMax - yMin
+        }
+        if (faceHpx <= 1e-6) faceHpx = hPx
+
+        // 4) 下颌以下接深度图：前景门控 + 逐列接缝锚定 + 斜率回归（px/深度单位 × depthScale）
+        val fg = DoubleArray(n) { 1.0 }
+        val zface = fillNearest(z, cols, rows)   // camera Z；NaN 按列延拓
+        for (k in 0 until n) zface[k] *= imgW   // 高度换成像素单位
+        val zall = zface.copyOf()
+        if (depth != null && depth.width > 1 && depth.height > 1 &&
+            depth.values.size >= depth.width * depth.height
+        ) {
+            val dgrid = DoubleArray(n)
+            val sxD = depth.width.toDouble() / imgW
+            val syD = depth.height.toDouble() / imgH
+            for (k in 0 until n) {
+                dgrid[k] = Warp.sample(depth, (gx[k] * sxD).toFloat(), (gy[k] * syD).toFloat())
+            }
+            val faceDepth = DoubleArray(coveredCount)
+            var fc = 0
+            for (k in 0 until n) if (face[k]) faceDepth[fc++] = dgrid[k]
+            faceDepth.sort()
+            val med = faceDepth[faceDepth.size / 2]
+            if (med > 1e-6) {
+                for (k in 0 until n) {
+                    fg[k] = clamp((dgrid[k] - depthFgLo * med) / ((depthFgHi - depthFgLo) * med), 0.0, 1.0)
+                }
+            }
+            var dm = 0.0
+            var zm = 0.0
+            for (k in 0 until n) if (face[k]) { dm += dgrid[k]; zm += zface[k] }
+            dm /= coveredCount
+            zm /= coveredCount
+            var cov = 0.0
+            var varD = 0.0
+            for (k in 0 until n) if (face[k]) {
+                val dd = dgrid[k] - dm
+                cov += dd * (zface[k] - zm)
+                varD += dd * dd
+            }
+            val b = if (varD > 1e-9) cov / varD * depthScale else 0.0
+            for (c in cMin..cMax) {
+                val jr = jawRow[c]
+                if (jr < 0) continue
+                val kj = jr * cols + c
+                val zs = zface[kj]
+                val ds = dgrid[kj]
+                for (r in jr + 1 until rows) {
+                    val k = r * cols + c
+                    if (below[k] && fg[k] > 0.01) zall[k] = zs + b * (dgrid[k] - ds)
+                }
+            }
+        }
+
+        // 5) 有效区 = 脸 ∪ 下颌前景；其余（两侧 / 上方 / 背景）裁掉
+        val valid = BooleanArray(n) { face[it] || (below[it] && fg[it] > 0.01) }
+        val zIn = DoubleArray(n) { if (valid[it]) zall[it] else Double.NaN }
+        val zfill = fillNearest(zIn, cols, rows)
+
+        // 6) 前景 z 平滑（σ 按图像 px 换算成格）：去掉唇/鼻/眼窝的三角尖刺
+        val sigmaPx = clamp(sigmaK * faceHpx, sigmaMinPx, sigmaMaxPx)
+        val sigX = sigmaPx / max(wPx / (cols - 1), 1e-6)
+        val sigY = sigmaPx / max(hPx / (rows - 1), 1e-6)
+        val zs = blur2d(zfill, cols, rows, sigY, sigX)
+
+        // 7) 双向 3D 弧长（斜率 = dz_px / 网格像素距离），逐行 / 逐列归一化
+        val stepC = DoubleArray(n)
+        val stepR = DoubleArray(n)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val k = r * cols + c
+                val cl = if (c > 0) c - 1 else c
+                val ch = if (c < cols - 1) c + 1 else c
+                val dcPx = hypot(gx[r * cols + ch] - gx[r * cols + cl], gy[r * cols + ch] - gy[r * cols + cl]) /
+                    max(ch - cl, 1)
+                val sc = clamp((zs[r * cols + ch] - zs[r * cols + cl]) / max(dcPx, 1e-9), -slopeMax, slopeMax)
+                stepC[k] = sqrt(1.0 + sc * sc)
+
+                val rl = if (r > 0) r - 1 else r
+                val rh = if (r < rows - 1) r + 1 else r
+                val drPx = hypot(gx[rh * cols + c] - gx[rl * cols + c], gy[rh * cols + c] - gy[rl * cols + c]) /
+                    max(rh - rl, 1)
+                val sr = clamp((zs[rh * cols + c] - zs[rl * cols + c]) / max(drPx, 1e-9), -slopeMax, slopeMax)
+                stepR[k] = sqrt(1.0 + sr * sr)
+            }
+        }
+        val uArc = DoubleArray(n)
+        for (r in 0 until rows) {
+            val base = r * cols
+            var acc = 0.0
+            uArc[base] = 0.0
+            for (c in 1 until cols) {
+                acc += (stepC[base + c - 1] + stepC[base + c]) * 0.5
+                uArc[base + c] = acc
+            }
+            val total = max(acc, 1e-9)
+            for (c in 0 until cols) uArc[base + c] /= total
+        }
+        val vArc = DoubleArray(n)
+        for (c in 0 until cols) {
+            var acc = 0.0
+            vArc[c] = 0.0
+            for (r in 1 until rows) {
+                acc += (stepR[(r - 1) * cols + c] + stepR[r * cols + c]) * 0.5
+                vArc[r * cols + c] = acc
+            }
+            val total = max(acc, 1e-9)
+            for (r in 0 until rows) vArc[r * cols + c] /= total
+        }
+
+        // 8) occ：脸内朝向剔除；下颌 = 前景门控；其余 = 0（脸轮廓外、上方都裁掉）
+        val occ = DoubleArray(n)
+        for (k in 0 until n) {
+            if (face[k]) {
+                val nx = nrm[k * 3]; val ny = nrm[k * 3 + 1]; val nz = nrm[k * 3 + 2]
+                val nl = sqrt(nx * nx + ny * ny + nz * nz)
+                val px = pos[k * 3]; val py = pos[k * 3 + 1]; val pz = pos[k * 3 + 2]
+                val pl = sqrt(px * px + py * py + pz * pz)
+                occ[k] = if (nl < 1e-9 || pl < 1e-9) 1.0 else {
+                    val facing = -(nx * px + ny * py + nz * pz) / (nl * pl)
+                    clamp(facing / facingEps, 0.0, 1.0)
+                }
+            } else if (below[k]) {
+                occ[k] = fg[k]
+            }
+        }
+
+        // 9) 接触阴影：唇下（外唇下缘向下）+ 下颌（下颌线向下）
+        val shLip = contactShadow(faces[0].pts, gx, gy, imgW, imgH)
+        val jawBand = clamp(jawK * faceHpx, jawBandMinPx, jawBandMaxPx)
+        val jawY = DoubleArray(cols) { Double.NaN }
+        for (c in cMin..cMax) {
+            val jr = jawRow[c]
+            if (jr >= 0) jawY[c] = gy[jr * cols + c]
+        }
+        val sh = DoubleArray(n)
+        for (k in 0 until n) {
+            if (!valid[k]) continue
+            var s = shLip[k]
+            val c = k % cols
+            if (below[k] && !jawY[c].isNaN()) {
+                val t = (gy[k] - jawY[c]) / jawBand
+                if (t > 0.0 && t < 1.0) {
+                    val sj = jawStr * (1.0 - t).pow(1.5)
+                    if (sj > s) s = sj
+                }
+            }
+            sh[k] = s
+        }
+
+        // 10) 打包 RGBA
+        val rgba = FloatArray(n * 4)
+        for (k in 0 until n) {
+            rgba[k * 4] = uArc[k].toFloat()
+            rgba[k * 4 + 1] = vArc[k].toFloat()
+            rgba[k * 4 + 2] = occ[k].toFloat()
+            rgba[k * 4 + 3] = sh[k].toFloat()
+        }
+        return SurfaceLut(cols, rows, rgba, coverage)
+    }
+
+    // ---------------------------------------------------------------- 内部
+
+    /** 相机空间：像素可精确重投影回原图（同原型 cameraspace）。 */
+    private fun cameraspace(pts: FloatArray, imgW: Double, imgH: Double): DoubleArray {
+        val P = DoubleArray(nLandmarks * 3)
+        val aspect = imgH / imgW
+        for (i in 0 until nLandmarks) {
+            val x = pts[i * 3].toDouble()
+            val y = pts[i * 3 + 1].toDouble()
+            val zz = pts[i * 3 + 2].toDouble()
+            val Z = camZ0 + zz
+            P[i * 3] = (x - 0.5) * Z / camF
+            P[i * 3 + 1] = (y * aspect - 0.5 * aspect) * Z / camF
+            P[i * 3 + 2] = Z
+        }
+        return P
+    }
+
+    /** 顶点法线 = 相邻三角面法线求和、归一化；整体朝向按中位 dot(fn, -centroid) 翻正。 */
+    private fun vertexNormals(P: DoubleArray): DoubleArray {
+        val triCount = triangles.size / 3
+        val fn = DoubleArray(triCount * 3)
+        val dots = DoubleArray(triCount)
+        for (t in 0 until triCount) {
+            val i0 = triangles[t * 3] * 3
+            val i1 = triangles[t * 3 + 1] * 3
+            val i2 = triangles[t * 3 + 2] * 3
+            val ux = P[i1] - P[i0]; val uy = P[i1 + 1] - P[i0 + 1]; val uz = P[i1 + 2] - P[i0 + 2]
+            val vx = P[i2] - P[i0]; val vy = P[i2 + 1] - P[i0 + 1]; val vz = P[i2 + 2] - P[i0 + 2]
+            val fx = uy * vz - uz * vy
+            val fy = uz * vx - ux * vz
+            val fz = ux * vy - uy * vx
+            fn[t * 3] = fx; fn[t * 3 + 1] = fy; fn[t * 3 + 2] = fz
+            val cx = (P[i0] + P[i1] + P[i2]) / 3.0
+            val cy = (P[i0 + 1] + P[i1 + 1] + P[i2 + 1]) / 3.0
+            val cz = (P[i0 + 2] + P[i1 + 2] + P[i2 + 2]) / 3.0
+            dots[t] = fx * -cx + fy * -cy + fz * -cz
+        }
+        dots.sort()
+        val sign = if (dots[triCount / 2] < 0.0) -1.0 else 1.0
+
+        val vn = DoubleArray(nLandmarks * 3)
+        for (t in 0 until triCount) {
+            val fx = fn[t * 3] * sign
+            val fy = fn[t * 3 + 1] * sign
+            val fz = fn[t * 3 + 2] * sign
+            for (j in 0 until 3) {
+                val vi = triangles[t * 3 + j] * 3
+                vn[vi] += fx; vn[vi + 1] += fy; vn[vi + 2] += fz
+            }
+        }
+        for (i in 0 until nLandmarks) {
+            val l = sqrt(vn[i * 3] * vn[i * 3] + vn[i * 3 + 1] * vn[i * 3 + 1] + vn[i * 3 + 2] * vn[i * 3 + 2])
+            if (l > 1e-12) {
+                vn[i * 3] /= l; vn[i * 3 + 1] /= l; vn[i * 3 + 2] /= l
+            }
+        }
+        return vn
+    }
+
+    /** 同原型列延拓：列内线性插值 + 端点持出；无覆盖列复制最近覆盖列（并并列取靠前）。 */
+    private fun fillNearest(v: DoubleArray, cols: Int, rows: Int): DoubleArray {
+        val out = DoubleArray(rows * cols) { Double.NaN }
+        val colOk = BooleanArray(cols)
+        for (c in 0 until cols) {
+            var cnt = 0
+            for (r in 0 until rows) if (!v[r * cols + c].isNaN()) cnt++
+            if (cnt == 0) continue
+            colOk[c] = true
+            for (r in 0 until rows) {
+                val val0 = v[r * cols + c]
+                if (!val0.isNaN()) {
+                    out[r * cols + c] = val0
+                    continue
+                }
+                var up = r - 1
+                while (up >= 0 && v[up * cols + c].isNaN()) up--
+                var dn = r + 1
+                while (dn < rows && v[dn * cols + c].isNaN()) dn++
+                out[r * cols + c] = when {
+                    up < 0 -> v[dn * cols + c]
+                    dn >= rows -> v[up * cols + c]
+                    else -> {
+                        val t = (r - up).toDouble() / (dn - up)
+                        v[up * cols + c] * (1 - t) + v[dn * cols + c] * t
+                    }
+                }
+            }
+        }
+        for (c in 0 until cols) {
+            if (colOk[c]) continue
+            var best = -1
+            for (k in 0 until cols) {
+                if (!colOk[k]) continue
+                if (best < 0 || abs(k - c) < abs(best - c)) best = k
+            }
+            for (r in 0 until rows) out[r * cols + c] = out[r * cols + best]
+        }
+        return out
+    }
+
+    /** 唇下接触阴影强度网格（0 = 无；已 ×contactStr）：(1-t)^1.5，t=(y-唇下缘)/带宽。 */
+    private fun contactShadow(pts: FloatArray, gx: DoubleArray, gy: DoubleArray, imgW: Double, imgH: Double): DoubleArray {
+        val n = gx.size
+        val sh = DoubleArray(n)
+        val m = outerLower.size
+        if (pts.size < nLandmarks * 3) return sh
+        val ox = DoubleArray(m)
+        val oy = DoubleArray(m)
+        val ix = DoubleArray(m)
+        val iy = DoubleArray(m)
+        for (i in 0 until m) {
+            ox[i] = pts[outerLower[i] * 3].toDouble() * imgW
+            oy[i] = pts[outerLower[i] * 3 + 1].toDouble() * imgH
+            ix[i] = pts[innerLower[i] * 3].toDouble() * imgW
+            iy[i] = pts[innerLower[i] * 3 + 1].toDouble() * imgH
+        }
+        // 内缘按 x 排序后查外缘各点的内缘 y → 厚度 = 外缘 y − 内缘 y
+        val iOrder = (0 until m).sortedBy { ix[it] }
+        val ixS = DoubleArray(m) { ix[iOrder[it]] }
+        val iyS = DoubleArray(m) { iy[iOrder[it]] }
+        val w = DoubleArray(m)
+        for (i in 0 until m) {
+            val thick = max(0.0, oy[i] - interp(ox[i], ixS, iyS))
+            w[i] = min(contactK * thick, contactMaxPx)
+        }
+        // 外缘按 x 排序（带宽随 x 走）
+        val oOrder = (0 until m).sortedBy { ox[it] }
+        val oxS = DoubleArray(m) { ox[oOrder[it]] }
+        val oyS = DoubleArray(m) { oy[oOrder[it]] }
+        val wS = DoubleArray(m) { w[oOrder[it]] }
+        for (k in 0 until n) {
+            val x = gx[k]
+            if (x < oxS[0] || x > oxS[m - 1]) continue
+            val oyAt = interp(x, oxS, oyS)
+            val wAt = interp(x, oxS, wS)
+            if (wAt <= 1e-6) continue
+            val t = (gy[k] - oyAt) / wAt
+            if (t <= 0.0 || t >= 1.0) continue
+            sh[k] = contactStr * (1.0 - t).pow(1.5)
+        }
+        return sh
+    }
+
+    /** xs 升序的线性插值，两端持出（np.interp 语义）。 */
+    private fun interp(x: Double, xs: DoubleArray, ys: DoubleArray): Double {
+        val n = xs.size
+        if (x <= xs[0]) return ys[0]
+        if (x >= xs[n - 1]) return ys[n - 1]
+        var lo = 0
+        var hi = n - 1
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (xs[mid] <= x) lo = mid else hi = mid
+        }
+        val dx = xs[hi] - xs[lo]
+        if (dx <= 1e-12) return ys[lo]
+        val t = (x - xs[lo]) / dx
+        return ys[lo] + (ys[hi] - ys[lo]) * t
+    }
+
+    private fun clamp(v: Double, lo: Double, hi: Double): Double = if (v < lo) lo else if (v > hi) hi else v
+
+    private fun clampInt(v: Int, lo: Int, hi: Int): Int = if (v < lo) lo else if (v > hi) hi else v
+
+    /** 自适应网格尺寸：目标 targetCellPx、总格数 ≤ maxPoints，再受 min/max 夹取。 */
+    private fun gridDims(wPx: Double, hPx: Double): IntArray {
+        var cell = max(targetCellPx, sqrt(wPx * hPx / maxPoints))
+        cell = max(cell, wPx / (maxCols - 1))
+        cell = max(cell, hPx / (maxRows - 1))
+        val c = clampInt((wPx / cell).roundToInt() + 1, minCols, maxCols)
+        val r = clampInt((hPx / cell).roundToInt() + 1, minRows, maxRows)
+        return intArrayOf(c, r)
+    }
+
+    /** 可分离高斯：先 y 后 x，边缘 clamp；σ 单位 = 格（<1e-6 不模糊）。 */
+    private fun blur2d(a: DoubleArray, cols: Int, rows: Int, sigY: Double, sigX: Double): DoubleArray {
+        val tmp = DoubleArray(rows * cols)
+        val ky = gaussKernel(sigY)
+        val ny = ky.size / 2
+        if (ky.size == 1) {
+            System.arraycopy(a, 0, tmp, 0, a.size)
+        } else {
+            for (c in 0 until cols) for (r in 0 until rows) {
+                var acc = 0.0
+                for (j in ky.indices) {
+                    val rr = clampInt(r + j - ny, 0, rows - 1)
+                    acc += ky[j] * a[rr * cols + c]
+                }
+                tmp[r * cols + c] = acc
+            }
+        }
+        val out = DoubleArray(rows * cols)
+        val kx = gaussKernel(sigX)
+        val nx = kx.size / 2
+        if (kx.size == 1) {
+            System.arraycopy(tmp, 0, out, 0, tmp.size)
+        } else {
+            for (r in 0 until rows) for (c in 0 until cols) {
+                var acc = 0.0
+                for (j in kx.indices) {
+                    val cc = clampInt(c + j - nx, 0, cols - 1)
+                    acc += kx[j] * tmp[r * cols + cc]
+                }
+                out[r * cols + c] = acc
+            }
+        }
+        return out
+    }
+
+    /** 3σ 截断高斯核（半径至少 1；与 test/surface_lut.py 同一取整）。 */
+    private fun gaussKernel(sig: Double): DoubleArray {
+        if (sig <= 1e-6) return doubleArrayOf(1.0)
+        val n = max(1, (sig * 3).roundToInt())
+        val k = DoubleArray(n * 2 + 1) { i ->
+            val x = (i - n).toDouble()
+            exp(-x * x / (2 * sig * sig))
+        }
+        val s = k.sum()
+        for (i in k.indices) k[i] /= s
+        return k
+    }
+}

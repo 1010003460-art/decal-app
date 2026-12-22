@@ -24,6 +24,14 @@ import Foundation
 
 enum Warp {
 
+    /// 双向弧长 LUT（行主序 rows×cols，u′/v′ ∈ [0,1]）：与 shared Lut2D / FaceSurface R·G 同语义。
+    struct Lut2D {
+        let cols: Int
+        let rows: Int
+        let u: [Float]
+        let v: [Float]
+    }
+
     /// LUT 分辨率。33×16 而不是贴着照片分辨率走：
     /// 深度模型的有效结构分辨率远低于像素（内部降采样 1/14），
     /// 细网格只会把模型的块状噪声逐列搬进 LUT，贴花上的直线会抖成锯齿。
@@ -43,30 +51,12 @@ enum Warp {
     static func lut(depth: DepthModel.Depth, hMat: Mat3, center: CGPoint,
                     half: (Double, Double), rot: Double,
                     imgW: Double, imgH: Double) -> [Float]? {
-        guard depth.width > 1, depth.height > 1, imgW > 0, imgH > 0,
-              half.0 > 1e-6, half.1 > 1e-6 else { return nil }
-
-        let rad = rot * .pi / 180
-        let ca = cos(rad), sa = sin(rad)
-        let sx = Double(depth.width) / imgW
-        let sy = Double(depth.height) / imgH
-
-        // ---- 1) 在贴花框内采一张深度场 ----
-        var raw = [Double](repeating: 0, count: rows * cols)
+        guard let raw = sampleGrid(depth: depth, hMat: hMat, center: center,
+                                   half: half, rot: rot, imgW: imgW, imgH: imgH) else { return nil }
         var mn = Double.greatestFiniteMagnitude
         var mx = -Double.greatestFiniteMagnitude
-        for r in 0..<rows {
-            let ey = (2.0 * Double(r) / Double(rows - 1) - 1) * half.1
-            for c in 0..<cols {
-                let ex = (2.0 * Double(c) / Double(cols - 1) - 1) * half.0
-                // shader 里 e = R(-rot)·d，这里反着来：d = R(rot)·e
-                let ox = ca * ex - sa * ey
-                let oy = sa * ex + ca * ey
-                guard let p = hMat.map(Double(center.x) + ox, Double(center.y) + oy) else { return nil }
-                let v = sample(depth, Float(Double(p.x) * sx), Float(Double(p.y) * sy))
-                raw[r * cols + c] = v
-                mn = min(mn, v); mx = max(mx, v)
-            }
+        for v in raw {
+            mn = min(mn, v); mx = max(mx, v)
         }
 
         let span = max(mx - mn, 1e-6)
@@ -122,7 +112,123 @@ enum Warp {
         return out
     }
 
+    /// 深度 B 路径的双向弧长 LUT（u′ 沿列、v′ 沿行）：lut() 的 2D 版，与 shared Warp.lut2D 逐行同口径。
+    /// 归一化（原始深度跨度）、梯度刻度（u/v ∈ [0,1]）、gain、maxSlope 全部与 lut() 相同 →
+    /// 仅与 x 有关的曲面 u′ 与 lut() 一致（y 向恒等）；v′ 给纵向起伏用。
+    /// 刻意不用残差自身跨度归一化：平板/平面的模糊边界残差会被放大成假弯（越平越扭）。
+    /// 平面 / 退化返回 nil，调用方绑 2×2 恒等 LUT。
+    static func lut2D(depth: DepthModel.Depth, hMat: Mat3, center: CGPoint,
+                      half: (Double, Double), rot: Double,
+                      imgW: Double, imgH: Double) -> Lut2D? {
+        guard let raw = sampleGrid(depth: depth, hMat: hMat, center: center,
+                                   half: half, rot: rot, imgW: imgW, imgH: imgH) else { return nil }
+        let n = rows * cols
+        var mn = Double.greatestFiniteMagnitude
+        var mx = -Double.greatestFiniteMagnitude
+        for v in raw {
+            mn = min(mn, v); mx = max(mx, v)
+        }
+        let span = max(mx - mn, 1e-6)
+        if span <= 0.004 { return nil }
+
+        // 二维平滑 + 二维平面拟合，残差才是「弯」
+        let k = gaussKernel(sigma)
+        var sm = [Double](repeating: 0, count: n)
+        for r in 0..<rows { blur(&sm, raw, r * cols, 1, cols, k) }
+        let tmp = sm
+        for c in 0..<cols { blur(&sm, tmp, c, cols, rows, k) }
+        guard let plane = fitPlane(sm) else { return nil }
+
+        var res = [Double](repeating: 0, count: n)
+        var sq = 0.0
+        for r in 0..<rows {
+            let y = 2.0 * Double(r) / Double(rows - 1) - 1
+            for c in 0..<cols {
+                let x = 2.0 * Double(c) / Double(cols - 1) - 1
+                let i = r * cols + c
+                let e = (sm[i] - (plane[0] * x + plane[1] * y + plane[2])) / span
+                res[i] = e
+                sq += e * e
+            }
+        }
+        let gate = min(1.0, (sq / Double(n)).squareRoot() / flatGate)
+        if gate < 1e-4 { return nil }
+
+        // 双向归一化残差梯度（u/v ∈ [0,1] 刻度），上限 ±3 与 shared 一致
+        let duN = 1.0 / Double(cols - 1)
+        let dvN = 1.0 / Double(rows - 1)
+        var gu = [Double](repeating: 0, count: n)
+        var gv = [Double](repeating: 0, count: n)
+        for r in 0..<rows {
+            let rl = r > 0 ? r - 1 : r
+            let rh = r < rows - 1 ? r + 1 : r
+            for c in 0..<cols {
+                let cl = c > 0 ? c - 1 : c
+                let ch = c < cols - 1 ? c + 1 : c
+                let i = r * cols + c
+                let gx = (res[r * cols + ch] - res[r * cols + cl]) / (Double(ch - cl) * duN)
+                gu[i] = min(max(gain * gate * gx, -3.0), 3.0)
+                let gy = (res[rh * cols + c] - res[rl * cols + c]) / (Double(rh - rl) * dvN)
+                gv[i] = min(max(gain * gate * gy, -3.0), 3.0)
+            }
+        }
+
+        // 逐行积分 u′、逐列积分 v′（归一化弧长 0..1）
+        var u = [Float](repeating: 0, count: n)
+        var v = [Float](repeating: 0, count: n)
+        for r in 0..<rows {
+            let base = r * cols
+            var acc = 0.0
+            u[base] = 0
+            for c in 1..<cols {
+                acc += ((1.0 + gu[base + c - 1] * gu[base + c - 1]).squareRoot()
+                      + (1.0 + gu[base + c] * gu[base + c]).squareRoot()) * 0.5
+                u[base + c] = Float(acc)
+            }
+            let total = max(acc, 1e-9)
+            for c in 0..<cols { u[base + c] = Float(Double(u[base + c]) / total) }
+        }
+        for c in 0..<cols {
+            var acc = 0.0
+            v[c] = 0
+            for r in 1..<rows {
+                acc += ((1.0 + gv[(r - 1) * cols + c] * gv[(r - 1) * cols + c]).squareRoot()
+                      + (1.0 + gv[r * cols + c] * gv[r * cols + c]).squareRoot()) * 0.5
+                v[r * cols + c] = Float(acc)
+            }
+            let total = max(acc, 1e-9)
+            for r in 0..<rows { v[r * cols + c] = Float(Double(v[r * cols + c]) / total) }
+        }
+        return Lut2D(cols: cols, rows: rows, u: u, v: v)
+    }
+
     // ---------------------------------------------------------------- 内部
+
+    /// 把深度图在贴花框的 rows×cols 网格上采样（lut / lut2D 共用）。非法输入返回 nil。
+    private static func sampleGrid(depth: DepthModel.Depth, hMat: Mat3, center: CGPoint,
+                                   half: (Double, Double), rot: Double,
+                                   imgW: Double, imgH: Double) -> [Double]? {
+        guard depth.width > 1, depth.height > 1, imgW > 0, imgH > 0,
+              half.0 > 1e-6, half.1 > 1e-6,
+              depth.values.count >= depth.width * depth.height else { return nil }
+        let rad = rot * .pi / 180
+        let ca = cos(rad), sa = sin(rad)
+        let sx = Double(depth.width) / imgW
+        let sy = Double(depth.height) / imgH
+        var raw = [Double](repeating: 0, count: rows * cols)
+        for r in 0..<rows {
+            let ey = (2.0 * Double(r) / Double(rows - 1) - 1) * half.1
+            for c in 0..<cols {
+                let ex = (2.0 * Double(c) / Double(cols - 1) - 1) * half.0
+                // shader 里 e = R(-rot)·d，这里反着来：d = R(rot)·e
+                let ox = ca * ex - sa * ey
+                let oy = sa * ex + ca * ey
+                guard let p = hMat.map(Double(center.x) + ox, Double(center.y) + oy) else { return nil }
+                raw[r * cols + c] = sample(depth, Float(Double(p.x) * sx), Float(Double(p.y) * sy))
+            }
+        }
+        return raw
+    }
 
     private static func sample(_ d: DepthModel.Depth, _ x: Float, _ y: Float) -> Double {
         let fx = min(max(x, 0), Float(d.width) - 1.001)

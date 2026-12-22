@@ -1,0 +1,122 @@
+package com.wancai.decal.shared
+
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/**
+ * 「披挂式」轮廓裁剪 / 下颌深度续接 / 下颌接触阴影 / 自适应网格的数学性质测试。
+ * 用真实人脸 fixture 的 x/y 拓扑（嵌入，不会自交），深度用合成图便于断言。
+ */
+class FaceSurfaceMountTest {
+
+    private val imgW = 658.0
+    private val imgH = 980.0
+    private val ident = Mat3(doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+    private fun find(rel: String): File? =
+        listOf(File("../$rel"), File(rel), File("../../$rel")).firstOrNull { it.exists() }
+
+    private fun fixturePts(): FloatArray? {
+        val f = find("test/fixtures/face_surface_input.bin") ?: return null
+        val b = f.readBytes()
+        val bb = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+        return FloatArray(b.size / 4) { bb.getFloat() }
+    }
+
+    private fun lut(
+        pts: FloatArray, cx: Double, cy: Double, halfW: Double, halfH: Double, depth: DepthData? = null,
+    ): SurfaceLut? =
+        FaceSurface.lut(listOf(FaceLandmarks(pts)), ident, Pt(cx, cy), halfW, halfH, 0.0, imgW, imgH, depth)
+
+    private fun flat(pts: FloatArray): FloatArray = pts.copyOf().also {
+        for (i in 0 until it.size / 3) it[i * 3 + 2] = 0f
+    }
+
+    @Test
+    fun clipsAboveAndBesideContourKeepsBelowJaw() {
+        val pts = fixturePts() ?: return
+        val l = lut(pts, 329.0, 365.0, 200.0, 215.0) ?: error("cover failed")
+        val rows = l.rows
+        val cols = l.cols
+        val c = cols / 2
+        val rMid = rows / 2
+        // 上方（y=150 < 额头 204）裁掉
+        assertEquals(0.0, l.occ(0, c).toDouble(), 1e-6, "上方应裁掉")
+        assertEquals(0.0, l.contact(0, c).toDouble(), 1e-6, "裁掉区不应有阴影")
+        // 脸内正常
+        assertTrue(l.occ(rMid, c) > 0.9, "脸内应可见 occ=${l.occ(rMid, c)}")
+        // 左右两侧（x=129 / 529 在脸轮廓外）裁掉
+        assertEquals(0.0, l.occ(rMid, 0).toDouble(), 1e-6, "左侧应裁掉")
+        assertEquals(0.0, l.occ(rMid, cols - 1).toDouble(), 1e-6, "右侧应裁掉")
+        // 下颌以下（y=580 > 下巴 560）保留；无深度时平着垂下（occ=1）
+        assertTrue(l.occ(rows - 1, c) > 0.99, "下颌以下应续接 occ=${l.occ(rows - 1, c)}")
+        assertTrue(l.contact(rows - 1, c) > 0.05, "下颌以下应有阴影 ${l.contact(rows - 1, c)}")
+        // 脸列范围外、下颌以下也裁掉（不是整条横带往下挂）
+        assertEquals(0.0, l.occ(rows - 1, 0).toDouble(), 1e-6, "脸侧列下方应裁掉")
+    }
+
+    @Test
+    fun depthBackgroundBelowJawIsClipped() {
+        val pts = fixturePts() ?: return
+        // 合成深度 64×64：默认 1（前景）；左下角（x<0.5, y>0.5625 → 图像 y>551, x<329）为 0（背景）
+        val dw = 64
+        val dh = 64
+        val dv = FloatArray(dw * dh) { i ->
+            val x = i % dw
+            val y = i / dw
+            if (x < 32 && y >= 36) 0f else 1f
+        }
+        val l = lut(flat(pts), 329.0, 490.0, 100.0, 100.0, DepthData(dv, dw, dh)) ?: error("cover failed")
+        val rows = l.rows
+        val cols = l.cols
+        // 下颌下方 y=560（底排 590 已超出 36px 阴影带）；左半 x<329 是背景 → 裁掉；右半 x>329 是前景 → 保留
+        val rB = rows - 15
+        assertEquals(0.0, l.occ(rB, 25).toDouble(), 1e-6, "下颌背景应裁掉")
+        assertTrue(l.occ(rB, 75) > 0.99, "下颌前景应保留 occ=${l.occ(rB, 75)}")
+        assertEquals(0.0, l.contact(rB, 25).toDouble(), 1e-6, "裁掉区阴影=0")
+        assertTrue(l.contact(rB, 75) > 0.02, "保留区应有下颌阴影 ${l.contact(rB, 75)}")
+    }
+
+    @Test
+    fun jawShadowDecaysBelowChin() {
+        val pts = fixturePts() ?: return
+        val l = lut(flat(pts), 329.0, 490.0, 100.0, 100.0) ?: error("cover failed")
+        val c = l.cols / 2
+        val rows = l.rows
+        // 网格 y = 390..590 步长 2：下巴 ~560 → row 85；row 86..100 为下颌下方
+        val first = 86
+        val last = rows - 1
+        assertTrue(l.contact(first, c) > 0.5, "紧贴下巴阴影应强 ${l.contact(first, c)}")
+        val bottom = l.contact(last, c).toDouble()
+        assertTrue(bottom in 0.01..0.1, "底部阴影应衰减 $bottom")
+        for (r in first + 1..last) {
+            assertTrue(
+                l.contact(r, c) <= l.contact(r - 1, c) + 1e-4,
+                "下颌阴影应向下单调衰减 r=$r ${l.contact(r - 1, c)} -> ${l.contact(r, c)}",
+            )
+        }
+        assertTrue(l.contact(85, c) < 0.05, "下巴上方不应有下颌阴影 ${l.contact(85, c)}")
+    }
+
+    @Test
+    fun adaptiveGridScalesWithBoxAndBudget() {
+        val pts = fixturePts() ?: return
+        // 400×300：cell = sqrt(120000/24000)=2.236 → 180×135
+        val l = lut(flat(pts), 329.0, 490.0, 200.0, 150.0) ?: error("cover failed")
+        assertEquals(180, l.cols)
+        assertEquals(135, l.rows)
+        assertTrue(l.cols * l.rows <= 25000, "${l.cols}x${l.rows}")
+        // 60×40：小框 2px/格 → 31×21
+        val s = lut(flat(pts), 329.0, 490.0, 30.0, 20.0) ?: error("cover failed")
+        assertEquals(31, s.cols)
+        assertEquals(21, s.rows)
+        // 超大框：dim 上限兜底
+        val b = lut(flat(pts), 329.0, 490.0, 2000.0, 1500.0) ?: error("cover failed")
+        assertTrue(b.cols <= FaceSurface.maxCols && b.rows <= FaceSurface.maxRows, "${b.cols}x${b.rows}")
+    }
+}

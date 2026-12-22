@@ -161,8 +161,9 @@ fragment float4 fs_main(VOut in [[stage_in]],
                         texture2d<float> ocl   [[texture(2)]],
                         // 光照场：32px 宽的低频亮度图。同样走纹理，零 uniform 字段。
                         texture2d<float> lit   [[texture(3)]],
-                        // 弧长 LUT：贴花框内的「屏幕横向位置 → 贴花等距位置」映射。
-                        // 平面时绑 2×1 斜坡纹理（采样即恒等），曲面时绑 Warp.swift 算出的表。
+                        // 弧长 LUT（RGBA32F）：R=u′ G=v′ B=朝向剔除 A=唇下接触阴影。
+                        // 平面时绑 2×2 恒等表，曲面时绑 Warp.swift 算出的表（深度源 B=1、A=0）。
+                        // 格式/通道语义与 Android decal.frag 槽 4 一致。
                         texture2d<float> warp  [[texture(4)]],
                         sampler smp [[sampler(0)]]) {
     const float3 BG   = float3(0.043, 0.047, 0.055);
@@ -207,12 +208,25 @@ fragment float4 fs_main(VOut in [[stage_in]],
     float2 e = float2(c * d.x + s * d.y, -s * d.x + c * d.y);
     float2 n0 = e / u.halfSize;
 
-    // ---- 弧长重映射 ----
+    // ---- 弧长重映射（双向）----
     // 平面单应把贴花当成刚性板：曲面上一段弧长硬塞进屏幕的弦长，中间被压扁两侧被拉长，
     // 看起来就是「浮着的一块卡片」。真实贴纸按弧长等距贴在表面上，所以屏幕上的贴花
     // 应该中间稀、两侧密。LUT 里存的就是这个分配（平面时退化成恒等，见 Warp.swift）。
-    float tw = warp.sample(smp, saturate(float2(n0.x * 0.5 + 0.5, n0.y * 0.5 + 0.5))).r;
-    float2 n = float2(tw * 2.0 - 1.0, n0.y);
+    // 与 Android decal.frag 同口径：RGBA32F + 手动双线性（texel 中心 nearest 采样 4 点），
+    // 不依赖硬件对 32 位浮点纹理的过滤支持；尺寸从纹理自身拿，不占 uniform 字段。
+    float2 wsize = float2(float(warp.get_width()), float(warp.get_height()));
+    float2 wmax = wsize - 1.0;
+    float2 wp0 = clamp(n0 * 0.5 + 0.5, 0.0, 1.0) * wmax;
+    float2 wi0 = clamp(floor(wp0), float2(0.0), wmax);
+    float2 wf = wp0 - wi0;
+    float2 wi1 = min(wi0 + 1.0, wmax);
+    constexpr sampler wsmp(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float4 w00 = warp.sample(wsmp, (wi0 + 0.5) / wsize);
+    float4 w10 = warp.sample(wsmp, (float2(wi1.x, wi0.y) + 0.5) / wsize);
+    float4 w01 = warp.sample(wsmp, (float2(wi0.x, wi1.y) + 0.5) / wsize);
+    float4 w11 = warp.sample(wsmp, (wi1 + 0.5) / wsize);
+    float4 wp = mix(mix(w00, w10, wf.x), mix(w01, w11, wf.x), wf.y);
+    float2 n = wp.xy * 2.0 - 1.0;
 
     // 边界必须用**未重映射**的 n0：重映射后的值恒在 [-1,1]，拿它判边界等于永不裁剪，
     // 贴花会横向糊到背景上（第一版就踩了）。
@@ -221,7 +235,7 @@ fragment float4 fs_main(VOut in [[stage_in]],
     // AA 带宽用 n0 的屏幕导数：边界是几何位置，跟贴花内容怎么分配无关。
     // 换成 n 的话，曲面边缘那一小段 FW 会爆大数，贴花边缘被糊成一条渐变带。
     float aa = max(FW(n0.x), FW(n0.y));
-    float cov = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, m)) * planeFade;
+    float cov = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, m)) * planeFade * wp.z;
 
     // ---- 接触阴影：贴花外侧一圈极窄的暗带 ----
     float wN = u.contactPx * aa;
@@ -237,7 +251,10 @@ fragment float4 fs_main(VOut in [[stage_in]],
 
     float a = dt.a * cov;
     if (a > 0.002) {
-        float kk = mix(1.0, clamp(surf / max(u.anchor, 0.02), 0.25, 2.5), u.shade);
+        // 全局参考白锚点 + 128px 光照场 + 0.6 次幂压缩（下限 0.45 防暗部消失，上限 1.2 防高光烧白）
+        // 常数与 shared/LightField.kt、decal.frag 一致
+        float ratio = clamp(surf / max(u.anchor, 0.02), 0.15, 1.5);
+        float kk = mix(1.0, clamp(pow(ratio, 0.6), 0.45, 1.2), u.shade);
 
         // ---- 光照层 ----
         // 顺序不能换：整体系数 → 滚降 → 降饱和。
@@ -259,12 +276,13 @@ fragment float4 fs_main(VOut in [[stage_in]],
 
         // ---- 阴影混环境色 ----
         // 只降饱和会变灰发脏（污渍感）。阴影里真实发生的是周围表面的散射光渗进来，
-        // 所以往当前表面的颜色 base 上靠，而不是往灰上靠。
-        // 代价：base 是逐像素的，最暗处 haze 上限 0.26，会把底下的纹理带进来
-        // （实测高频残差 std 0.10 → 0.026，约 6.6/255，深色贴花上看不出来）。
-        // 要彻底消除得再传一张低频彩色图，那是一个新纹理，暂不做。
+        // 所以往低频表面亮度 surf 上靠（不再混逐像素 base：新锚点下暗部 kk 更低、haze
+        // 权重更大，混 base 会把底图砖缝/纹理透出来）。
         float haze = clamp(1.0 - kk, 0.0, 1.0) * 0.35 * u.shade;
-        paint = mix(paint, base, haze);
+        paint = mix(paint, float3(surf), haze);
+
+        // 人脸 LUT 的唇下接触阴影（A 通道，已含强度；深度/恒等源 A=0 时无效果）
+        paint *= 1.0 - wp.w;
 
         // ---- 图层混合模式（0 正常 = 旧版；1 溶解按像素哈希做随机阈值）----
         if (u.blend == 1) {
