@@ -196,6 +196,65 @@ class FaceSurfaceMountTest {
     }
 
     @Test
+    fun collarSkinEdgeIsAntiAliased() {
+        val pts = fixturePts() ?: return
+        // 合成照片：y < 578 肤色，y ≥ 578 蓝衣（衣领）；框 y 390..590 步长 2
+        val w = imgW.toInt()
+        val h = imgH.toInt()
+        val rgba = ByteArray(w * h * 4)
+        for (y in 0 until h) {
+            val cloth = y >= 578
+            val r = if (cloth) 60 else 210
+            val g = if (cloth) 90 else 160
+            val b = if (cloth) 140 else 130
+            var o = y * w * 4
+            for (x in 0 until w) {
+                rgba[o] = r.toByte(); rgba[o + 1] = g.toByte(); rgba[o + 2] = b.toByte(); rgba[o + 3] = 255.toByte()
+                o += 4
+            }
+        }
+        val photo = PhotoRgba(rgba, w, h)
+        val l = FaceSurface.lut(
+            listOf(FaceLandmarks(flat(pts))), ident, Pt(329.0, 490.0), 100.0, 100.0, 0.0, imgW, imgH,
+            null, photo,
+        ) ?: error("cover failed")
+        val c = 50
+        // 衣领边界前一行（格 93，y≈576·578）应是半覆盖过渡，而不是 0/1 硬台阶
+        assertTrue(l.occ(92, c) > 0.99, "皮肤末行应满覆盖 ${l.occ(92, c)}")
+        assertTrue(l.occ(93, c) in 0.2f..0.8f, "衣领边界格应半透明过渡 ${l.occ(93, c)}")
+        assertEquals(0.0, l.occ(94, c).toDouble(), 1e-3, "衣领以下应裁掉 ${l.occ(94, c)}")
+    }
+
+    @Test
+    fun smallHoleInNeckSkinIsFilled() {
+        val pts = fixturePts() ?: return
+        // 肤色照片，衣领 y ≥ 578 为蓝衣，颈部中央 (323..329, 566..572) 有一小块蓝点（约 3×3 格）
+        val w = imgW.toInt()
+        val h = imgH.toInt()
+        val rgba = ByteArray(w * h * 4)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val cloth = y >= 578 || (x in 323 until 329 && y in 566 until 572)
+                val r = if (cloth) 60 else 210
+                val g = if (cloth) 90 else 160
+                val b = if (cloth) 140 else 130
+                val o = (y * w + x) * 4
+                rgba[o] = r.toByte(); rgba[o + 1] = g.toByte(); rgba[o + 2] = b.toByte(); rgba[o + 3] = 255.toByte()
+            }
+        }
+        val photo = PhotoRgba(rgba, w, h)
+        val l = FaceSurface.lut(
+            listOf(FaceLandmarks(flat(pts))), ident, Pt(329.0, 490.0), 100.0, 100.0, 0.0, imgW, imgH,
+            null, photo,
+        ) ?: error("cover failed")
+        // 小洞（8 格 ≤ holeMaxCells=12）应回填：洞中心与四周都满覆盖
+        assertTrue(l.occ(89, 48) > 0.9, "颈中小洞应回填 occ=${l.occ(89, 48)}")
+        assertTrue(l.occ(88, 47) > 0.9, "小洞左上角应回填 occ=${l.occ(88, 47)}")
+        // 回填只对小块生效，衣领仍被裁掉
+        assertEquals(0.0, l.occ(95, 48).toDouble(), 1e-3, "衣领仍应裁掉 ${l.occ(95, 48)}")
+    }
+
+    @Test
     fun adaptiveGridScalesWithBoxAndBudget() {
         val pts = fixturePts() ?: return
         // 400×300：cell = sqrt(120000/24000)=2.236 → 180×135
