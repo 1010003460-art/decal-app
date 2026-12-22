@@ -58,6 +58,8 @@ JAW_COL_K = 0.12          # 下颌线列范围：下颌 y ≥ yMax − JAW_COL_K
 SKIN_WARM_MIN = 4.0       # Cr−Cb（8bit 单位）> 4：暖肤色
 SKIN_CR_MIN = 126.0
 SKIN_CB_MAX = 133.0
+SKIN_WARM_TOL = 15.0      # 相对颈部参考：warm 最多高这么多（挡暖色衣物）
+SKIN_CB_TOL = 12.0        # 相对颈部参考：Cb 最低低这么多（挡高饱和黄/橙）
 SHADOW_Y_MAX = 0.22       # 下颌投影暗部桥接：Y < 0.22 且 warm > −3
 SHADOW_WARM_MIN = -3.0
 DARK_BRIDGE_K = 0.22      # 只在颌线下方 0.22×脸高 内桥接暗部
@@ -441,9 +443,20 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         cb = (0.564 * (b_ - yy) + 0.5) * 255.0
         cr = (0.713 * (r_ - yy) + 0.5) * 255.0
         warm = cr - cb
-        is_skin = (warm > SKIN_WARM_MIN) & (cr > SKIN_CR_MIN) & (cb < SKIN_CB_MAX)
+        base_skin = (warm > SKIN_WARM_MIN) & (cr > SKIN_CR_MIN) & (cb < SKIN_CB_MAX)
         is_dark = (yy < SHADOW_Y_MAX) & (warm > SHADOW_WARM_MIN)
         ph, pw = photo.shape[:2]
+        # 相对脸部参考：暖/橙/黄衣物也满足基础判据；取脸内（覆盖格中心）皮肤像素中位色度再限幅
+        fi = np.flatnonzero(covered)
+        xr = np.clip(gx.ravel()[fi], 0, pw - 1).astype(np.int32)
+        yr = np.clip(gy.ravel()[fi], 0, ph - 1).astype(np.int32)
+        rf = base_skin[yr, xr]
+        if rf.sum() >= 6:
+            wref = float(np.median(warm[yr[rf], xr[rf]]))
+            cref = float(np.median(cb[yr[rf], xr[rf]]))
+            is_skin = base_skin & (warm <= wref + SKIN_WARM_TOL) & (cb >= cref - SKIN_CB_TOL)
+        else:
+            is_skin = base_skin
         skin_frac = np.zeros((rows, cols))
         dark_frac = np.zeros((rows, cols))
         near = rr_idx >= jaw_row[None, :]     # 只算下颌行及以下（3×3 平滑只用到这些行）
