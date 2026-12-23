@@ -131,6 +131,23 @@ class DecalModel(
     var lastFaceMs = -1L
         private set
 
+    /** 皮肤语义分割（MediaPipe Selfie Multiclass 256×256，端侧离线；美颜只作用在皮肤掩码上）。 */
+    private val skinSeg by lazy { SkinSegmenter(app) }
+    var lastSkinMs = -1L
+        private set
+    /** 最近一次载入照片的皮肤掩码（无人像皮肤 / 模型不可用为 null）。 */
+    @Volatile var skinMask: SkinMask? = null
+        private set
+
+    /** 主脸 478×3 归一化关键点（美颜五官液化用）；无人脸为 null。 */
+    fun primaryFacePts(): FloatArray? = faceLandmarks.firstOrNull()?.pts
+
+    /** 新照片分析完成（主线程回调）：编辑器据此丢弃旧美颜缓存并按当前参数重算。 */
+    var onPhotoApplied: (() -> Unit)? = null
+
+    /** 最近一次载入的照片位图（新编辑器画布直接绘制用；不回收，换图替换）。 */
+    @Volatile var photoBitmap: Bitmap? = null
+
     private data class Drag(
         val kind: Int,       // 0 = 角点, 1 = 贴花
         val corner: Int,
@@ -502,6 +519,19 @@ class DecalModel(
                     "yaw=[${yaw.joinToString(",") { "%.2f".format(it) }}] " +
                     "avail=${faceMesh.isAvailable} err=${faceMesh.initError}"
             )
+            stage("正在识别人像皮肤…", 76)
+            val tS = SystemClock.uptimeMillis()
+            val skin = try {
+                skinSeg.skin(bmp)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "skin seg failed", e)
+                null
+            }
+            lastSkinMs = SystemClock.uptimeMillis() - tS
+            android.util.Log.i(
+                "Decal",
+                "skin infer ${lastSkinMs}ms ok=${skin != null} avail=${skinSeg.isAvailable} err=${skinSeg.initError} dims=${skin?.w}x${skin?.h}"
+            )
             stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
             val aw = w.toDouble()
@@ -560,9 +590,9 @@ class DecalModel(
                 }
             }
             stage("正在准备画布…", 96)
-            bmp.recycle()
             main.post {
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, foldRun, autoQuad)
+                photoBitmap = bmp
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, foldRun, autoQuad, skin)
                 busy = false
                 progressLabel = ""
                 progress = 0
@@ -574,11 +604,13 @@ class DecalModel(
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
         grayImg: GrayImage?, faceList: List<FaceLandmarks>, foldRun: FoldRun, autoQuad: List<Pt>?,
+        skin: SkinMask?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         gray = grayImg
         faceLandmarks = faceList
+        skinMask = skin
         foldGen++
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes
@@ -607,6 +639,7 @@ class DecalModel(
         rebuildWarp()
         // 开着遮挡换图但分割没结果 → 明确说一声，否则「开了没效果」看起来像 bug
         if (s.occlEnabled && occl == null) toast("这张照片没分出前景，遮挡暂时不生效")
+        onPhotoApplied?.invoke()
         onUI?.invoke()
     }
 
@@ -1005,9 +1038,9 @@ class DecalModel(
         return try {
             val resolver = app.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "decal_${System.currentTimeMillis()}.jpg")
+                put(MediaStore.Images.Media.DISPLAY_NAME, "xiuge_${System.currentTimeMillis()}.jpg")
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Decal")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/XiuGeXiaoTu")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)

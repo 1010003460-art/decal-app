@@ -3,6 +3,7 @@
 #   1) depth_anything_v2_small_wi8_afp32.tflite  深度 27.7MB  litert-community/depth-anything-v2-small  Apache-2.0
 #   2) deeplab_v3.tflite                         前景分割 2.78MB  MediaPipe image_segmenter (VOC 20 类)      Apache-2.0
 #   3) face_landmarker.task                     人脸网格 3.6MB   MediaPipe face_landmarker (478 点 3D)     Apache-2.0
+#   4) selfie_multiclass_256x256.tflite         人像皮肤分割 16.4MB MediaPipe selfie_multiclass (6 类)   Apache-2.0
 #   bash test/fetch_android_model.sh
 set -euo pipefail
 
@@ -76,3 +77,21 @@ if missing face "$F_DEST" "$F_SHA"; then
   mv "$F_DEST.part" "$F_DEST"
 fi
 echo "ok: $F_DEST ($(wc -c < "$F_DEST") bytes)"
+
+# ------------------------------------------------------------------ 皮肤分割（美颜用）
+S_NAME="selfie_multiclass_256x256.tflite"
+S_DEST="$ASSETS/$S_NAME"
+S_SHA="c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0"
+if missing skin "$S_DEST" "$S_SHA"; then
+  rm -f "$S_DEST.part"
+  echo "downloading selfie_multiclass_256x256 ..."
+  curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+    "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/$S_NAME" \
+    -o "$S_DEST.part"
+  GOT="$(sha_of "$S_DEST.part")"
+  if [ "$GOT" != "$S_SHA" ]; then
+    echo "selfie_multiclass sha256 mismatch: got $GOT want $S_SHA" >&2; rm -f "$S_DEST.part"; exit 1
+  fi
+  mv "$S_DEST.part" "$S_DEST"
+fi
+echo "ok: $S_DEST ($(wc -c < "$S_DEST") bytes)"

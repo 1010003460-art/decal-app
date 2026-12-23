@@ -1,0 +1,469 @@
+package com.wancai.decal
+
+import android.graphics.Bitmap
+import android.graphics.BlendMode
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
+import com.wancai.decal.shared.Bg
+import com.wancai.decal.shared.BgKind
+import com.wancai.decal.shared.DecalDoc
+import com.wancai.decal.shared.Layer
+import com.wancai.decal.shared.LayerKind
+import com.wancai.decal.shared.TextSpec
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
+
+/** 图片资源提供者：由控制器实现（按图层取位图 / 照片 / 去黑状态）。 */
+interface LayerAssets {
+    fun photoBitmap(): Bitmap?
+    fun bitmapFor(layer: Layer): Bitmap?
+}
+
+/**
+ * 文档 → Canvas 的统一绘制（预览与导出共用同一套绘制，保证所见即所得）。
+ * 图层四角按 4 点透视矩阵映射到目标画布矩形；背景支持场景照片 / 单色 / 透明棋盘格。
+ */
+object DocRenderer {
+
+    private val photoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    fun blendModeOf(i: Int): BlendMode = when (i.coerceIn(0, 26)) {
+        2 -> BlendMode.DARKEN
+        3, 5 -> BlendMode.MULTIPLY
+        4 -> BlendMode.COLOR_BURN
+        7, 11 -> BlendMode.LIGHTEN
+        8, 10, 22 -> BlendMode.SCREEN
+        9 -> BlendMode.COLOR_DODGE
+        12, 16 -> BlendMode.OVERLAY
+        13 -> BlendMode.SOFT_LIGHT
+        14, 15, 17, 18 -> BlendMode.HARD_LIGHT
+        19, 21 -> BlendMode.DIFFERENCE
+        20 -> BlendMode.EXCLUSION
+        23 -> BlendMode.HUE
+        24 -> BlendMode.SATURATION
+        25 -> BlendMode.COLOR
+        26 -> BlendMode.LUMINOSITY
+        else -> BlendMode.SRC_OVER
+    }
+
+    /** 让位图按 cover 方式铺满目标矩形（居中裁切）。 */
+    fun drawPhotoCover(canvas: Canvas, rect: RectF, bmp: Bitmap, paint: Paint = photoPaint) {
+        val bw = bmp.width.toFloat(); val bh = bmp.height.toFloat()
+        if (bw <= 0f || bh <= 0f || rect.width() <= 0f || rect.height() <= 0f) return
+        val scale = maxOf(rect.width() / bw, rect.height() / bh)
+        val sw = rect.width() / scale
+        val sh = rect.height() / scale
+        val sx = (bw - sw) / 2f
+        val sy = (bh - sh) / 2f
+        val src = Rect((sx).toInt(), (sy).toInt(), (sx + sw).toInt().coerceAtLeast((sx).toInt() + 1), (sy + sh).toInt().coerceAtLeast((sy).toInt() + 1))
+        canvas.drawBitmap(bmp, src, rect, paint)
+    }
+
+    /** 预览：深色工作区 + 画布背景（照片 / 单色 / 透明棋盘格 / 透明外框）。 */
+    fun drawPreviewBackdrop(
+        canvas: Canvas, rect: RectF, bg: Bg?, assets: LayerAssets,
+        grayscale: Boolean = false, grid: Boolean = false, density: Float = 1f,
+    ) {
+        // 工作区底
+        canvas.drawColor(0xFF0A0C11.toInt())
+        canvas.save()
+        canvas.clipRect(rect)
+        when {
+            bg == null -> drawChecker(canvas, rect, density)
+            bg.kind == BgKind.SOLID -> canvas.drawColor(bg.color.toInt())
+            else -> {
+                val bmp = assets.photoBitmap()
+                if (bmp != null) {
+                    val p = Paint(photoPaint)
+                    if (grayscale) {
+                        val cm = android.graphics.ColorMatrix()
+                        cm.setSaturation(0.12f)
+                        // 稍微提亮，贴近原型的深度预览灰度观感
+                        val bright = android.graphics.ColorMatrix()
+                        bright.setScale(1.06f, 1.06f, 1.06f, 1f)
+                        cm.postConcat(bright)
+                        p.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+                    }
+                    drawPhotoCover(canvas, rect, bmp, p)
+                } else {
+                    drawSceneFallback(canvas, rect)
+                }
+            }
+        }
+        canvas.restore()
+        if (grid) drawGrid(canvas, rect, density)
+        // 画布外框
+        val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 1f * density; color = 0x26FFFFFF
+        }
+        canvas.drawRect(rect, bp)
+    }
+
+    /** 导出：只画背景（solid / scene 照片），透明背景留空。 */
+    fun drawExportBackdrop(canvas: Canvas, w: Int, h: Int, bg: Bg?, assets: LayerAssets, opaque: Boolean) {
+        val rect = RectF(0f, 0f, w.toFloat(), h.toFloat())
+        when {
+            bg == null -> if (opaque) canvas.drawColor(Color.WHITE)
+            bg.kind == BgKind.SOLID -> canvas.drawColor(bg.color.toInt())
+            else -> {
+                val bmp = assets.photoBitmap()
+                if (bmp != null) drawPhotoCover(canvas, rect, bmp)
+                else if (opaque) drawSceneFallback(canvas, rect)
+                // PNG 且无照片：保留透明底
+            }
+        }
+    }
+
+    /**
+     * 内置场景插画（无照片时的场景背景，对应原型 SVG：墙面 / 踢脚线 / 地面 / 窗光 / 墙画）。
+     * 按 rect 等比铺满，保持与照片 cover 类似的观感。
+     */
+    fun drawSceneFallback(canvas: Canvas, rect: RectF) {
+        val w = rect.width(); val h = rect.height()
+        if (w <= 0f || h <= 0f) return
+        // 以 393×520 的原型画幅为基准等比 cover
+        val s = maxOf(w / 393f, h / 520f)
+        val ox = rect.left + (w - 393f * s) / 2f
+        val oy = rect.top + (h - 520f * s) / 2f
+        canvas.save()
+        canvas.clipRect(rect)
+        canvas.translate(ox, oy)
+        canvas.scale(s, s)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        // 墙面
+        p.shader = LinearGradient(0f, 0f, 393f, 520f, intArrayOf(0xFF3C4250.toInt(), 0xFF272C38.toInt(), 0xFF151820.toInt()), null, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, 393f, 402f, p)
+        p.shader = null
+        // 右侧暗柱
+        p.color = 0x8C0C0E14.toInt()
+        canvas.drawRect(316f, 0f, 393f, 402f, p)
+        p.color = 0x59000000
+        canvas.drawRect(310f, 0f, 316f, 402f, p)
+        // 踢脚线
+        p.color = 0xBF0D0F14.toInt()
+        canvas.drawRect(0f, 392f, 393f, 402f, p)
+        // 地面
+        p.shader = LinearGradient(0f, 402f, 0f, 520f, intArrayOf(0xFF2A2521.toInt(), 0xFF100F12.toInt()), null, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 402f, 393f, 520f, p)
+        p.shader = null
+        p.style = Paint.Style.STROKE; p.strokeWidth = 1f
+        p.color = 0x0DFFFFFF
+        canvas.drawLine(0f, 442f, 393f, 432f, p)
+        canvas.drawLine(0f, 478f, 393f, 462f, p)
+        p.style = Paint.Style.FILL
+        // 窗光
+        p.shader = RadialGradient(104f, 118f, 180f, intArrayOf(0x80FFE3B8.toInt(), 0x1FFFD9A8, 0x00FFD9A8.toInt()), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        canvas.drawOval(RectF(104f - 236f, 118f - 184f, 104f + 236f, 118f + 184f), p)
+        p.shader = null
+        // 斜射光束
+        val beam = Path().apply { moveTo(42f, 0f); lineTo(150f, 0f); lineTo(246f, 402f); lineTo(92f, 402f); close() }
+        p.color = 0x0EFFE2B8
+        canvas.drawPath(beam, p)
+        // 墙上小画框
+        p.color = 0x801A1E27.toInt()
+        canvas.drawRoundRect(RectF(48f, 92f, 122f, 188f), 2f, 2f, p)
+        p.color = 0x80252B37.toInt()
+        canvas.drawRect(56f, 100f, 114f, 180f, p)
+        p.color = 0x8039404F.toInt()
+        val pic = Path().apply {
+            moveTo(56f, 162f); lineTo(78f, 132f); lineTo(96f, 152f); lineTo(108f, 138f); lineTo(114f, 180f); lineTo(56f, 180f); close()
+        }
+        canvas.drawPath(pic, p)
+        // 底部柔和渐暗，让前景元素更突出
+        p.shader = LinearGradient(0f, 300f, 0f, 520f, 0x00000000, 0x66000000, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 300f, 393f, 520f, p)
+        p.shader = null
+        // 暗角
+        p.shader = RadialGradient(196.5f, 250f, 320f, intArrayOf(0x00000000, 0x3D000000), floatArrayOf(0.55f, 1f), Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, 393f, 520f, p)
+        p.shader = null
+        canvas.restore()
+    }
+
+    private fun drawChecker(canvas: Canvas, rect: RectF, density: Float) {
+        val cell = 10f * density
+        val a = Paint().apply { color = 0xFF161922.toInt() }
+        val b = Paint().apply { color = 0xFF1E232D.toInt() }
+        canvas.drawRect(rect, a)
+        var y = rect.top; var row = 0
+        while (y < rect.bottom) {
+            var x = rect.left; var col = 0
+            while (x < rect.right) {
+                if ((row + col) % 2 == 1) canvas.drawRect(x, y, min(x + cell, rect.right), min(y + cell, rect.bottom), b)
+                x += cell; col++
+            }
+            y += cell; row++
+        }
+    }
+
+    private fun drawGrid(canvas: Canvas, rect: RectF, density: Float) {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x14FFFFFF; strokeWidth = 1f }
+        val step = 24f * density
+        var x = rect.left + step
+        while (x < rect.right) { canvas.drawLine(x, rect.top, x, rect.bottom, p); x += step }
+        var y = rect.top + step
+        while (y < rect.bottom) { canvas.drawLine(rect.left, y, rect.right, y, p); y += step }
+    }
+
+    /** 在 rect 内按图层顺序绘制所有可见元素。 */
+    fun drawDoc(canvas: Canvas, doc: DecalDoc, projectW: Int, projectH: Int, rect: RectF, assets: LayerAssets, preview: Boolean) {
+        if (projectW <= 0 || projectH <= 0) return
+        val sx = rect.width() / projectW
+        val sy = rect.height() / projectH
+        canvas.save()
+        canvas.clipRect(rect)
+        for (l in doc.renderOrder()) {
+            if (l.quad.size != 4) continue
+            val bw = l.bw.toFloat().coerceAtLeast(1f)
+            val bh = l.bh.toFloat().coerceAtLeast(1f)
+            val src = floatArrayOf(0f, 0f, bw, 0f, bw, bh, 0f, bh)
+            val dst = floatArrayOf(
+                rect.left + l.quad[0].x.toFloat() * sx, rect.top + l.quad[0].y.toFloat() * sy,
+                rect.left + l.quad[1].x.toFloat() * sx, rect.top + l.quad[1].y.toFloat() * sy,
+                rect.left + l.quad[2].x.toFloat() * sx, rect.top + l.quad[2].y.toFloat() * sy,
+                rect.left + l.quad[3].x.toFloat() * sx, rect.top + l.quad[3].y.toFloat() * sy,
+            )
+            val m = Matrix()
+            if (!m.setPolyToPoly(src, 0, dst, 0, 4)) continue
+            canvas.save()
+            canvas.concat(m)
+            drawLayerLocal(canvas, l, bw, bh, assets, preview)
+            canvas.restore()
+        }
+        canvas.restore()
+    }
+
+    private fun applyBlend(p: Paint, layer: Layer) {
+        p.blendMode = blendModeOf(layer.blend)
+    }
+
+    private fun drawLayerLocal(canvas: Canvas, l: Layer, bw: Float, bh: Float, assets: LayerAssets, preview: Boolean) {
+        val corner = when (l.kind) {
+            LayerKind.BADGE -> bh * 0.5f
+            LayerKind.IMAGE -> min(bw, bh) * 0.06f
+            LayerKind.SHAPE -> min(bw, bh) * 0.18f
+            else -> min(bw, bh) * 0.19f
+        }
+        // 接触阴影（本地坐标 0..bw × 0..bh，向下偏移）
+        if (l.contact > 0.0) {
+            val a = (l.contact * 0.62).toFloat().coerceIn(0f, 1f)
+            val sh = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb((a * 255).toInt(), 4, 6, 10); style = Paint.Style.FILL }
+            val spread = bh * 0.06f + 3f
+            val dy = bh * 0.07f
+            canvas.drawRoundRect(RectF(-spread, -spread + dy, bw + spread, bh + spread + dy), corner + spread, corner + spread, sh)
+            val sh2 = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb((a * 190).toInt(), 4, 6, 10); style = Paint.Style.FILL }
+            canvas.drawRoundRect(RectF(0f, bh * 0.08f, bw, bh + bh * 0.08f), corner, corner, sh2)
+        }
+
+        canvas.save()
+
+        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { applyBlend(this, l) }
+        when (l.kind) {
+            LayerKind.IMAGE -> drawImageLayer(canvas, l, bw, bh, corner, assets, bodyPaint)
+            LayerKind.FOLDER -> {}
+            LayerKind.TEXT -> drawTextLayer(canvas, l, bw, bh, bodyPaint)
+            else -> {
+                if (l.textApplied) {
+                    drawTextLayer(canvas, l, bw, bh, bodyPaint)
+                } else if (l.kind == LayerKind.STICKER && l.src != null && assets.bitmapFor(l) != null) {
+                    drawImageLayer(canvas, l, bw, bh, corner, assets, bodyPaint)
+                } else {
+                    drawShapeArt(canvas, l, bw, bh, corner, bodyPaint)
+                }
+            }
+        }
+        canvas.restore()
+
+        // 表面融合渐变（在元素之上，按 shade 决定压暗强度）
+        if (l.shade < 0.999) {
+            val k = (1.0 - l.shade).coerceIn(0.0, 1.0).toFloat() * 0.85f
+            if (k > 0.005f) {
+                val sh = Paint(Paint.ANTI_ALIAS_FLAG).apply { applyBlend(this, l) }
+                val maxA = (k * 0.90f * 255).toInt().coerceIn(0, 255)
+                sh.shader = LinearGradient(0f, 0f, bw, bh, intArrayOf(Color.argb(0, 5, 6, 10), Color.argb(maxA, 5, 6, 10)), null, Shader.TileMode.CLAMP)
+                val p = Path()
+                p.addRoundRect(RectF(0f, 0f, bw, bh), corner, corner, Path.Direction.CW)
+                canvas.drawPath(p, sh)
+            }
+        }
+    }
+
+    private fun drawImageLayer(canvas: Canvas, l: Layer, bw: Float, bh: Float, corner: Float, assets: LayerAssets, paint: Paint) {
+        val bmp = assets.bitmapFor(l)
+        val path = Path().apply { addRoundRect(RectF(0f, 0f, bw, bh), corner, corner, Path.Direction.CW) }
+        canvas.save()
+        canvas.clipPath(path)
+        if (bmp != null) {
+            val scale = maxOf(bw / bmp.width, bh / bmp.height)
+            val sw = bw / scale; val sh = bh / scale
+            val sx = (bmp.width - sw) / 2f; val sy = (bmp.height - sh) / 2f
+            val src = Rect(sx.toInt(), sy.toInt(), (sx + sw).toInt().coerceAtLeast(sx.toInt() + 1), (sy + sh).toInt().coerceAtLeast(sy.toInt() + 1))
+            canvas.drawBitmap(bmp, src, RectF(0f, 0f, bw, bh), paint)
+        } else {
+            // 占位：渐变底 + 图片图标 + 名称
+            paint.shader = LinearGradient(0f, 0f, bw, bh, 0xFF2B3B55.toInt(), 0xFF16202E.toInt(), Shader.TileMode.CLAMP)
+            canvas.drawRect(0f, 0f, bw, bh, paint)
+            paint.shader = null
+            val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99FFFFFF.toInt(); textAlign = Paint.Align.CENTER }
+            tp.textSize = min(bw, bh) * 0.14f
+            tp.typeface = Typeface.DEFAULT_BOLD
+            canvas.drawText(l.name, bw / 2f, bh / 2f + tp.textSize * 0.35f, tp)
+        }
+        canvas.restore()
+        if (l.kind != LayerKind.IMAGE) {
+            // 自定义贴图：细描边保留贴纸感
+        }
+    }
+
+    private fun drawShapeArt(canvas: Canvas, l: Layer, bw: Float, bh: Float, corner: Float, paint: Paint) {
+        val rect = RectF(0f, 0f, bw, bh)
+        val isBadge = l.kind == LayerKind.BADGE
+        val isShape = l.kind == LayerKind.SHAPE
+        val colors = when {
+            isBadge -> intArrayOf(0xFF6FE9FF.toInt(), 0xFF2E9DF2.toInt(), 0xFF1557B8.toInt())
+            isShape -> intArrayOf(0xFFA091FF.toInt(), 0xFF6E8CFF.toInt(), 0xFF2CB7FF.toInt())
+            else -> intArrayOf(0xFFFF9A3D.toInt(), 0xFFFF5A5F.toInt(), 0xFFD9338F.toInt())
+        }
+        paint.shader = LinearGradient(0f, 0f, bw, bh, colors, null, Shader.TileMode.CLAMP)
+        canvas.drawRoundRect(rect, corner, corner, paint)
+        paint.shader = null
+
+        // 内部装饰
+        val deco = Paint(Paint.ANTI_ALIAS_FLAG).apply { applyBlend(this, l) }
+        val inset = when {
+            isBadge -> bh * 0.10f
+            isShape -> bh * 0.12f
+            else -> bh * 0.13f
+        }
+        val r2 = (corner - inset).coerceAtLeast(2f)
+        deco.style = Paint.Style.STROKE
+        deco.strokeWidth = (min(bw, bh) * 0.016f).coerceAtLeast(1.2f)
+        deco.color = 0x70FFFFFF
+        deco.pathEffect = android.graphics.DashPathEffect(floatArrayOf(4f, 3.4f), 0f)
+        canvas.drawRoundRect(RectF(inset * 0.65f, inset, bw - inset * 0.65f, bh - inset), r2, r2, deco)
+        deco.pathEffect = null
+        if (isShape) {
+            deco.style = Paint.Style.FILL
+            deco.color = 0x29FFFFFF
+            val tri = Path().apply {
+                moveTo(bw * 0.18f, 0f); lineTo(bw * 0.40f, 0f); lineTo(bw * 0.16f, bh); lineTo(bw * 0.0f, bh); close()
+            }
+            canvas.save(); canvas.clipPath(Path().apply { addRoundRect(rect, corner, corner, Path.Direction.CW) })
+            canvas.drawPath(tri, deco); canvas.restore()
+        } else if (!isBadge) {
+            // 左上两个小圆点（贴纸装饰）
+            deco.style = Paint.Style.FILL
+            deco.color = 0xCCFFFFFF.toInt()
+            canvas.drawCircle(bw * 0.085f, bh * 0.18f, bh * 0.032f, deco)
+            deco.color = 0x66FFFFFF
+            canvas.drawCircle(bw * 0.12f, bh * 0.18f, bh * 0.032f, deco)
+        } else {
+            deco.style = Paint.Style.FILL
+            deco.color = 0xC7FFFFFF.toInt()
+            canvas.drawCircle(bw * 0.16f, bh * 0.24f, min(bw, bh) * 0.04f, deco)
+        }
+
+        // 标题文字
+        val spec = l.text ?: when {
+            isBadge -> TextSpec(text = "NEW", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+            isShape -> TextSpec(text = "色块", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+            else -> TextSpec(text = "小图", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+        }
+        drawTextSpec(canvas, spec, bw, bh, paint, l.blend, titleBox = !isShape)
+        if (!isBadge && !isShape) {
+            val cap = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                applyBlend(this, l); color = 0xDBFFFFFF.toInt(); textAlign = Paint.Align.CENTER
+                textSize = (bh * 0.10f).coerceAtLeast(5f); typeface = Typeface.DEFAULT_BOLD
+            }
+            canvas.drawText("XIU GE XIAO TU", bw / 2f, bh * 0.80f, cap)
+        }
+    }
+
+    private fun drawTextLayer(canvas: Canvas, l: Layer, bw: Float, bh: Float, paint: Paint) {
+        val spec = l.text ?: TextSpec(
+            text = when (l.kind) {
+                LayerKind.TEXT -> "新文字"
+                LayerKind.BADGE -> "NEW"
+                else -> "小图"
+            },
+            fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = if (l.kind == LayerKind.TEXT) 1 else 0,
+            strokeWidth = 6.0, strokeColor = 0xFF111827,
+        )
+        drawTextSpec(canvas, spec, bw, bh, paint, l.blend, titleBox = false)
+    }
+
+    /**
+     * 按 TextSpec 画文字（方向、字号、粗体、单色/渐变填充、无/单色/渐变描边）。
+     * 字号公式与原型一致：22 + size/200*28，再按框高/宽缩放。
+     */
+    fun drawTextSpec(canvas: Canvas, spec: TextSpec, bw: Float, bh: Float, basePaint: Paint, blend: Int, titleBox: Boolean) {
+        val txt = spec.text.trim()
+        if (txt.isEmpty()) return
+        val k = if (titleBox) min(bw / 190f, bh / 84f) else min(bw / 190f, bh / 84f)
+        var fontPx = (22f + (spec.fontSize.toFloat() / 200f) * 28f) * k.coerceAtLeast(0.45f)
+        val fill = Paint(basePaint).apply {
+            blendMode = blendModeOf(blend)
+            textAlign = Paint.Align.CENTER
+            textSize = fontPx
+            typeface = if (spec.bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            letterSpacing = 0.02f
+            style = Paint.Style.FILL
+        }
+        // 超宽自动缩字号
+        val maxW = bw * 0.88f
+        val w0 = fill.measureText(txt)
+        if (w0 > maxW && w0 > 0f) {
+            val f = (maxW / w0).coerceIn(0.35f, 1f)
+            fontPx *= f
+            fill.textSize = fontPx
+        }
+        val cy = if (titleBox) bh * 0.48f else bh * 0.52f
+        val fm = fill.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) / 2f
+
+        // 渐变 helper（角度：90 = 自上而下，按原型渐变方向）
+        fun shaderFor(c1: Long, c2: Long, angle: Double): Shader {
+            val r = Math.toRadians(angle - 90.0)
+            val dx = cos(r).toFloat(); val dy = sin(r).toFloat()
+            val len = (kotlin.math.abs(dx) * bw + kotlin.math.abs(dy) * bh) * 0.5f
+            return LinearGradient(bw / 2f - dx * len, bh / 2f - dy * len, bw / 2f + dx * len, bh / 2f + dy * len,
+                c1.toInt(), c2.toInt(), Shader.TileMode.CLAMP)
+        }
+
+        val bgFull = titleBox
+        if (spec.strokeMode != 0) {
+            val sp = Paint(fill).apply { style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND; strokeCap = Paint.Cap.ROUND }
+            sp.strokeWidth = (spec.strokeWidth * 0.22f * k).toFloat().coerceAtLeast(0.6f)
+            if (spec.strokeMode == 2) sp.shader = shaderFor(spec.strokeColor, spec.strokeColor2, spec.strokeAngle)
+            else sp.color = spec.strokeColor.toInt()
+            canvas.drawText(txt, bw / 2f, baseline, sp)
+        }
+        if (spec.fillGradient) fill.shader = shaderFor(spec.fillColor, spec.fillColor2, spec.fillAngle)
+        else fill.color = spec.fillColor.toInt()
+        canvas.drawText(txt, bw / 2f, baseline, fill)
+        if (bgFull) { /* keep title centered */ }
+    }
+
+    /** 无位图时的图层占位色（图层面板缩略图/列表小图标用）。 */
+    fun layerAccent(l: Layer): Int = when (l.kind) {
+        LayerKind.STICKER -> 0xFFFF8A5B.toInt()
+        LayerKind.TEXT -> 0xFF5FE3F7.toInt()
+        LayerKind.BADGE -> 0xFF31A8FF.toInt()
+        LayerKind.SHAPE -> 0xFF8C7CFF.toInt()
+        LayerKind.IMAGE -> 0xFF53C08A.toInt()
+        LayerKind.FOLDER -> 0xFFFFC46E.toInt()
+    }
+}
