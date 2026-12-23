@@ -19,7 +19,8 @@ import kotlin.math.sqrt
  * 处理链（顺序固定）：
  *   1. 五官液化：基于 FaceMesh 478 点的高斯位移场，双线性反向采样（只在人脸 ROI 内）
  *   2. 皮肤区域：5×5 双边保边磨皮 + YCbCr 匀肤/美白 + 肤色预设换色（只作用于皮肤掩码）
- *   3. 唇部区域：478 点外/内唇环多边形填充，把嘴唇换成指定纯色（3×3 超采样抗锯齿）
+ *   3. 唇部区域：478 点外/内唇环多边形，口红按「相对色度平移 + 亮度比例缩放」半透明染色，
+ *      目标色混入唇周肤色基调，5px 柔边羽化融入皮肤，保留全部唇纹与明暗层次
  *
  * 所有强度都乘以皮肤掩码（或高斯权重），由参数 0..1 线性控制；参数全 0 直接返回原图引用。
  */
@@ -277,9 +278,11 @@ object RetouchEngine {
     // ---------------------------------------------------------------- 纯色唇色
 
     /**
-     * 纯色唇色：478 点外唇环填色、内唇环扣口腔，4×4 超采样（3px 范围）柔化边缘。
-     * 在 YCbCr 空间换色度、保留原唇 70% 明暗起伏（唇纹/唇峰/高光不被抹平），
-     * 避免直接 RGB 覆盖产生的「贴纸感」。
+     * 半透明口红：不再把唇部色度收敛到目标纯色，而是按「相对平移」叠加，让口红融进唇部皮肤：
+     *   - 目标色先混入唇周肤色基调（16%），同一色号在不同肤色上呈色不同
+     *   - 亮度按 yRatio 比例缩放，色度按 dCb/dCr 平移，100% 保留原唇血色、唇纹与高光
+     *   - 6×6 超采样 ±2.5px 柔边 + smoothstep，唇缘薄、中央厚，自然过渡进皮肤
+     *   - 内唇环扣口腔，张嘴不染牙齿
      */
     private fun lipColor(
         pix: IntArray, w: Int, h: Int, facePts: FloatArray, geo: FaceGeo?, p: RetouchParams,
@@ -287,57 +290,107 @@ object RetouchEngine {
         val outer = LipGeo.polygon(facePts, w, h, geo, p, false) ?: return false
         val inner = LipGeo.polygon(facePts, w, h, geo, p, true)
         var bx0 = w.toFloat(); var by0 = h.toFloat(); var bx1 = -1f; var by1 = -1f
+        var cx = 0f; var cy = 0f
+        val nv = outer.size / 2
         var i = 0
         while (i < outer.size) {
             val x = outer[i]; val y = outer[i + 1]
             if (x < bx0) bx0 = x; if (x > bx1) bx1 = x
             if (y < by0) by0 = y; if (y > by1) by1 = y
+            cx += x; cy += y
             i += 2
         }
-        val x0 = max(0, bx0.toInt() - 2); val y0 = max(0, by0.toInt() - 2)
-        val x1 = min(w - 1, bx1.toInt() + 2); val y1 = min(h - 1, by1.toInt() + 2)
+        cx /= nv; cy /= nv
+        val pad = 8
+        val x0 = max(0, bx0.toInt() - pad); val y0 = max(0, by0.toInt() - pad)
+        val x1 = min(w - 1, bx1.toInt() + pad); val y1 = min(h - 1, by1.toInt() + pad)
         if (x1 <= x0 || y1 <= y0) return false
+
+        // 唇周皮肤环带（外唇沿唇心方向外扩），用来取这个人的肤色基调
+        val ringPush = max(5f, (bx1 - bx0) * 0.07f)
+        val skinPoly = FloatArray(outer.size)
+        i = 0
+        while (i < outer.size) {
+            val dx = outer[i] - cx; val dy = outer[i + 1] - cy
+            val len = sqrt(dx * dx + dy * dy)
+            val s = if (len > 0.01f) ringPush / len else 0f
+            skinPoly[i] = outer[i] + dx * s
+            skinPoly[i + 1] = outer[i + 1] + dy * s
+            i += 2
+        }
 
         val tr = (p.lipColor ushr 16 and 0xFF).toFloat()
         val tg = (p.lipColor ushr 8 and 0xFF).toFloat()
         val tb = (p.lipColor and 0xFF).toFloat()
-        val tY = 0.299f * tr + 0.587f * tg + 0.114f * tb
-        val tCb = -0.168736f * tr - 0.331264f * tg + 0.5f * tb + 128f
-        val tCr = 0.5f * tr - 0.418688f * tg - 0.081312f * tb + 128f
+        var tY = 0.299f * tr + 0.587f * tg + 0.114f * tb
+        var tCb = -0.168736f * tr - 0.331264f * tg + 0.5f * tb + 128f
+        var tCr = 0.5f * tr - 0.418688f * tg - 0.081312f * tb + 128f
         val kMax = p.lipColorStrength.coerceIn(0f, 1f)
         val bw = x1 - x0 + 1
         val alpha = FloatArray(bw * (y1 - y0 + 1))
 
-        // 先求每像素软覆盖率与唇部参考亮度，保住自然明暗层次
-        var sumAY = 0f
-        var sumA = 0f
+        var sumLY = 0f; var sumLCb = 0f; var sumLCr = 0f; var sumLA = 0f
+        var sumSY = 0f; var sumSCb = 0f; var sumSCr = 0f; var sumSA = 0f
+        val nearX0 = bx0.toInt() - 3; val nearX1 = bx1.toInt() + 3
+        val nearY0 = by0.toInt() - 3; val nearY1 = by1.toInt() + 3
+
+        // 6×6 超采样（±2.5px）：唇内求软覆盖率，唇外环带求肤色基调
         for (y in y0..y1) {
             for (x in x0..x1) {
-                var hits = 0
-                for (sy in 0 until 4) {
-                    val py = y - 1.25f + (sy + 0.5f) * 0.625f
-                    for (sx in 0 until 4) {
-                        val px = x - 1.25f + (sx + 0.5f) * 0.625f
-                        if (LipGeo.inside(outer, px, py) && (inner == null || !LipGeo.inside(inner, px, py))) hits++
+                var a = 0f
+                if (x >= nearX0 && x <= nearX1 && y >= nearY0 && y <= nearY1) {
+                    var hits = 0
+                    for (sy in 0 until 6) {
+                        val py = y - 2.5f + (sy + 0.5f) * (5f / 6f)
+                        for (sx in 0 until 6) {
+                            val px = x - 2.5f + (sx + 0.5f) * (5f / 6f)
+                            if (LipGeo.inside(outer, px, py) && (inner == null || !LipGeo.inside(inner, px, py))) hits++
+                        }
+                    }
+                    a = hits / 36f
+                    alpha[(y - y0) * bw + (x - x0)] = a
+                }
+                val c = pix[y * w + x]
+                val r = (c ushr 16 and 0xFF).toFloat()
+                val g = (c ushr 8 and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                val yc = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val cr = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                if (a > 0f) {
+                    sumLY += a * yc; sumLCb += a * cb; sumLCr += a * cr; sumLA += a
+                } else if (LipGeo.inside(skinPoly, x + 0.5f, y + 0.5f)) {
+                    val sw = FaceProtect.chromaWeight(yc, cb, cr)
+                    if (sw > 0.01f) {
+                        sumSY += sw * yc; sumSCb += sw * cb; sumSCr += sw * cr; sumSA += sw
                     }
                 }
-                if (hits == 0) continue
-                val a = hits / 16f
-                alpha[(y - y0) * bw + (x - x0)] = a
-                val c = pix[y * w + x]
-                sumAY += a * (0.299f * (c ushr 16 and 0xFF) + 0.587f * (c ushr 8 and 0xFF) + 0.114f * (c and 0xFF))
-                sumA += a
             }
         }
-        if (sumA <= 0f) return false
-        val refY = sumAY / sumA
+        if (sumLA <= 0f) return false
+        val refY = sumLY / sumLA
+        val refCb = sumLCb / sumLA
+        val refCr = sumLCr / sumLA
+        if (sumSA > 1f) {
+            val skinY = sumSY / sumSA
+            val skinCb = sumSCb / sumSA
+            val skinCr = sumSCr / sumSA
+            // 同一支口红带上个人肤色基调，不浮在皮肤表面
+            tY = tY * 0.90f + skinY * 0.10f
+            tCb = tCb * 0.84f + skinCb * 0.16f
+            tCr = tCr * 0.84f + skinCr * 0.16f
+        }
+        val dCb = (tCb - refCb).coerceIn(-50f, 50f)
+        val dCr = (tCr - refCr).coerceIn(-50f, 70f)
+        val yRatio = (tY / max(refY, 30f)).coerceIn(0.55f, 1.60f)
 
         val out = pix.copyOf()
         for (y in y0..y1) {
             for (x in x0..x1) {
-                val a = alpha[(y - y0) * bw + (x - x0)]
-                if (a <= 0f) continue
-                val k = kMax * a
+                val cov = alpha[(y - y0) * bw + (x - x0)]
+                if (cov <= 0f) continue
+                val sm = cov * cov * (3f - 2f * cov) // 唇缘薄、中央厚
+                val k = kMax * sm
                 val c = pix[y * w + x]
                 val r = (c ushr 16 and 0xFF).toFloat()
                 val g = (c ushr 8 and 0xFF).toFloat()
@@ -345,11 +398,10 @@ object RetouchEngine {
                 val y0c = 0.299f * r + 0.587f * g + 0.114f * b
                 val cb0 = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
                 val cr0 = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
-                // 目标亮度叠加原唇明暗起伏（70%），色度以目标色为主并留 8% 原色差
-                val targetY = tY + (y0c - refY) * 0.70f
-                val Y = y0c + (targetY - y0c) * k
-                val Cb = cb0 + (tCb - cb0) * k * 0.92f
-                val Cr = cr0 + (tCr - cr0) * k * 0.92f
+                // 相对缩放 + 平移：保留 100% 原唇明暗、唇纹与血色变化
+                val Y = y0c * (1f + (yRatio - 1f) * k)
+                val Cb = cb0 + dCb * k
+                val Cr = cr0 + dCr * k
                 out[y * w + x] = (0xFF shl 24) or
                     ((Y + 1.402f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 16) or
                     ((Y - 0.344136f * (Cb - 128f) - 0.714136f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 8) or
