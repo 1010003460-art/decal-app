@@ -461,7 +461,7 @@ class MineScreen(
         addActionRow(c5, "隐私政策 / 用户协议", "本地处理说明与订阅条款") {
             AlertDialog.Builder(context)
                 .setTitle("隐私政策 / 用户协议（摘要）")
-                .setMessage("· 照片与贴花素材仅在本机处理，不上传原图与贴花内容。\n· 导出文件保存至本机相册 Pictures/XiuGeXiaoTu；免费版导出最长边上限 2048 px，Pro 解锁至 4096 px。\n· Pro 会员为云端账号权益：通过兑换码开通，权益与当前登录手机号账号绑定，可在「订阅与权益」查看有效期与订单，换机登录同一账号自动恢复。\n· 兑换码由官方 / 开发者发放，每个兑换码仅可使用一次，已使用的兑换码不可重复兑换。\n· 匿名使用统计可在「我的」中随时关闭。")
+                .setMessage("· 照片与贴花素材仅在本机处理，不上传原图与贴花内容。\n· 导出文件保存至本机相册 Pictures/XiuGeXiaoTu；免费版导出最长边上限 2048 px，Pro 解锁至 4096 px。\n· Pro 会员为云端账号权益：通过兑换码开通，权益与当前登录手机号账号绑定，可在「订阅与权益」查看有效期与订单，换机登录同一账号自动恢复。\n· 兑换码由官方 / 开发者发放，每个兑换码仅可使用一次，已使用的兑换码不可重复兑换。\n· 匿名使用统计可在「我的」中随时关闭。\n· 端侧唇部分割模型：EasyPortrait（hukenovs/easyportrait），按「Public license with attribution and conditions reserved」许可署名使用，详见 github.com/hukenovs/easyportrait。")
                 .setPositiveButton("知道了", null)
                 .show()
         }

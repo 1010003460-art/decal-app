@@ -1138,7 +1138,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     if (params.isIdentity) { retouchBmp = null; retouchFor = RetouchParams.NONE; continue }
                     val t0 = SystemClock.uptimeMillis()
                     val out = try {
-                        RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), params, RetouchEngine.PREVIEW_MAX_SIDE)
+                        RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), model.lipMask, params, RetouchEngine.PREVIEW_MAX_SIDE)
                     } catch (e: Exception) {
                         android.util.Log.w("Decal", "retouch failed", e)
                         null
@@ -1204,7 +1204,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         val p = doc.retouch
                         if (p.isIdentity) return base
                         return try {
-                            RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), p, maxOf(w, h))
+                            RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), model.lipMask, p, maxOf(w, h))
                         } catch (e: Exception) {
                             android.util.Log.w("Decal", "export retouch failed", e)
                             base

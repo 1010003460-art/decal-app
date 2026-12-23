@@ -141,6 +141,14 @@ class DecalModel(
     @Volatile var skinMask: SkinMask? = null
         private set
 
+    /** 唇红语义分割（EasyPortrait SegFormer-B0 512，端侧离线；全角度统一唇区来源）。 */
+    private val lipSeg by lazy { LipSegmenter(app) }
+    var lastLipMs = -1L
+        private set
+    /** 最近一次载入照片的唇红掩码（无人脸唇 / 模型不可用为 null）。 */
+    @Volatile var lipMask: LipMask? = null
+        private set
+
     /** 主脸 478×3 归一化关键点（贴花深度源用）；无人脸为 null。 */
     fun primaryFacePts(): FloatArray? = faceLandmarks.firstOrNull()?.pts
 
@@ -537,6 +545,19 @@ class DecalModel(
                 "Decal",
                 "skin infer ${lastSkinMs}ms ok=${skin != null} avail=${skinSeg.isAvailable} err=${skinSeg.initError} dims=${skin?.w}x${skin?.h}"
             )
+            stage("正在识别唇部…", 79)
+            val tL = SystemClock.uptimeMillis()
+            val lip = try {
+                lipSeg.lips(bmp, allFaceList.firstOrNull()?.pts)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "lip seg failed", e)
+                null
+            }
+            lastLipMs = SystemClock.uptimeMillis() - tL
+            android.util.Log.i(
+                "Decal",
+                "lip infer ${lastLipMs}ms ok=${lip != null} avail=${lipSeg.isAvailable} err=${lipSeg.initError} dims=${lip?.w}x${lip?.h}"
+            )
             stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
             val aw = w.toDouble()
@@ -597,7 +618,7 @@ class DecalModel(
             stage("正在准备画布…", 96)
             main.post {
                 photoBitmap = bmp
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, allFaceList, foldRun, autoQuad, skin)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, allFaceList, foldRun, autoQuad, skin, lip)
                 busy = false
                 progressLabel = ""
                 progress = 0
@@ -609,7 +630,7 @@ class DecalModel(
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
         grayImg: GrayImage?, faceList: List<FaceLandmarks>, allFaceList: List<FaceLandmarks>,
-        foldRun: FoldRun, autoQuad: List<Pt>?, skin: SkinMask?,
+        foldRun: FoldRun, autoQuad: List<Pt>?, skin: SkinMask?, lip: LipMask?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
@@ -617,6 +638,7 @@ class DecalModel(
         faceLandmarks = faceList
         beautyFaceLandmarks = allFaceList
         skinMask = skin
+        lipMask = lip
         foldGen++
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes

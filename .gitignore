@@ -120,10 +120,24 @@ test/_rt_lip2/
 test/_rt_lip_analyze.py
 test/_rt_lip_report.txt
 test/_lip_*.png
+# test/_diag_a90_v11* / test/_diag_v11* / test/_diag_a90_v12*  极端侧脸唇色漏涂修复前后诊断图与量化脚本，仅本地验证
+test/_diag_a90_v11.png
+test/_diag_a90_v11.py
+test/_diag_a90_v12*.py
+test/_diag_a90_v13.py
+test/_diag_a90_v14*.py
+test/_diag_v11_contact.png
+test/_diag_v12_mark.npy
+test/_diag_v11/
 test/_a90_pts.png
 test/face_angle_*.png
 test/_tmp_*.png
 test/_front_v3.png
 test/_scan_faces.png
 test/_web_faces.png
+# EasyPortrait 唇部分割模型转换与本地实测产物（仅本地验证，成品模型放 assets）
+test/_glr/
+test/_glr_*.py
+test/_diag_lipchain.py
+test/_pylibs/
 searched-images/
