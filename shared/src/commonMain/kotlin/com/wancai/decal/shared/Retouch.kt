@@ -291,7 +291,7 @@ object RetouchGeo {
     }
 }
 
-/** 肤色预设：在 YCbCr 空间把皮肤色度向目标收敛，保留 Y 明暗层次（立体感不丢）。 */
+/** 肤色预设：在 YCbCr 空间收敛整体肤色，并恢复局部血色与明暗起伏，使换肤融进皮肤。 */
 data class SkinTonePreset(
     val id: Int,
     val name: String,
