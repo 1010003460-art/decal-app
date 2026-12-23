@@ -99,6 +99,11 @@ class SkinSegmenter(private val context: Context) {
             try {
                 val face = masks.getOrNull(faceIdx) ?: return null
                 val body = masks.getOrNull(bodyIdx)
+                // 非皮肤类（background / hair / clothes / others）：用来压低眉毛、胡须、眼白、牙齿处的皮肤概率
+                val others = masks.mapIndexedNotNull { idx, m ->
+                    if (idx == faceIdx || idx == bodyIdx) null
+                    else ByteBufferExtractor.extract(m).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                }
                 val w = face.width
                 val h = face.height
                 val n = w * h
@@ -112,14 +117,17 @@ class SkinSegmenter(private val context: Context) {
                 var maxV = 0f
                 var cover = 0
                 for (i in 0 until n) {
-                    var v = fb.get(i)
-                    if (bb != null && bb.remaining() > i) v += bb.get(i)
-                    v = v.coerceIn(0f, 1f)
+                    val skinP = fb.get(i) + (if (bb != null && bb.remaining() > i) bb.get(i) else 0f)
+                    var otherP = 0f
+                    for (ob in others) if (ob.remaining() > i) otherP = maxOf(otherP, ob.get(i))
+                    // 非皮肤类概率越高，皮肤权重越低；再做软阈值去掉低概率边缘渗色
+                    var v = (skinP * (1f - otherP)).coerceIn(0f, 1f)
+                    v = ((v - 0.14f) / 0.72f).coerceIn(0f, 1f)
                     if (v > maxV) maxV = v
                     if (v >= 0.5f) cover++
                     out[i] = (v * 255f).roundToInt().coerceIn(0, 255).toByte()
                 }
-                Log.i("Decal", "skin mask ${w}x$h max=%.3f cover=%.1f%%".format(maxV, 100.0 * cover / n))
+                Log.i("Decal", "skin mask ${w}x$h max=%.3f cover=%.1f%% nonSkin=${others.size}".format(maxV, 100.0 * cover / n))
                 if (maxV < SKIN_MIN) null else SkinMask(w, h, out)
             } finally {
                 masks.forEach { it.close() }

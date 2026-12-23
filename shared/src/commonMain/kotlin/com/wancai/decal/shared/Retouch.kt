@@ -371,3 +371,105 @@ object LipGeo {
         return hit
     }
 }
+
+/**
+ * 五官与毛发保护：皮肤分割在 256×256 上会把眉毛/胡须/眼白/牙齿边缘掺进 face-skin 概率，
+ * 换肤/磨皮/美白前叠加「几何排除 + 肤色色度门限」双重过滤，只让真正的皮肤参与。
+ */
+object FaceProtect {
+
+    /** 肤色色度门限：眼白/牙齿接近中性色、眉毛/胡子偏暗低饱和，权重趋近 0。 */
+    fun chromaWeight(y: Float, cb: Float, cr: Float): Float {
+        val dcb = (cb - 106f) / 22f
+        val dcr = (cr - 148f) / 18f
+        val d = sqrt(dcb * dcb + dcr * dcr)
+        val chroma = ((1.30f - d) / 0.50f).coerceIn(0f, 1f)
+        val dark = ((y - 52f) / 38f).coerceIn(0f, 1f)
+        val bright = ((242f - y) / 22f).coerceIn(0f, 1f)
+        return chroma * dark * bright
+    }
+
+    /** 预计算的五官排除区；逐像素查询零分配。 */
+    class Zones private constructor(
+        private val ellipses: FloatArray, // 每组 4 个：cx, cy, rx, ry（均为 u,v 归一化）
+        private val outerLip: FloatArray?,
+        private val lipBox: FloatArray?,  // x0,y0,x1,y1（像素），用于快速剔除唇部多边形判定
+    ) {
+        /** 1 = 不排除，0 = 完全排除（眼/眉/唇/口腔）。 */
+        fun keep(u: Float, v: Float, x: Float, y: Float): Float {
+            var k = 1f
+            var i = 0
+            while (i < ellipses.size) {
+                val ex = (u - ellipses[i]) / ellipses[i + 2]
+                val ey = (v - ellipses[i + 1]) / ellipses[i + 3]
+                val d2 = ex * ex + ey * ey
+                if (d2 < 1.54f) {
+                    k = minOf(k, ((sqrt(d2) - 0.88f) / 0.36f).coerceIn(0f, 1f))
+                }
+                i += 4
+            }
+            if (outerLip != null && lipBox != null && x >= lipBox[0] && x <= lipBox[2] && y >= lipBox[1] && y <= lipBox[3]) {
+                var hit = 0
+                for (sy in -1..1) for (sx in -1..1) {
+                    val px = x + (sx + 0.5f) / 3f
+                    val py = y + (sy + 0.5f) / 3f
+                    // 换肤保护要连嘴唇与口腔/牙齿一起排除，不扣内唇环
+                    if (LipGeo.inside(outerLip, px, py)) hit++
+                }
+                k *= 1f - hit / 9f
+            }
+            return k
+        }
+
+        companion object {
+            fun from(pts: FloatArray?, w: Int, h: Int, geo: FaceGeo?, p: RetouchParams?): Zones? {
+                if (pts == null || pts.size < 478 * 3 || w <= 0 || h <= 0) return null
+                val ys = h.toDouble() / w
+                val off = FloatArray(2)
+                fun uv(i: Int): DoubleArray {
+                    val ux = pts[i * 3].toDouble()
+                    val vy = pts[i * 3 + 1].toDouble()
+                    if (geo != null && p != null) {
+                        RetouchGeo.sampleOffset(geo, p, ux, vy, off)
+                        return doubleArrayOf(ux - off[0], vy - off[1])
+                    }
+                    return doubleArrayOf(ux, vy)
+                }
+                fun avg(ids: IntArray): DoubleArray {
+                    var su = 0.0; var sv = 0.0
+                    for (i in ids) { val q = uv(i); su += q[0]; sv += q[1] }
+                    return doubleArrayOf(su / ids.size, sv / ids.size)
+                }
+                val fw = geo?.faceW ?: run { val l = uv(234); val r = uv(454); abs(r[0] - l[0]) }
+                val fh = geo?.faceH ?: run { val t = uv(10); val b = uv(152); abs(b[1] - t[1]) * ys }
+                val eyeLw = geo?.eyeLW ?: (fw * 0.15)
+                val eyeRw = geo?.eyeRW ?: (fw * 0.15)
+                val el = avg(intArrayOf(33, 133, 7, 163, 144, 145, 153, 154, 155))
+                val er = avg(intArrayOf(263, 362, 249, 390, 373, 374, 380, 381, 382))
+                val bl = avg(intArrayOf(70, 63, 105, 66, 107, 108))
+                val br = avg(intArrayOf(300, 293, 334, 296, 299, 298))
+                fun ell(cx: Double, cyv: Double, rx: Double, ryu: Double): FloatArray =
+                    floatArrayOf(cx.toFloat(), cyv.toFloat(), rx.toFloat(), (ryu / ys).toFloat())
+                val ellipses = floatArrayOf(
+                    *ell(el[0], el[1], eyeLw * 0.72, eyeLw * 0.55),
+                    *ell(er[0], er[1], eyeRw * 0.72, eyeRw * 0.55),
+                    *ell(bl[0], bl[1], fw * 0.16, fh * 0.075),
+                    *ell(br[0], br[1], fw * 0.16, fh * 0.075),
+                )
+                val outerLip = LipGeo.polygon(pts, w, h, geo, p, false)
+                val lipBox = outerLip?.let { poly ->
+                    var x0 = w.toFloat(); var y0 = h.toFloat(); var x1 = -1f; var y1 = -1f
+                    var k = 0
+                    while (k < poly.size) {
+                        val px = poly[k]; val py = poly[k + 1]
+                        if (px < x0) x0 = px; if (px > x1) x1 = px
+                        if (py < y0) y0 = py; if (py > y1) y1 = py
+                        k += 2
+                    }
+                    floatArrayOf(x0 - 2f, y0 - 2f, x1 + 2f, y1 + 2f)
+                }
+                return Zones(ellipses, outerLip, lipBox)
+            }
+        }
+    }
+}

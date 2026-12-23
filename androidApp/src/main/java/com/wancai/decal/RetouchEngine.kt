@@ -2,6 +2,7 @@ package com.wancai.decal
 
 import android.graphics.Bitmap
 import com.wancai.decal.shared.FaceGeo
+import com.wancai.decal.shared.FaceProtect
 import com.wancai.decal.shared.LipGeo
 import com.wancai.decal.shared.RetouchGeo
 import com.wancai.decal.shared.RetouchParams
@@ -61,9 +62,10 @@ object RetouchEngine {
             cur = liquified
         }
 
-        // ---- 2. 皮肤区域：磨皮 + 匀肤 + 美白 + 换肤色 ----
+        // ---- 2. 皮肤区域：磨皮 + 匀肤 + 美白 + 换肤色（眼球/眉毛/胡须/牙齿受保护）----
         if (p.hasTone && skin != null) {
-            changed = tone(cur, w, h, skin, p) || changed
+            val zones = FaceProtect.Zones.from(facePts, w, h, geo, p)
+            changed = tone(cur, w, h, skin, zones, p) || changed
         }
 
         // ---- 3. 唇部区域：纯色唇色 ----
@@ -132,7 +134,9 @@ object RetouchEngine {
 
     // ---------------------------------------------------------------- 磨皮 + 匀肤 + 美白
 
-    private fun tone(pix: IntArray, w: Int, h: Int, skin: SkinMask, p: RetouchParams): Boolean {
+    private fun tone(
+        pix: IntArray, w: Int, h: Int, skin: SkinMask, zones: FaceProtect.Zones?, p: RetouchParams,
+    ): Boolean {
         // 皮肤包围盒（在 256 掩码上扫，映射回工作分辨率）
         var mx0 = skin.w; var my0 = skin.h; var mx1 = -1; var my1 = -1
         for (my in 0 until skin.h) {
@@ -162,9 +166,14 @@ object RetouchEngine {
                 val r = (c ushr 16 and 0xFF).toFloat()
                 val g = (c ushr 8 and 0xFF).toFloat()
                 val b = (c and 0xFF).toFloat()
-                sumY += 0.299f * r + 0.587f * g + 0.114f * b
-                sumCb += (-0.168736f * r - 0.331264f * g + 0.5f * b + 128f)
-                sumCr += (0.5f * r - 0.418688f * g - 0.081312f * b + 128f)
+                val yy = 0.299f * r + 0.587f * g + 0.114f * b
+                val cbv = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val crv = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                val wgt = FaceProtect.chromaWeight(yy, cbv, crv)
+                if (wgt < 0.3f) continue
+                sumY += yy * wgt
+                sumCb += cbv * wgt
+                sumCr += crv * wgt
                 cnt++
             }
         }
@@ -184,12 +193,19 @@ object RetouchEngine {
             val v = (y + 0.5f) / h
             for (x in x0..x1) {
                 val u = (x + 0.5f) / w
-                val m = skin.sample(u, v)
-                if (m < 0.02f) continue
+                val m0 = skin.sample(u, v)
+                if (m0 < 0.02f) continue
                 var c = pix[y * w + x]
                 var r = (c ushr 16 and 0xFF).toFloat()
                 var g = (c ushr 8 and 0xFF).toFloat()
                 var b = (c and 0xFF).toFloat()
+                // 五官几何 + 肤色色度双保护：眼球/眉毛/胡子/牙齿不参与任何肤色处理
+                val yRaw = 0.299f * r + 0.587f * g + 0.114f * b
+                val cbRaw = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val crRaw = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                val m = m0 * FaceProtect.chromaWeight(yRaw, cbRaw, crRaw) *
+                    (zones?.keep(u, v, x.toFloat(), y.toFloat()) ?: 1f)
+                if (m < 0.01f) continue
 
                 // ---- 双边磨皮 5×5（保边：色彩差越大权重越小，眉毛/发际/轮廓自然不被糊）----
                 if (smoothK > 0f) {
@@ -261,8 +277,9 @@ object RetouchEngine {
     // ---------------------------------------------------------------- 纯色唇色
 
     /**
-     * 用 478 点外唇环填色、内唇环扣口腔，3×3 超采样柔化边缘。
-     * 纯色按强度线性混合：100% 即纯色口红，低强度为自然染唇。
+     * 纯色唇色：478 点外唇环填色、内唇环扣口腔，4×4 超采样（3px 范围）柔化边缘。
+     * 在 YCbCr 空间换色度、保留原唇 70% 明暗起伏（唇纹/唇峰/高光不被抹平），
+     * 避免直接 RGB 覆盖产生的「贴纸感」。
      */
     private fun lipColor(
         pix: IntArray, w: Int, h: Int, facePts: FloatArray, geo: FaceGeo?, p: RetouchParams,
@@ -284,29 +301,59 @@ object RetouchEngine {
         val tr = (p.lipColor ushr 16 and 0xFF).toFloat()
         val tg = (p.lipColor ushr 8 and 0xFF).toFloat()
         val tb = (p.lipColor and 0xFF).toFloat()
+        val tY = 0.299f * tr + 0.587f * tg + 0.114f * tb
+        val tCb = -0.168736f * tr - 0.331264f * tg + 0.5f * tb + 128f
+        val tCr = 0.5f * tr - 0.418688f * tg - 0.081312f * tb + 128f
         val kMax = p.lipColorStrength.coerceIn(0f, 1f)
-        val out = pix.copyOf()
+        val bw = x1 - x0 + 1
+        val alpha = FloatArray(bw * (y1 - y0 + 1))
 
+        // 先求每像素软覆盖率与唇部参考亮度，保住自然明暗层次
+        var sumAY = 0f
+        var sumA = 0f
         for (y in y0..y1) {
             for (x in x0..x1) {
                 var hits = 0
-                for (sy in -1..1) {
-                    val py = y + (sy + 0.5f) / 3f
-                    for (sx in -1..1) {
-                        val px = x + (sx + 0.5f) / 3f
+                for (sy in 0 until 4) {
+                    val py = y - 1.25f + (sy + 0.5f) * 0.625f
+                    for (sx in 0 until 4) {
+                        val px = x - 1.25f + (sx + 0.5f) * 0.625f
                         if (LipGeo.inside(outer, px, py) && (inner == null || !LipGeo.inside(inner, px, py))) hits++
                     }
                 }
                 if (hits == 0) continue
-                val k = kMax * (hits / 9f)
+                val a = hits / 16f
+                alpha[(y - y0) * bw + (x - x0)] = a
+                val c = pix[y * w + x]
+                sumAY += a * (0.299f * (c ushr 16 and 0xFF) + 0.587f * (c ushr 8 and 0xFF) + 0.114f * (c and 0xFF))
+                sumA += a
+            }
+        }
+        if (sumA <= 0f) return false
+        val refY = sumAY / sumA
+
+        val out = pix.copyOf()
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val a = alpha[(y - y0) * bw + (x - x0)]
+                if (a <= 0f) continue
+                val k = kMax * a
                 val c = pix[y * w + x]
                 val r = (c ushr 16 and 0xFF).toFloat()
                 val g = (c ushr 8 and 0xFF).toFloat()
                 val b = (c and 0xFF).toFloat()
+                val y0c = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb0 = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val cr0 = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                // 目标亮度叠加原唇明暗起伏（70%），色度以目标色为主并留 8% 原色差
+                val targetY = tY + (y0c - refY) * 0.70f
+                val Y = y0c + (targetY - y0c) * k
+                val Cb = cb0 + (tCb - cb0) * k * 0.92f
+                val Cr = cr0 + (tCr - cr0) * k * 0.92f
                 out[y * w + x] = (0xFF shl 24) or
-                    ((r + (tr - r) * k).roundToInt().coerceIn(0, 255) shl 16) or
-                    ((g + (tg - g) * k).roundToInt().coerceIn(0, 255) shl 8) or
-                    (b + (tb - b) * k).roundToInt().coerceIn(0, 255)
+                    ((Y + 1.402f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 16) or
+                    ((Y - 0.344136f * (Cb - 128f) - 0.714136f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 8) or
+                    (Y + 1.772f * (Cb - 128f)).roundToInt().coerceIn(0, 255)
             }
         }
         System.arraycopy(out, 0, pix, 0, out.size)
