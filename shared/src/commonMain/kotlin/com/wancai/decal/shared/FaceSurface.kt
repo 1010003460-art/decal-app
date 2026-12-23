@@ -145,6 +145,48 @@ object FaceSurface {
     /** 接触阴影（唇下 / 下颌）每格 3×3 子采样抗锯齿，细阴影带不再出锯齿。 */
     const val shadowSub = 3
 
+    /**
+     * 耳朵（MediaPipe 478 点不含耳朵）：脸轮廓两侧耳带内、照片判为皮肤且深度在前景 →
+     * 从轮廓锚点按深度回归斜率接出 z（同颈部「披挂」思路）。需 photo + depth 同时可用。
+     * 耳带上下界 = 侧burn 顶 127/356 往上 earTopPadK、耳垂底 132/361 往下 earBotPadK（耳轮顶高出标志 0.03~0.12 脸高，随姿态变）。
+     * 核心带（标志 ±0.02/0.03 脸高）用原判据：肤色 / 冷调阴影放宽（warm > earWarmMin、Y 在 earYMin..earYMax、cb < earCbMax）。
+     * 上下扩展带（耳轮顶/耳垂）只用「亮耳」相对脸部参考判据：warm ∈ [wRef−12, wRef+28]、cb ∈ [cRef−28, cRef+12]、Y ∈ 0.05..0.90
+     * （背光耳比脸颊更暖；棕/黑发 warm 低、cb 偏高、Y 低被挡）。
+     * 耳宽上限随纵向渐缩（耳轮顶最宽 earMaxK → 耳垂 earMaxLoK）：侧脸下方紧邻米色墙与亮耳同色，只能靠几何上限挡。
+     * 远侧隐藏耳（侧脸）：一侧耳格数 < earSideMinK×另一侧 → 那是露出的脸颊轮廓，整侧剔除。
+     * 深度前景相对轮廓锚点深度：fg = clamp((d − earFgLo·dA)/((earFgHi−earFgLo)·dA), 0, 1)。
+     */
+    const val earTopPadK = 0.13
+    const val earBotPadK = 0.05
+    const val earMaxK = 0.25       // 轮廓外侧耳宽上限：耳带上部/耳轮顶（×脸高，耳廓最外扩处）
+    const val earMaxLoK = 0.175    // 耳带下部（耳垂）收窄上限（侧脸下方紧邻米色墙与亮耳同色，只能靠几何上限挡）
+    const val earTaperT0 = 0.25    // t=(y−耳顶标志)/(耳垂标志−耳顶标志)：t≤T0 用 earMaxK
+    const val earTaperT1 = 0.85    //   t≥T1 用 earMaxLoK，之间线性
+    const val earMaxPx = 90.0
+    const val earWarmMin = 0.0     // 阴影耳放宽：warm > 0（阴影皮肤仍偏红；灰黑发/鬓角 warm −3..−13 会被误判）
+    const val earYMin = 0.04
+    const val earYMax = 0.62
+    const val earCbMax = 136.0
+    const val earLitWa = 12.0
+    const val earLitWb = 28.0
+    const val earLitBc = 12.0
+    const val earLitCbl = 28.0
+    const val earLitY0 = 0.05
+    const val earLitY1 = 0.90
+    const val earRimY0 = 0.55   // 耳轮/耳垂边缘高光（过曝偏白）：Y 高、warm 被冲淡 → 单独高光判据
+    const val earRimY1 = 0.96
+    const val earRimWMin = 4.0  // 挡中性灰背景 warm≈0~2
+    const val earRimBc = 22.0
+    const val earRimCbl = 28.0
+    const val earRimWb = 40.0
+    const val earSideMinK = 0.08
+    const val earFgLo = 0.5
+    const val earFgHi = 0.7
+    const val earFgMin = 0.9   // 入耳格的最低深度前景：fg=0.9 ⇔ d ≥ 0.68×锚点深度（实测真耳格 fg 几乎全 1）
+    /** 耳带左右轮廓链（边界环上的竖直段，y 单调）：左 127→234→93→132→58，右 356→454→323→361→288。 */
+    private val earChainL = intArrayOf(127, 234, 93, 132, 58)
+    private val earChainR = intArrayOf(356, 454, 323, 361, 288)
+
     /** 可用为人脸来源的最低覆盖率。 */
     const val minCoverage = 0.25
 
@@ -466,13 +508,14 @@ object FaceSurface {
                 }
             }
         }
-        val coverage = coveredCount.toDouble() / n
-        if (coveredCount == 0) return null
+        // 覆盖率在耳朵（5b）之后计入（纯耳区贴花框网格无三角也可能可用）；
+        // 但没有任何有效人脸点（连耳朵锚点都没有）时直接不可用，别进后续 z 填充。
+        val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
+        if (coveredCount == 0 && f0 == null) return null
 
         // 3) 脸轮廓 / 下颌线：按列取最下面一个覆盖格；只有脸列范围内才垂到下颌以下
         //    轮廓覆盖率 AA：边界多边形（三角网边界边）有向距离 → alpha = clamp(0.5 + sdf_px, 0, 1)
         val face = BooleanArray(n) { !z[it].isNaN() }
-        val f0 = faces.firstOrNull { it.pts.size >= nLandmarks * 3 }
         val sdf = if (f0 != null) {
             boundarySdf(f0.pts, gx, gy, face, n, imgW, imgH, bucketPx, bw, bh, start, order)
         } else DoubleArray(n)
@@ -543,56 +586,65 @@ object FaceSurface {
 
         // 4) 下颌以下接深度图：前景门控 + 逐列接缝锚定 + 斜率回归（px/深度单位 × depthScale）
         val fg = DoubleArray(n) { 1.0 }
-        val zface = fillNearest(z, cols, rows)   // camera Z；NaN 按列延拓
-        for (k in 0 until n) zface[k] *= imgW   // 高度换成像素单位
+        val zface = if (coveredCount > 0) {
+            fillNearest(z, cols, rows).also { for (k in 0 until n) it[k] *= imgW }
+        } else DoubleArray(n) { Double.NaN }   // camera Z；NaN 按列延拓；纯耳区框无脸网格
         val zall = zface.copyOf()
+        var dgrid: DoubleArray? = null
+        var fitB = 0.0
         if (depth != null && depth.width > 1 && depth.height > 1 &&
             depth.values.size >= depth.width * depth.height
         ) {
-            val dgrid = DoubleArray(n)
+            val dg = DoubleArray(n)
             val sxD = depth.width.toDouble() / imgW
             val syD = depth.height.toDouble() / imgH
             for (k in 0 until n) {
-                dgrid[k] = Warp.sample(depth, (gx[k] * sxD).toFloat(), (gy[k] * syD).toFloat())
+                dg[k] = Warp.sample(depth, (gx[k] * sxD).toFloat(), (gy[k] * syD).toFloat())
             }
-            val faceDepth = DoubleArray(coveredCount)
-            var fc = 0
-            for (k in 0 until n) if (face[k]) faceDepth[fc++] = dgrid[k]
-            faceDepth.sort()
-            val med = faceDepth[faceDepth.size / 2]
-            if (med > 1e-6) {
-                for (k in 0 until n) {
-                    fg[k] = clamp((dgrid[k] - depthFgLo * med) / ((depthFgHi - depthFgLo) * med), 0.0, 1.0)
+            dgrid = dg
+            if (coveredCount > 0) {
+                val faceDepth = DoubleArray(coveredCount)
+                var fc = 0
+                for (k in 0 until n) if (face[k]) faceDepth[fc++] = dg[k]
+                faceDepth.sort()
+                val med = faceDepth[faceDepth.size / 2]
+                if (med > 1e-6) {
+                    for (k in 0 until n) {
+                        fg[k] = clamp((dg[k] - depthFgLo * med) / ((depthFgHi - depthFgLo) * med), 0.0, 1.0)
+                    }
                 }
-            }
-            var dm = 0.0
-            var zm = 0.0
-            for (k in 0 until n) if (face[k]) { dm += dgrid[k]; zm += zface[k] }
-            dm /= coveredCount
-            zm /= coveredCount
-            var cov = 0.0
-            var varD = 0.0
-            for (k in 0 until n) if (face[k]) {
-                val dd = dgrid[k] - dm
-                cov += dd * (zface[k] - zm)
-                varD += dd * dd
-            }
-            val b = if (varD > 1e-9) cov / varD * depthScale else 0.0
-            for (c in cMin..cMax) {
-                val jr = jawRow[c]
-                if (jr < 0) continue
-                val kj = jr * cols + c
-                val zs = zface[kj]
-                val ds = dgrid[kj]
-                for (r in jr + 1 until rows) {
-                    val k = r * cols + c
-                    if (below[k] && fg[k] > 0.01) zall[k] = zs + b * (dgrid[k] - ds)
+                var dm = 0.0
+                var zm = 0.0
+                for (k in 0 until n) if (face[k]) { dm += dg[k]; zm += zface[k] }
+                dm /= coveredCount
+                zm /= coveredCount
+                var cov = 0.0
+                var varD = 0.0
+                for (k in 0 until n) if (face[k]) {
+                    val dd = dg[k] - dm
+                    cov += dd * (zface[k] - zm)
+                    varD += dd * dd
+                }
+                val b = if (varD > 1e-9) cov / varD * depthScale else 0.0
+                fitB = b
+                for (c in cMin..cMax) {
+                    val jr = jawRow[c]
+                    if (jr < 0) continue
+                    val kj = jr * cols + c
+                    val zs = zface[kj]
+                    val ds = dg[kj]
+                    for (r in jr + 1 until rows) {
+                        val k = r * cols + c
+                        if (below[k] && fg[k] > 0.01) zall[k] = zs + b * (dg[k] - ds)
+                    }
                 }
             }
         }
 
         // 5) 下颌以下 alpha：有照片 → 皮肤（衣服）区分；无照片 → 只按深度前景门控
         val belowA = DoubleArray(n)
+        val earA = DoubleArray(n)
+        var earCells = 0
         if (photo != null && photo.width > 1 && photo.height > 1 &&
             photo.rgba.size >= photo.width * photo.height * 4
         ) {
@@ -796,12 +848,186 @@ object FaceSurface {
                     if (cov > 0.0) belowA[k] = cov * 0.25 * fg[k]
                 }
             }
+
+            // 5b) 耳朵：脸轮廓外侧耳带里的皮肤（含冷调阴影放宽）+ 深度前景 → 从轮廓锚点接出 z
+            val dg = dgrid
+            if (f0 != null && dg != null && depth != null) {
+                val ep = f0.pts
+                val earYL0 = ep[127 * 3 + 1] * imgH - earTopPadK * faceHpx
+                val earYL1 = ep[132 * 3 + 1] * imgH + earBotPadK * faceHpx
+                val earYR0 = ep[356 * 3 + 1] * imgH - earTopPadK * faceHpx
+                val earYR1 = ep[361 * 3 + 1] * imgH + earBotPadK * faceHpx
+                // 核心带 = 原纵向范围（耳根/耳甲，原判据）；上下扩展带（耳轮顶/耳垂）只用亮耳皮肤判据
+                val coreL0 = ep[127 * 3 + 1] * imgH - 0.02 * faceHpx
+                val coreL1 = ep[132 * 3 + 1] * imgH + 0.03 * faceHpx
+                val coreR0 = ep[356 * 3 + 1] * imgH - 0.02 * faceHpx
+                val coreR1 = ep[361 * 3 + 1] * imgH + 0.03 * faceHpx
+                val earMaxHi = min(earMaxK * faceHpx, earMaxPx)
+                val earMaxLo = min(earMaxLoK * faceHpx, earMaxPx)
+                val yLT = ep[127 * 3 + 1] * imgH
+                val yLB = ep[132 * 3 + 1] * imgH
+                val yRT = ep[356 * 3 + 1] * imgH
+                val yRB = ep[361 * 3 + 1] * imgH
+                // 耳宽上限随纵向 t 渐缩（耳轮顶最宽 → 耳垂收窄）：t=(y−耳顶标志)/(耳垂标志−耳顶标志)
+                fun earMaxAt(yy: Double, yTop: Double, yBot: Double): Double {
+                    val t = (yy - yTop) / maxOf(yBot - yTop, 1e-6)
+                    val f = clamp((t - earTaperT0) / (earTaperT1 - earTaperT0), 0.0, 1.0)
+                    return earMaxHi + (earMaxLo - earMaxHi) * f
+                }
+                val sxD = depth.width.toDouble() / imgW
+                val syD = depth.height.toDouble() / imgH
+                val anc = DoubleArray(3)   // [x, z_px, 锚点深度]
+                val earZone = BooleanArray(n)
+                val earCore = BooleanArray(n)
+                val earSide = IntArray(n)
+                val earFg = DoubleArray(n)
+                val earZ = DoubleArray(n)
+                val earComp = BooleanArray(n)
+                val esub = DoubleArray(2)
+                val hitThr = skinThresh * skinSub * skinSub
+                // 亮耳相对脸部参考限幅（warmMin/warmMax/cbMin = wRef−22 / wRef+15 / cRef−12；无参考时为 ±MAX → 只剩 Y 门）
+                val litWLo = warmMin + (skinWarmDrop - earLitWa)
+                val litWHi = warmMax + (earLitWb - skinWarmTol)
+                val litCLo = cbMin + (skinCbTol - earLitCbl)
+                val litCHi = cbMin + (skinCbTol + earLitBc)
+                val hasRef = warmMin > -1e300 && warmMax < 1e300 && cbMin > -1e300
+                val rimWHi = warmMax + (earRimWb - skinWarmTol)
+                val rimCLo = cbMin + (skinCbTol - earRimCbl)
+                val rimCHi = cbMin + (skinCbTol + earRimBc)
+                for (r in 0 until rows) {
+                    // 行内面片边界（有覆盖格时用它当锚点；纯耳区框该行为空 → 退回 landmark 轮廓链）
+                    var faceCL = -1
+                    var faceCR = -1
+                    for (c in 0 until cols) if (face[r * cols + c]) { if (faceCL < 0) faceCL = c; faceCR = c }
+                    for (c in 0 until cols) {
+                        val k = r * cols + c
+                        if (face[k] || below[k]) continue
+                        val y = gy[k]
+                        if (y < earYL0 && y < earYR0 || y > earYL1 && y > earYR1) continue
+                        val x = gx[k]
+                        var found = false
+                        var side = 0
+                        if (y >= earYL0 && y <= earYL1) {
+                            val earMaxL = earMaxAt(y, yLT, yLB)
+                            if (faceCL >= 0) {
+                                val ka = r * cols + faceCL
+                                if (x < gx[ka] && gx[ka] - x <= earMaxL) {
+                                    anc[0] = gx[ka]; anc[1] = zface[ka]; anc[2] = dg[ka]
+                                    found = true; side = -1
+                                }
+                            } else {
+                                earChainAt(ep, earChainL, y, imgW, imgH, anc)
+                                if (x < anc[0] && anc[0] - x <= earMaxL) {
+                                    anc[2] = Warp.sample(depth, (anc[0] * sxD).toFloat(), (y * syD).toFloat())
+                                    found = true; side = -1
+                                }
+                            }
+                        }
+                        if (!found && y >= earYR0 && y <= earYR1) {
+                            val earMaxR = earMaxAt(y, yRT, yRB)
+                            if (faceCR >= 0) {
+                                val ka = r * cols + faceCR
+                                if (x > gx[ka] && x - gx[ka] <= earMaxR) {
+                                    anc[0] = gx[ka]; anc[1] = zface[ka]; anc[2] = dg[ka]
+                                    found = true; side = 1
+                                }
+                            } else {
+                                earChainAt(ep, earChainR, y, imgW, imgH, anc)
+                                if (x > anc[0] && x - anc[0] <= earMaxR) {
+                                    anc[2] = Warp.sample(depth, (anc[0] * sxD).toFloat(), (y * syD).toFloat())
+                                    found = true; side = 1
+                                }
+                            }
+                        }
+                        if (!found) continue
+                        val zA = anc[1]
+                        val dA = anc[2]
+                        if (dA <= 1e-6) continue
+                        earZone[k] = true
+                        earSide[k] = side
+                        earCore[k] = (side < 0 && y >= coreL0 && y <= coreL1) || (side > 0 && y >= coreR0 && y <= coreR1)
+                        val fgE = clamp((dg[k] - earFgLo * dA) / ((earFgHi - earFgLo) * dA), 0.0, 1.0)
+                        earFg[k] = fgE
+                        earZ[k] = zA + fitB * (dg[k] - dA)
+                        var hitCore = 0
+                        var hitLit = 0
+                        for (iy in 0 until skinSub) {
+                            val oy = (iy + 0.5) / skinSub
+                            for (ix in 0 until skinSub) {
+                                val ox = (ix + 0.5) / skinSub
+                                subPoint(gx, gy, cols, rows, r, c, ox, oy, esub)
+                                val xi = esub[0].toInt().coerceIn(0, pw - 1)
+                                val yi = esub[1].toInt().coerceIn(0, ph - 1)
+                                val o = (yi * pw + xi) * 4
+                                val rr = (px[o].toInt() and 255) / 255.0
+                                val gg = (px[o + 1].toInt() and 255) / 255.0
+                                val bb = (px[o + 2].toInt() and 255) / 255.0
+                                val yy = 0.299 * rr + 0.587 * gg + 0.114 * bb
+                                val cb = (0.564 * (bb - yy) + 0.5) * 255.0
+                                val cr = (0.713 * (rr - yy) + 0.5) * 255.0
+                                val warm = cr - cb
+                                if (earCore[k]) {
+                                    val strict = warm > skinWarmMin && cr > skinCrMin && cb < skinCbMax &&
+                                        warm <= warmMax && warm >= warmMin && cb >= cbMin
+                                    val shaded = warm > earWarmMin && yy > earYMin && yy < earYMax && cb < earCbMax
+                                    if (strict || shaded) hitCore++
+                                }
+                                if (warm >= litWLo && warm <= litWHi && cb >= litCLo && cb <= litCHi &&
+                                    yy >= earLitY0 && yy <= earLitY1
+                                ) hitLit++
+                                else if (hasRef && yy >= earRimY0 && yy <= earRimY1 && warm >= earRimWMin &&
+                                    warm <= rimWHi && cb >= rimCLo && cb <= rimCHi
+                                ) hitLit++
+                            }
+                        }
+                        if ((earCore[k] && hitCore >= hitThr || hitLit >= hitThr) && fgE >= earFgMin) earComp[k] = true
+                    }
+                }
+                // 远侧隐藏耳（侧脸）：一侧耳格数远少于另一侧 → 那是露出的脸颊轮廓，整侧剔除
+                var nL = 0
+                var nR = 0
+                for (k in 0 until n) if (earComp[k]) {
+                    if (earSide[k] < 0) nL++ else if (earSide[k] > 0) nR++
+                }
+                if (nL > 0 && nR > 0) {
+                    if (nL < earSideMinK * nR) {
+                        for (k in 0 until n) if (earSide[k] < 0) earComp[k] = false
+                    } else if (nR < earSideMinK * nL) {
+                        for (k in 0 until n) if (earSide[k] > 0) earComp[k] = false
+                    }
+                }
+                // 耳朵边界 AA（同颈部 2×2 邻域均值）：earA = cov × 深度前景；耳格 z 从轮廓锚点续接
+                for (r in 0 until rows) {
+                    val r1 = min(r + 1, rows - 1)
+                    for (c in 0 until cols) {
+                        val k = r * cols + c
+                        if (!earZone[k]) continue
+                        val c1 = min(c + 1, cols - 1)
+                        var cov = 0.0
+                        if (earComp[k]) cov += 1.0
+                        if (earComp[r * cols + c1]) cov += 1.0
+                        if (earComp[r1 * cols + c]) cov += 1.0
+                        if (earComp[r1 * cols + c1]) cov += 1.0
+                        if (cov > 0.0) {
+                            earA[k] = cov * 0.25 * earFg[k]
+                            if (earA[k] > 0.002) earCells++
+                            zall[k] = earZ[k]
+                        }
+                    }
+                }
+            }
         } else {
             for (k in 0 until n) if (below[k]) belowA[k] = fg[k]
         }
 
-        // 有效区 = 脸（含轮廓 AA 半覆盖格）∪ 下颌可见区；其余（两侧 / 上方 / 背景 / 衣服）裁掉
-        val valid = BooleanArray(n) { faceA[it] > 0.002 || belowA[it] > 0.002 }
+        // 脸/下颌/耳朵都没有覆盖 → 不可用；覆盖率把耳朵有效格计入（纯耳区贴花框也能走 3D 路径）
+        if (coveredCount == 0 && earCells == 0) return null
+        val coverage = (coveredCount + earCells).toDouble() / n
+
+        // 有效区 = 脸（含轮廓 AA 半覆盖格）∪ 下颌可见区 ∪ 耳朵；其余（两侧 / 上方 / 背景 / 衣服）裁掉
+        val valid = BooleanArray(n) {
+            (faceA[it] > 0.002 || belowA[it] > 0.002 || earA[it] > 0.002) && !zall[it].isNaN()
+        }
         val zIn = DoubleArray(n) { if (valid[it]) zall[it] else Double.NaN }
         val zfill = fillNearest(zIn, cols, rows)
 
@@ -891,10 +1117,10 @@ object FaceSurface {
             for (r in 0 until rows) vArc[r * cols + c] /= total
         }
 
-        // 8) occ：脸内 = 轮廓覆盖率 × 朝向剔除；下颌 = 皮肤/前景 alpha；其余 = 0
+        // 8) occ：脸内 = 轮廓覆盖率 × 朝向剔除；下颌 = 皮肤/前景 alpha；耳朵 = 耳区 AA alpha；其余 = 0
         val occ = DoubleArray(n)
         for (k in 0 until n) {
-            if (faceA[k] > 0.002) {
+            if (faceA[k] > 0.002 && !zall[k].isNaN()) {
                 val nx = nrm[k * 3]; val ny = nrm[k * 3 + 1]; val nz = nrm[k * 3 + 2]
                 val nl = sqrt(nx * nx + ny * ny + nz * nz)
                 val px = pos[k * 3]; val py = pos[k * 3 + 1]; val pz = pos[k * 3 + 2]
@@ -905,7 +1131,7 @@ object FaceSurface {
                 } else 1.0
                 occ[k] = faceA[k] * g
             } else {
-                occ[k] = belowA[k]
+                occ[k] = maxOf(belowA[k], earA[k])
             }
         }
 
@@ -1111,6 +1337,36 @@ object FaceSurface {
             }
         }
         return true
+    }
+
+    /**
+     * 耳带轮廓链在图像 y 处的锚点：out[0] = 轮廓 x（px），out[1] = 相机 z（px，与 zface 同单位）。
+     * 链上相邻 landmark 直线段插值（y 单调递增）；y 超出链两端夹到端点。
+     */
+    private fun earChainAt(pts: FloatArray, chain: IntArray, y: Double, imgW: Double, imgH: Double, out: DoubleArray) {
+        val i0 = chain[0]
+        var px0 = pts[i0 * 3].toDouble() * imgW
+        var py0 = pts[i0 * 3 + 1].toDouble() * imgH
+        var pz0 = (camZ0 + pts[i0 * 3 + 2]) * imgW
+        if (y > py0) {
+            for (j in 1 until chain.size) {
+                val i = chain[j]
+                val qx = pts[i * 3].toDouble() * imgW
+                val qy = pts[i * 3 + 1].toDouble() * imgH
+                val qz = (camZ0 + pts[i * 3 + 2]) * imgW
+                if (y <= qy) {
+                    val t = (y - py0) / max(qy - py0, 1e-9)
+                    px0 += t * (qx - px0)
+                    pz0 += t * (qz - pz0)
+                    break
+                }
+                px0 = qx
+                py0 = qy
+                pz0 = qz
+            }
+        }
+        out[0] = px0
+        out[1] = pz0
     }
 
     private fun fillNearest(v: DoubleArray, cols: Int, rows: Int): DoubleArray {
