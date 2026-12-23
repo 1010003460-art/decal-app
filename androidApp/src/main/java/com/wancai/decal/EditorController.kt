@@ -1013,7 +1013,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private fun retouchName(which: String): String = when (which) {
         "smooth" -> "磨皮"; "whiten" -> "美白"; "even" -> "匀肤"
         "faceSlim" -> "瘦脸"; "eyeSize" -> "大眼"; "noseSlim" -> "瘦鼻"
-        "lipFull" -> "丰唇"; "browLift" -> "提眉"; else -> "美颜"
+        "lipFull" -> "丰唇"; "browLift" -> "提眉"
+        "skinToneStrength" -> "换肤色"; "lipColorStrength" -> "换唇色"; else -> "美颜"
     }
 
     /** 滑杆按下：记连续修改起点（与 beginContinuous 同机制：同 key 900ms 内合并为一步历史）。 */
@@ -1029,6 +1030,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val old = doc.retouch
         val neu = old.with(which, v)
         if (neu == old) return false
+        if (neu.value(which) > 0f && (which == "skinToneStrength" && old.skinTone == 0 || which == "lipColorStrength" && old.lipColor == 0)) {
+            toast?.invoke("先选${if (which == "skinToneStrength") "肤色" else "唇色"}再调强度")
+            return false
+        }
         if (!hasFace() && neu.value(which) > 0f) {
             if (old.value(which) == 0f) toast?.invoke("未识别到人像 · ${retouchName(which)}需要正脸照片")
             return false
@@ -1053,9 +1058,36 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         scheduleRetouch()
     }
 
-    /** 套用预设（自然 / 精致 / 原生）或一键还原原图；整次操作记一步历史。 */
+    /** 选肤色预设（value=预设 id，0=原肤）或纯色唇色（value=ARGB，0=原唇）；记一步历史。 */
+    fun setRetouchColor(which: String, value: Int): Boolean {
+        val old = doc.retouch
+        val neu = when (which) {
+            "skinTone" -> old.withSkinTone(value)
+            "lipColor" -> old.withLipColor(value)
+            else -> return false
+        }
+        if (neu == old) return false
+        if (neu.hasColor && !hasFace()) {
+            toast?.invoke("未识别到人像 · ${if (which == "skinTone") "换肤色" else "换唇色"}需要正脸照片")
+            return false
+        }
+        val before = doc.snapshot()
+        doc.retouch = neu
+        pushBefore(before, "美颜「${if (which == "skinTone") "换肤色" else "换唇色"}」")
+        scheduleRetouch()
+        return true
+    }
+
+    /** 套用预设（自然 / 精致 / 原生）或一键还原原图；整次操作记一步历史。
+     *  非还原预设保留已选的肤色与唇色，方便在换色基础上继续套磨皮/五官预设。 */
     fun applyRetouchPreset(p: RetouchParams, label: String) {
-        val np = p.clamped()
+        val base = p.clamped()
+        val np = if (base.isIdentity) base else base.copy(
+            skinTone = doc.retouch.skinTone,
+            skinToneStrength = doc.retouch.skinToneStrength,
+            lipColor = doc.retouch.lipColor,
+            lipColorStrength = doc.retouch.lipColorStrength,
+        )
         if (!np.isIdentity && !hasFace()) {
             toast?.invoke("未识别到人像 · 美颜需要正脸照片")
             return
