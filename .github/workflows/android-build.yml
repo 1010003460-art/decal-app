@@ -31,7 +31,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      # 模型不入库（见 .gitignore）：深度 27.7MB + DeepLab 2.78MB；缓存命中就不重复下。脚本自带 sha256 校验
+      # 模型缓存：脚本自带 sha256 校验；缓存须覆盖全部模型，否则命中时会跳过下载导致 APK 缺模型
       - name: Cache models
         id: cache-models
         uses: actions/cache@v4
@@ -40,7 +40,9 @@ jobs:
             androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
             androidApp/src/main/assets/deeplab_v3.tflite
             androidApp/src/main/assets/face_landmarker.task
-          key: android-models-depth-v2-small-wi8-v1-deeplab-v3-face-v1
+            androidApp/src/main/assets/selfie_multiclass_256x256.tflite
+            androidApp/src/main/assets/easyportrait_lips_512.tflite
+          key: android-models-v2-all5
 
       - name: Download models
         if: steps.cache-models.outputs.cache-hit != 'true'
@@ -49,6 +51,9 @@ jobs:
       # shared 是纯算法（Homography / Warp / LightField），jvm 目标跑的就是 Android 用的同一份 commonTest
       - name: Shared math tests
         run: ./gradlew :shared:jvmTest --no-daemon --console=plain
+
+      - name: Android lint
+        run: ./gradlew :androidApp:lintDebug --no-daemon --console=plain
 
       - name: Assemble debug APK
         run: ./gradlew :androidApp:assembleDebug --no-daemon --console=plain
@@ -62,6 +67,8 @@ jobs:
           grep -q 'assets/depth_anything_v2_small_wi8_afp32.tflite' /tmp/apk.txt || { echo 'depth model missing'; exit 1; }
           grep -q 'assets/deeplab_v3.tflite' /tmp/apk.txt || { echo 'deeplab model missing'; exit 1; }
           grep -q 'assets/face_landmarker.task' /tmp/apk.txt || { echo 'face model missing'; exit 1; }
+          grep -q 'assets/selfie_multiclass_256x256.tflite' /tmp/apk.txt || { echo 'skin model missing'; exit 1; }
+          grep -q 'assets/easyportrait_lips_512.tflite' /tmp/apk.txt || { echo 'lip model missing'; exit 1; }
           grep -q 'lib/arm64-v8a/libmediapipe_tasks_jni.so' /tmp/apk.txt || { echo 'mediapipe native lib missing'; exit 1; }
           grep -q 'assets/decal.frag' /tmp/apk.txt || { echo 'decal.frag missing'; exit 1; }
           grep -q 'assets/decal.vert' /tmp/apk.txt || { echo 'decal.vert missing'; exit 1; }

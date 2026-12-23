@@ -28,6 +28,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
@@ -231,6 +232,21 @@ class MainActivity : ComponentActivity() {
 
         buildUi()
         wireController()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    ::guide.isInitialized && guide.visibility == View.VISIBLE -> guide.close()
+                    ::authScreen.isInitialized && authScreen.isOpen() -> authScreen.close()
+                    moreMenu.visibility == View.VISIBLE || discMenu.visibility == View.VISIBLE -> closeMenus()
+                    mineScreen.visibility == View.VISIBLE -> mineScreen.close()
+                    createScreen.visibility == View.VISIBLE -> {
+                        if (ctrl.projectCreated) createScreen.close() else showToast("先创建画布，再开始创作")
+                    }
+                    sheet.isOpen -> sheet.close()
+                    else -> finish()
+                }
+            }
+        })
 
         root.post {
             sheet.show("adjust", true)
@@ -266,21 +282,6 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         if (::ctrl.isInitialized && ctrl.comparing) { ctrl.setComparing(false); updateHint() }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        when {
-            ::guide.isInitialized && guide.visibility == View.VISIBLE -> guide.close()
-            ::authScreen.isInitialized && authScreen.isOpen() -> authScreen.close()
-            moreMenu.visibility == View.VISIBLE || discMenu.visibility == View.VISIBLE -> closeMenus()
-            mineScreen.visibility == View.VISIBLE -> mineScreen.close()
-            createScreen.visibility == View.VISIBLE -> {
-                if (ctrl.projectCreated) createScreen.close() else showToast("先创建画布，再开始创作")
-            }
-            sheet.isOpen -> sheet.close()
-            else -> @Suppress("DEPRECATION") super.onBackPressed()
-        }
     }
 
     // ================================================================ 界面搭建
