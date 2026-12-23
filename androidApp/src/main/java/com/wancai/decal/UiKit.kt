@@ -403,7 +403,8 @@ class SliderRow(
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0x26FFFFFF)
             thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
             splitTrack = false
-            setPadding(0, 0, 0, 0)
+            // 左右留出拇指半径，避免 0% / 100% 两端的圆形滑块被裁掉一半
+            setPadding(context.dp(12f), 0, context.dp(12f), 0)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
