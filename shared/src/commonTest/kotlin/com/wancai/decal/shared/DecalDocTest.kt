@@ -29,6 +29,17 @@ class DecalDocTest {
     }
 
     @Test
+    fun reset_all_leaves_empty_canvas() {
+        val d = newDoc()
+        d.resetAll(1080.0, 1920.0)
+        assertTrue(d.layers.isEmpty())
+        assertNull(d.activeId)
+        assertFalse(d.selected)
+        assertEquals(BgKind.SCENE, d.bg?.kind)
+        assertTrue(d.retouch.isIdentity)
+    }
+
+    @Test
     fun folder_create_rename_group_and_nesting() {
         val d = newDoc()
         val sticker = d.layers.first { it.kind == LayerKind.STICKER }.id
@@ -191,8 +202,8 @@ class DecalDocTest {
         val d = newDoc()
         val id = d.addElement(LayerKind.IMAGE, "图1", imgW = 400, imgH = 200, photoW = 2000.0, photoH = 3000.0)
         val l = d.byId(id)!!
-        assertEquals(190.0, l.bw, 1e-9)
-        assertEquals(95.0, l.bh, 1e-9)
+        assertEquals(400.0, l.bw, 1e-9)
+        assertEquals(200.0, l.bh, 1e-9)
         assertEquals(0.0, l.skew)
         assertEquals(id, d.activeId)
         assertTrue(d.selected)
@@ -329,10 +340,16 @@ class DecalDocTest {
         assertTrue(DocGeo.inQuad(c, q))
         assertFalse(DocGeo.inQuad(Pt(0.0, 0.0), q))
 
-        // 反推 hu/rot 与原值一致（hu 取值 0.06..0.46 以 0.01 为粒度）
+        // 反推 hu/rot 与原值一致（hu 取值 0.06..1.50 以 0.01 为粒度）
         val (rhu, rrot) = DocGeo.estHuRot(q, bw, bh, Layer.SKEW)
         assertEquals(hu, rhu, 0.011)
         assertEquals(rot, rrot, 0.5)
+
+        // 500% 大小（hu=1.50 → s=5）往返不截断
+        val q5 = DocGeo.buildQuad(0.5, 0.5, 1.50, 0.0, 190.0, 84.0, 1000.0, 1000.0, Layer.SKEW)
+        val (rhu5, _) = DocGeo.estHuRot(q5, 190.0, 84.0, Layer.SKEW)
+        assertEquals(1.50, rhu5, 0.011)
+        assertTrue(DocGeo.inQuad(Pt(500.0 + 190.0 * 2.0, 500.0), q5))
 
         // 旋转手柄在顶部边外侧
         val rp = DocGeo.rotHandlePos(q, 32.0)

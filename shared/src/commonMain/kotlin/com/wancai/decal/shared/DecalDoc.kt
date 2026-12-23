@@ -15,7 +15,7 @@ import kotlin.math.tan
  *   · 历史：文档快照栈（上限 60 步；同 key 的连续改动在 900ms 内合并为一步）。
  *
  * 坐标约定与 DecalState 一致：cx/cy 为 uv（0..1），quad 为照片图像像素四点，
- * bw/bh 为元素框的像素宽高（默认贴花 190×84），hu 为半宽系数（0.06..0.46）。
+ * bw/bh 为元素框的像素宽高（图片按原图像素 1:1），hu 为半宽系数（0.06..1.50，0.30 = 100% 大小）。
  */
 enum class LayerKind { FOLDER, STICKER, IMAGE, TEXT, BADGE, SHAPE }
 
@@ -151,7 +151,7 @@ object DocGeo {
         if (q.size != 4) Pt(0.0, 0.0)
         else Pt((q[0].x + q[1].x + q[2].x + q[3].x) / 4.0, (q[0].y + q[1].y + q[2].y + q[3].y) / 4.0)
 
-    /** 由四角反推 hu（6..46 百分比 → 0.06..0.46）与旋转角（度）。 */
+    /** 由四角反推 hu（6..150 → 0.06..1.50，即大小 20%..500%）与旋转角（度）。 */
     fun estHuRot(q: List<Pt>, bw: Double, bh: Double, skew: Double): Pair<Double, Double> {
         if (q.size != 4) return 0.30 to 0.0
         val wx = (q[1].x - q[0].x + q[2].x - q[3].x) / 2.0
@@ -159,7 +159,7 @@ object DocGeo {
         val hx = (q[3].x - q[0].x + q[2].x - q[1].x) / 2.0
         val hy = (q[3].y - q[0].y + q[2].y - q[1].y) / 2.0
         val s = (hypot(wx, wy) / bw + hypot(hx, hy) / (bh * hypot(1.0, skew))) / 2.0
-        val hu = (kotlin.math.round(s * 30.0).toInt().coerceIn(6, 46)) / 100.0
+        val hu = (kotlin.math.round(s * 30.0).toInt().coerceIn(6, 150)) / 100.0
         val rot = kotlin.math.atan2(wy, wx) * 180.0 / kotlin.math.PI
         return hu to rot
     }
@@ -300,9 +300,12 @@ class DecalDoc {
         selected = true
     }
 
-    /** 重置全部：回到初始二层 + 场景背景，清空撤销历史。 */
+    /** 重置全部：清空为空画布 + 场景背景，清空撤销历史（新建项目走这条路，不带固定元素）。 */
     fun resetAll(imgW: Double = 1000.0, imgH: Double = 1000.0) {
-        seedScene(imgW, imgH)
+        layers = emptyList()
+        activeId = null
+        selected = false
+        bg = Bg(BgKind.SCENE, "场景照片")
         retouch = RetouchParams()
         history.clear()
     }
@@ -356,9 +359,9 @@ class DecalDoc {
         val bw: Double
         val bh: Double
         if (kind == LayerKind.IMAGE && imgW > 0 && imgH > 0) {
-            val scale = 190.0 / maxOf(imgW, imgH)
-            bw = imgW * scale
-            bh = imgH * scale
+            // 按原图像素 1:1 进场，不压缩比例；缩放交给「大小」滑杆（100% = 原尺寸）
+            bw = imgW.toDouble()
+            bh = imgH.toDouble()
         } else if (kind == LayerKind.TEXT) {
             bw = 190.0; bh = 96.0
         } else if (kind == LayerKind.BADGE || kind == LayerKind.SHAPE) {

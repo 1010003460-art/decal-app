@@ -150,7 +150,7 @@ class MainActivity : ComponentActivity() {
             mineScreen.close()
             createScreen.open(
                 ctrl.projectW, ctrl.projectH,
-                "选择画布尺寸后点「创建画布」即可应用；新建将重置画布内容（恢复为「贴片 + 徽标」）。"
+                "选择画布尺寸后点「创建画布」即可应用；新建将清空画布内容（空白画布）。"
             )
             showToast("选择画布尺寸后点「创建画布」即可应用")
         }
@@ -888,7 +888,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openCreateFromMenu() {
         closeMenus()
-        val hint = if (ctrl.projectCreated) "新建将重置画布内容（恢复为「贴片 + 徽标」）并使用上面的尺寸。" else null
+        val hint = if (ctrl.projectCreated) "新建将清空画布内容（空白画布）并使用上面的尺寸。" else null
         createScreen.open(ctrl.projectW, ctrl.projectH, hint)
     }
 

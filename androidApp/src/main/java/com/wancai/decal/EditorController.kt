@@ -187,10 +187,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         }
     }
 
-    /** 重置全部：回到 贴片 + 徽标，清空切换状态，但保留一步「重置全部」可撤销。 */
+    /** 重置全部：清空画布为空场景，保留一步「重置全部」可撤销。 */
     fun resetScene() {
         val before = doc.snapshot()
-        doc.seedScene(projectW.toDouble(), projectH.toDouble())
+        doc.resetAll(projectW.toDouble(), projectH.toDouble())
         doc.historyRef.push(before, "重置全部", null, System.currentTimeMillis())
         comparing = false
         depthPreviewOn = false; occlOn = false
@@ -199,7 +199,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         onHistoryChanged?.invoke()
         onZoomChanged?.invoke()
         notifyUi()
-        toast?.invoke("已重置 · 回到 贴片 + 徽标")
+        toast?.invoke("已重置 · 画布已清空")
     }
 
     // ---------------------------------------------------------------- 历史
@@ -513,7 +513,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     fun setActiveHu(v: Double): Boolean {
         val l = activeElement() ?: return false
-        val vv = v.coerceIn(0.06, 0.46)
+        val vv = v.coerceIn(0.06, 1.50)
         return liveMutate { x ->
             x.copy(hu = vv, quad = DocGeo.buildQuad(x.cx, x.cy, vv, x.rot, x.bw, x.bh, projectW.toDouble(), projectH.toDouble(), x.skew))
         }
@@ -559,7 +559,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         onTransformLive?.invoke()
         notifyUi()
         val defText = when (which) {
-            "hu" -> "30%"; "rot" -> "0°"; "shade" -> "75%"; else -> "0%"
+            "hu" -> "100%"; "rot" -> "0°"; "shade" -> "75%"; else -> "0%"
         }
         toast?.invoke("已恢复默认 $defText")
     }
@@ -831,8 +831,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
             val w = info.size.width; val h = info.size.height
             val mx = max(w, h)
-            if (mx > 1600) {
-                val s = 1600f / mx
+            if (mx > 4096) {
+                val s = 4096f / mx
                 decoder.setTargetSize(max(1, (w * s).roundToInt()), max(1, (h * s).roundToInt()))
             }
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE

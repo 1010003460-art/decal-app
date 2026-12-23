@@ -353,8 +353,8 @@ class SheetHost(
         val (scroll, body) = makeScroll()
         root.addView(scroll, LinearLayout.LayoutParams(MP, WC))
 
-        adjHu = SliderRow(host, "大小", 6, 46, 30, { "$it%" },
-            onChange = { v -> ctrl.setActiveHu(v / 100.0) },
+        adjHu = SliderRow(host, "大小", 20, 500, 100, { "$it%" },
+            onChange = { v -> ctrl.setActiveHu(v * 0.30 / 100.0) },
             onStart = { ctrl.beginContinuous("调整「大小」", "range:hu") },
             onEnd = { ctrl.endContinuous() },
             onReset = { ctrl.endContinuous(); ctrl.resetActiveParam("hu") },
@@ -387,7 +387,7 @@ class SheetHost(
     private fun refreshAdjust() {
         if (!::adjHu.isInitialized) return
         val l = ctrl.activeElement()
-        adjHu.setValue(if (l != null) (l.hu * 100).roundToInt() else 30)
+        adjHu.setValue(if (l != null) (l.hu / 0.30 * 100).roundToInt() else 100)
         adjRot.setValue(if (l != null) l.rot.roundToInt() else 0)
         adjShade.setValue(if (l != null) (l.shade * 100).roundToInt() else 75)
         adjContact.setValue(if (l != null) (l.contact * 100).roundToInt() else 0)
@@ -1130,7 +1130,6 @@ class SheetHost(
                 refreshLayers()
             } else {
                 ctrl.deleteActive()
-                cb.onRequestClose()
             }
         }
         val bNewFolder = actBtn("＋ 文件夹") { ctrl.addFolder(); refreshLayersTop() }
