@@ -21,7 +21,7 @@ import kotlin.math.sqrt
  *   2. 皮肤区域：5×5 双边保边磨皮 + YCbCr 匀肤/美白 + 肤色预设换色（只作用于皮肤掩码）
  *   3. 唇部区域：478 点外/内唇环多边形，口红按「相对色度平移 + 亮度比例缩放」半透明染色，
  *      目标色混入唇周肤色基调，5px 柔边羽化融入皮肤，保留全部唇纹与明暗层次；
- *      极端正侧面唇环自交时退回色度引导的软唇区，避免错位多边形戳出尖角
+ *      极端正侧面唇环自交时退回到关键点凸包 + 暗度/红度软唇区，覆盖均匀且不戳尖角
  *
  * 所有强度都乘以皮肤掩码（或高斯权重），由参数 0..1 线性控制；参数全 0 直接返回原图引用。
  */
@@ -422,44 +422,55 @@ object RetouchEngine {
     }
 
     /**
-     * 极端正侧面（约 >80°）唇环自交时的兜底：不信任错位多边形，
-     * 在关键点估计的嘴部窗口内，用「比唇周皮肤更红更暗 + 皮肤掩码」找真实唇区，
-     * 再按相对色度平移上色，形状完全由唇部自身色度决定，不会戳出尖角。
+     * 极端正侧面（约 >80°）唇环自交时的兜底：取外/内唇关键点的凸包作为唇区上限
+     * （不自交、也不像椭圆那样扩到脸颊/鼻翼），再用「相对唇周皮肤的红度/暗度」
+     * 软分离唇与皮肤并按自适应红度参考做相对色度平移，覆盖均匀、保留唇纹与明暗。
      */
     private fun lipColorChroma(
         pix: IntArray, w: Int, h: Int, facePts: FloatArray, skin: SkinMask?, p: RetouchParams,
     ): Boolean {
         if (skin == null) return false
         val ids = LipGeo.OUTER + LipGeo.INNER
-        val xs = FloatArray(ids.size)
-        val ys = FloatArray(ids.size)
+        val raw = FloatArray(ids.size * 2)
         for (i in ids.indices) {
-            xs[i] = facePts[ids[i] * 3] * w
-            ys[i] = facePts[ids[i] * 3 + 1] * h
+            raw[i * 2] = facePts[ids[i] * 3] * w
+            raw[i * 2 + 1] = facePts[ids[i] * 3 + 1] * h
         }
-        xs.sort(); ys.sort()
-        val q = ids.size / 10
-        val bx0 = xs[q]; val bx1 = xs[ids.size - 1 - q]
-        val by0 = ys[q]; val by1 = ys[ids.size - 1 - q]
-        val cx = (bx0 + bx1) * 0.5f
-        val cy = (by0 + by1) * 0.5f
-        val rx = max(10f, (bx1 - bx0) * 0.62f)
-        val ry = max(8f, (by1 - by0) * 0.82f)
-        val x0 = max(0, (cx - rx * 1.7f).toInt())
-        val y0 = max(0, (cy - ry * 1.7f).toInt())
-        val x1 = min(w - 1, (cx + rx * 1.7f).toInt())
-        val y1 = min(h - 1, (cy + ry * 1.7f).toInt())
+        val hull = LipGeo.convexHull(raw)
+        val hn = hull.size / 2
+        if (hn < 3) return false
+        var hx = 0f; var hy = 0f
+        for (i in 0 until hn) { hx += hull[i * 2]; hy += hull[i * 2 + 1] }
+        hx /= hn; hy /= hn
+        // 凸包相对质心略扩，覆盖唇角与下唇缘
+        for (i in 0 until hn) {
+            hull[i * 2] = hx + (hull[i * 2] - hx) * 1.12f
+            hull[i * 2 + 1] = hy + (hull[i * 2 + 1] - hy) * 1.12f
+        }
+        var bx0 = w.toFloat(); var by0 = h.toFloat(); var bx1 = -1f; var by1 = -1f
+        for (i in 0 until hn) {
+            val x = hull[i * 2]; val y = hull[i * 2 + 1]
+            bx0 = min(bx0, x); by0 = min(by0, y); bx1 = max(bx1, x); by1 = max(by1, y)
+        }
+        val ring = FloatArray(hull.size)
+        for (i in 0 until hn) {
+            ring[i * 2] = hx + (hull[i * 2] - hx) * 1.65f
+            ring[i * 2 + 1] = hy + (hull[i * 2 + 1] - hy) * 1.65f
+        }
+        val pad = 8
+        val x0 = max(0, (hx + (bx0 - hx) * 1.7f).toInt() - pad)
+        val y0 = max(0, (hy + (by0 - hy) * 1.7f).toInt() - pad)
+        val x1 = min(w - 1, (hx + (bx1 - hx) * 1.7f).toInt() + pad)
+        val y1 = min(h - 1, (hy + (by1 - hy) * 1.7f).toInt() + pad)
         if (x1 <= x0 || y1 <= y0) return false
 
-        // 先用窗口外环带（椭圆 1.05~1.7 倍）估计唇周肤色基调
+        // 凸包外环带估计唇周肤色基调
         var sY = 0f; var sCb = 0f; var sCr = 0f; var sA = 0f
         for (y in y0..y1) {
             for (x in x0..x1) {
-                val u = (x + 0.5f - cx) / rx
-                val v = (y + 0.5f - cy) / ry
-                val r2 = u * u + v * v
-                if (r2 < 1.05f || r2 > 2.9f) continue
-                val sm = skin.sample((x + 0.5f) / w, (y + 0.5f) / h)
+                val px = x + 0.5f; val py = y + 0.5f
+                if (!LipGeo.inside(ring, px, py) || LipGeo.inside(hull, px, py)) continue
+                val sm = skin.sample(px / w, py / h)
                 if (sm < 0.5f) continue
                 val c = pix[y * w + x]
                 val r = (c ushr 16 and 0xFF).toFloat()
@@ -482,24 +493,39 @@ object RetouchEngine {
         var tY = 0.299f * tr + 0.587f * tg + 0.114f * tb
         var tCb = -0.168736f * tr - 0.331264f * tg + 0.5f * tb + 128f
         var tCr = 0.5f * tr - 0.418688f * tg - 0.081312f * tb + 128f
-        tY = tY * 0.90f + skinY * 0.10f
-        tCb = tCb * 0.84f + skinCb * 0.16f
-        tCr = tCr * 0.84f + skinCr * 0.16f
+        tY = tY * 0.92f + skinY * 0.08f
+        tCb = tCb * 0.90f + skinCb * 0.10f
+        tCr = tCr * 0.90f + skinCr * 0.10f
         val dY = (tY - skinY).coerceIn(-35f, 35f)
         val dCb = (tCb - skinCb).coerceIn(-50f, 50f)
         val dCr = (tCr - skinCr).coerceIn(-50f, 70f)
         val kMax = p.lipColorStrength.coerceIn(0f, 1f)
 
+        // 凸包内 4×4 超采样软覆盖率，唇缘平滑过渡
+        val bw = x1 - x0 + 1
+        val cov = FloatArray(bw * (y1 - y0 + 1))
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                var hits = 0
+                for (sy in 0 until 4) {
+                    val py = y - 1.5f + (sy + 0.5f) * 0.75f
+                    for (sx in 0 until 4) {
+                        val px = x - 1.5f + (sx + 0.5f) * 0.75f
+                        if (LipGeo.inside(hull, px, py)) hits++
+                    }
+                }
+                cov[(y - y0) * bw + (x - x0)] = hits / 16f
+            }
+        }
+
         val out = pix.copyOf()
         var any = false
         for (y in y0..y1) {
             for (x in x0..x1) {
-                val u = (x + 0.5f - cx) / rx
-                val v = (y + 0.5f - cy) / ry
-                val r2 = u * u + v * v
-                if (r2 > 1.45f) continue
-                val sm = skin.sample((x + 0.5f) / w, (y + 0.5f) / h)
-                if (sm < 0.25f) continue
+                val a = cov[(y - y0) * bw + (x - x0)]
+                if (a <= 0f) continue
+                // 嘴角/唇缘分割掩码常判低，凸包本身已限定唇区，给兜底权重避免漏涂
+                val sm = max(skin.sample((x + 0.5f) / w, (y + 0.5f) / h), 0.65f * a)
                 val c = pix[y * w + x]
                 val r = (c ushr 16 and 0xFF).toFloat()
                 val g = (c ushr 8 and 0xFF).toFloat()
@@ -509,14 +535,17 @@ object RetouchEngine {
                 val cr = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
                 val redness = (cr - skinCr) - 0.12f * (cb - skinCb)
                 val darkness = skinY - yc
-                val chroma = smoothstep(2f, 14f, redness) * smoothstep(0f, 18f, darkness)
-                val space = smoothstep(1.45f, 0.40f, r2)
-                val k = kMax * chroma * space * sm
+                // 侧脸唇色常偏暗而红度只略高于暖肤色，以「比唇周暗」为主、红度作调制，
+                // 保证唇角与下唇受光处也均匀覆盖，而凸包外的皮肤完全不碰
+                val darkMask = smoothstep(8f, 30f, darkness)
+                val chroma = darkMask * (0.60f + 0.40f * smoothstep(-2f, 8f, redness))
+                val space = a * a * (3f - 2f * a)
+                val k = kMax * chroma * space * sqrt(sm)
                 if (k <= 0.001f) continue
                 any = true
-                val Y = yc + dY * 0.35f * k
-                val Cb = cb + dCb * 0.75f * k
-                val Cr = cr + dCr * 0.75f * k
+                val Y = yc + dY * 0.55f * k
+                val Cb = cb + dCb * 1.05f * k
+                val Cr = cr + dCr * 1.15f * k
                 out[y * w + x] = (0xFF shl 24) or
                     ((Y + 1.402f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 16) or
                     ((Y - 0.344136f * (Cb - 128f) - 0.714136f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 8) or
