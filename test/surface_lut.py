@@ -100,6 +100,37 @@ CAST_SLOPE = 0.28         # 允许的自由斜率（光方向）
 CAST_DEPTH_PX = 18.0      # 遮挡深度（px）达到 → 满强度
 CAST_MAX = 0.34
 
+# ---- 耳朵（MediaPipe 478 点不含耳朵）：脸轮廓外侧耳带内皮肤 + 深度前景 → 轮廓锚点接出 z ----
+EAR_TOP_PAD_K = 0.13      # 耳带上界 = 侧别耳顶标志 − k×脸高（耳轮顶可高出标志 0.03~0.12 脸高，按姿态变）
+EAR_BOT_PAD_K = 0.05      # 耳带下界 = 耳垂标志 + k×脸高
+EAR_MAX_K = 0.25          # 轮廓外侧耳宽上限（×脸高）：耳带上部/耳轮顶（耳廓最外扩）
+EAR_MAX_LO_K = 0.175      # 耳带下部（耳垂）收窄上限（侧脸下方紧邻米色墙与亮耳同色，只能靠几何上限挡）
+EAR_TAPER_T0 = 0.25       # t=(y−耳顶标志)/(耳垂标志−耳顶标志)：t≤T0 用 EAR_MAX_K
+EAR_TAPER_T1 = 0.85       #   t≥T1 用 EAR_MAX_LO_K，之间线性
+EAR_MAX_PX = 90.0
+EAR_WARM_MIN = 0.0         # 阴影耳放宽：warm > 0（阴影皮肤仍偏红 warm>0；灰黑发/鬓角 warm −3..−13 会被误判）——仅核心带
+EAR_Y_MIN = 0.04
+EAR_Y_MAX = 0.62
+EAR_CB_MAX = 136.0
+EAR_LIT_WA = 12.0         # 扩展带（耳轮顶/耳垂）：相对脸部参考的亮耳皮肤 warm ≥ wRef−WA
+EAR_LIT_WB = 28.0         #   warm ≤ wRef+WB（背光耳比脸颊更暖）
+EAR_LIT_BC = 12.0         #   cb ≤ cRef+BC（棕发 cb 偏高被挡）
+EAR_LIT_CBL = 28.0        #   cb ≥ cRef−CBL
+EAR_LIT_Y0 = 0.05         #   Y 下限（黑发 Y≈0.02）/ 上限
+EAR_LIT_Y1 = 0.90
+EAR_RIM_Y0 = 0.55          # 耳轮/耳垂边缘高光（过曝偏白）：Y 高、warm 被冲淡 → 单独高光判据
+EAR_RIM_Y1 = 0.96
+EAR_RIM_WMIN = 4.0         #   warm 下限（挡中性灰背景 warm≈0~2）
+EAR_RIM_BC = 22.0          #   cb ≤ cRef+22（c2 顶缘 125 vs cRef 104）
+EAR_RIM_CBL = 28.0
+EAR_RIM_WB = 40.0          #   warm ≤ wRef+40
+EAR_SIDE_MIN_K = 0.08     # 远侧隐藏耳：一侧耳格数 < 0.08×另一侧 → 隐藏耳/露出的脸颊轮廓，整侧剔除
+EAR_FG_LO = 0.5           # 耳区深度前景（相对轮廓锚点深度 d/dA）
+EAR_FG_HI = 0.7
+EAR_FG_MIN = 0.9          # 入耳格最低深度前景：fg=0.9 ⇔ d ≥ 0.68×锚点深度（实测真耳格 fg 几乎全 1）
+EAR_CHAIN_L = [127, 234, 93, 132, 58]    # 耳带轮廓链（y 单调）：左 127→…→58
+EAR_CHAIN_R = [356, 454, 323, 361, 288]  # 右 356→…→288
+
 
 def load_pts():
     d = json.loads((HERE / "fixtures" / "face_landmarks.json").read_text(encoding="utf-8"))
@@ -243,6 +274,42 @@ def box3(a):
 def sample_depth(depth, gx, gy, dw, dh):
     d, w, h = depth
     return FW.bilinear(d, gx / W * w, gy / H * h)
+
+
+def _warp_sample(depth, x, y):
+    """与 Warp.sample 同式：深度图双线性（x/y 为深度图像素坐标，夹到 w-1.001/h-1.001）。"""
+    d, w, h = depth
+    fx = min(max(float(x), 0.0), w - 1.001)
+    fy = min(max(float(y), 0.0), h - 1.001)
+    x0 = int(fx); y0 = int(fy)
+    tx = fx - x0; ty = fy - y0
+    x1 = min(x0 + 1, w - 1); y1 = min(y0 + 1, h - 1)
+    v00 = float(d[y0, x0]); v01 = float(d[y0, x1])
+    v10 = float(d[y1, x0]); v11 = float(d[y1, x1])
+    a = v00 * (1 - tx) + v01 * tx
+    b = v10 * (1 - tx) + v11 * tx
+    return a * (1 - ty) + b * ty
+
+
+def _chain_at(pts, chain, y):
+    """耳带轮廓链在图像 y 处的 (x_px, z_px)：段线性，y 越界夹两端（同 earChainAt）。"""
+    i0 = chain[0]
+    px0 = float(pts[i0, 0]) * W
+    py0 = float(pts[i0, 1]) * H
+    pz0 = (CAM_Z0 + float(pts[i0, 2])) * W
+    if y > py0:
+        for j in range(1, len(chain)):
+            i = chain[j]
+            qx = float(pts[i, 0]) * W
+            qy = float(pts[i, 1]) * H
+            qz = (CAM_Z0 + float(pts[i, 2])) * W
+            if y <= qy:
+                t = (y - py0) / max(qy - py0, 1e-9)
+                px0 += t * (qx - px0)
+                pz0 += t * (qz - pz0)
+                break
+            px0 = qx; py0 = qy; pz0 = qz
+    return px0, pz0
 
 
 def _convex_hull(points):
@@ -486,9 +553,7 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     n = rows * cols
     z, nrm, pos = rasterize(pts, tris, gx, gy)
     covered = np.isfinite(z)
-    cov = float(covered.mean())
-    if not covered.any():
-        return None
+    covered_count = int(covered.sum())
 
     # ---- 1) 轮廓覆盖率 AA：边界多边形有向距离 → 面积覆盖率 ----
     sdf = _sdf_to_boundary(pts, gx, gy, covered)
@@ -501,7 +566,6 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         if rr.size:
             jaw_row[c] = rr[-1]
     face_cols = np.nonzero(jaw_row >= 0)[0]
-    cmin, cmax = int(face_cols[0]), int(face_cols[-1])
     below = np.zeros((rows, cols), dtype=bool)
     for c in face_cols:
         below[int(jaw_row[c]) + 1:, c] = True
@@ -511,43 +575,53 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     if face_h_px <= 1e-6:
         face_h_px = 100.0
 
-    jaw_y_cols = gy[jaw_row[face_cols], face_cols]
-    ymax = float(jaw_y_cols.max())
-    jaw_sel = jaw_y_cols >= ymax - JAW_COL_K * face_h_px
-    jaw_cols = face_cols[jaw_sel]
-    jaw_xc = gx[jaw_row[jaw_cols], jaw_cols]
-    jaw_yc = gy[jaw_row[jaw_cols], jaw_cols]
-    _jo = np.argsort(jaw_xc, kind="stable")
-    jaw_xc = jaw_xc[_jo]
-    jaw_yc = jaw_yc[_jo]
+    if face_cols.size:
+        jaw_y_cols = gy[jaw_row[face_cols], face_cols]
+        ymax = float(jaw_y_cols.max())
+        jaw_sel = jaw_y_cols >= ymax - JAW_COL_K * face_h_px
+        jaw_cols = face_cols[jaw_sel]
+        jaw_xc = gx[jaw_row[jaw_cols], jaw_cols]
+        jaw_yc = gy[jaw_row[jaw_cols], jaw_cols]
+        _jo = np.argsort(jaw_xc, kind="stable")
+        jaw_xc = jaw_xc[_jo]
+        jaw_yc = jaw_yc[_jo]
+    else:
+        jaw_cols = np.zeros(0, dtype=np.int64)
+        jaw_xc = np.zeros(0)
+        jaw_yc = np.zeros(0)
 
     # ---- 3) 下颌以下深度续接 ----
-    zface = fill_nearest(z) * W
+    zface = fill_nearest(z) * W if covered_count else np.full((rows, cols), np.nan)
     zall = zface.copy()
     fg = np.ones((rows, cols))
+    dgrid = None
     fit_b = 0.0
     if depth is not None:
         dgrid = sample_depth(depth, gx, gy, *depth[1:3])
-        med = float(np.median(dgrid[covered]))
-        if med > 1e-6:
-            fg = np.clip((dgrid - DEPTH_FG_LO * med) / ((DEPTH_FG_HI - DEPTH_FG_LO) * med), 0.0, 1.0)
-        dc = dgrid[covered]
-        zc = zface[covered]
-        dm = dc.mean(); zm = zc.mean()
-        var_d = float(((dc - dm) ** 2).sum())
-        b = float(((dc - dm) * (zc - zm)).sum() / var_d * DEPTH_SCALE) if var_d > 1e-9 else 0.0
-        fit_b = b
-        for c in face_cols:
-            jr = int(jaw_row[c])
-            zs = zface[jr, c]
-            ds = dgrid[jr, c]
-            rr = np.arange(jr + 1, rows)
-            ok = below[rr, c] & (fg[rr, c] > 0.01)
-            zall[rr[ok], c] = zs + b * (dgrid[rr[ok], c] - ds)
+        if covered_count:
+            med = float(np.median(dgrid[covered]))
+            if med > 1e-6:
+                fg = np.clip((dgrid - DEPTH_FG_LO * med) / ((DEPTH_FG_HI - DEPTH_FG_LO) * med), 0.0, 1.0)
+            dc = dgrid[covered]
+            zc = zface[covered]
+            dm = dc.mean(); zm = zc.mean()
+            var_d = float(((dc - dm) ** 2).sum())
+            b = float(((dc - dm) * (zc - zm)).sum() / var_d * DEPTH_SCALE) if var_d > 1e-9 else 0.0
+            fit_b = b
+            for c in face_cols:
+                jr = int(jaw_row[c])
+                zs = zface[jr, c]
+                ds = dgrid[jr, c]
+                rr = np.arange(jr + 1, rows)
+                ok = below[rr, c] & (fg[rr, c] > 0.01)
+                zall[rr[ok], c] = zs + b * (dgrid[rr[ok], c] - ds)
 
     # ---- 4) 下颌以下可见区：衣服区分（皮肤连通域）或（无照片时）深度前景 ----
     rr_idx = np.arange(rows)[:, None]
     below_a = np.zeros((rows, cols))
+    ear_a = np.zeros((rows, cols))
+    ear_fg = np.zeros((rows, cols))
+    ear_cells = 0
     if photo is not None:
         im = photo.astype(np.float64) / 255.0
         r_, g_, b_ = im[..., 0], im[..., 1], im[..., 2]
@@ -643,7 +717,118 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
         comp = None
         below_extra = {}
 
-    valid = (face_a > 0.002) | (below_a > 0.002)
+    # ---- 4b) 耳朵：脸轮廓外侧耳带里的皮肤（含冷调阴影放宽）+ 深度前景 → 轮廓锚点接出 z ----
+    if photo is not None and depth is not None:
+        ear_yl0 = float(pts[127, 1]) * H - EAR_TOP_PAD_K * face_h_px
+        ear_yl1 = float(pts[132, 1]) * H + EAR_BOT_PAD_K * face_h_px
+        ear_yr0 = float(pts[356, 1]) * H - EAR_TOP_PAD_K * face_h_px
+        ear_yr1 = float(pts[361, 1]) * H + EAR_BOT_PAD_K * face_h_px
+        # 核心带 = 原纵向范围（耳根/耳甲，原判据）；上下扩展带（耳轮顶/耳垂）只用亮耳皮肤判据
+        core_l0 = float(pts[127, 1]) * H - 0.02 * face_h_px
+        core_l1 = float(pts[132, 1]) * H + 0.03 * face_h_px
+        core_r0 = float(pts[356, 1]) * H - 0.02 * face_h_px
+        core_r1 = float(pts[361, 1]) * H + 0.03 * face_h_px
+        ylt = float(pts[127, 1]) * H; ylb = float(pts[132, 1]) * H
+        yrt = float(pts[356, 1]) * H; yrb = float(pts[361, 1]) * H
+        ear_max_hi = min(EAR_MAX_K * face_h_px, EAR_MAX_PX)
+        ear_max_lo = min(EAR_MAX_LO_K * face_h_px, EAR_MAX_PX)
+        ear_zone = np.zeros((rows, cols), dtype=bool)
+        ear_core = np.zeros((rows, cols), dtype=bool)
+        ear_side = np.zeros((rows, cols), dtype=np.int8)
+        ear_z = np.zeros((rows, cols))
+        for r in range(rows):
+            # 行内面片边界（有覆盖格时用它当锚点；纯耳区框该行为空 → 退回 landmark 轮廓链）
+            rc = np.nonzero(covered[r])[0]
+            fcl = int(rc[0]) if rc.size else -1
+            fcr = int(rc[-1]) if rc.size else -1
+            for c in range(cols):
+                if face[r, c] or below[r, c]:
+                    continue
+                y = float(gy[r, c])
+                if (y < ear_yl0 and y < ear_yr0) or (y > ear_yl1 and y > ear_yr1):
+                    continue
+                x = float(gx[r, c])
+                found = False
+                side = 0
+                if ear_yl0 <= y <= ear_yl1:
+                    ear_max = ear_max_hi + (ear_max_lo - ear_max_hi) * float(np.clip(
+                        ((y - ylt) / max(ylb - ylt, 1e-6) - EAR_TAPER_T0) / (EAR_TAPER_T1 - EAR_TAPER_T0), 0.0, 1.0))
+                    if fcl >= 0:
+                        if x < gx[r, fcl] and gx[r, fcl] - x <= ear_max:
+                            zA = float(zface[r, fcl]); dA = float(dgrid[r, fcl])
+                            found = True; side = -1
+                    else:
+                        lx, lz = _chain_at(pts, EAR_CHAIN_L, y)
+                        if x < lx and lx - x <= ear_max:
+                            zA = lz; dA = _warp_sample(depth, lx * (depth[1] / W), y * (depth[2] / H))
+                            found = True; side = -1
+                if not found and ear_yr0 <= y <= ear_yr1:
+                    ear_max = ear_max_hi + (ear_max_lo - ear_max_hi) * float(np.clip(
+                        ((y - yrt) / max(yrb - yrt, 1e-6) - EAR_TAPER_T0) / (EAR_TAPER_T1 - EAR_TAPER_T0), 0.0, 1.0))
+                    if fcr >= 0:
+                        if x > gx[r, fcr] and x - gx[r, fcr] <= ear_max:
+                            zA = float(zface[r, fcr]); dA = float(dgrid[r, fcr])
+                            found = True; side = 1
+                    else:
+                        rx, rz = _chain_at(pts, EAR_CHAIN_R, y)
+                        if x > rx and x - rx <= ear_max:
+                            zA = rz; dA = _warp_sample(depth, rx * (depth[1] / W), y * (depth[2] / H))
+                            found = True; side = 1
+                if not found or dA <= 1e-6:
+                    continue
+                ear_zone[r, c] = True
+                ear_side[r, c] = side
+                ear_core[r, c] = (side < 0 and core_l0 <= y <= core_l1) or (side > 0 and core_r0 <= y <= core_r1)
+                fgE = float(np.clip((dgrid[r, c] - EAR_FG_LO * dA) / ((EAR_FG_HI - EAR_FG_LO) * dA), 0.0, 1.0))
+                ear_fg[r, c] = fgE
+                ear_z[r, c] = zA + fit_b * (dgrid[r, c] - dA)
+        if ear_zone.any():
+            core_px = is_skin | ((warm > EAR_WARM_MIN) & (yy > EAR_Y_MIN) & (yy < EAR_Y_MAX) & (cb < EAR_CB_MAX))
+            if rf.sum() >= 6:
+                lit_px = ((warm >= wref - EAR_LIT_WA) & (warm <= wref + EAR_LIT_WB)
+                          & (cb <= cref + EAR_LIT_BC) & (cb >= cref - EAR_LIT_CBL)
+                          & (yy >= EAR_LIT_Y0) & (yy <= EAR_LIT_Y1))
+                rim_px = ((yy >= EAR_RIM_Y0) & (yy <= EAR_RIM_Y1) & (warm >= EAR_RIM_WMIN)
+                          & (warm <= wref + EAR_RIM_WB) & (cb <= cref + EAR_RIM_BC)
+                          & (cb >= cref - EAR_RIM_CBL))
+                lit_px = lit_px | rim_px
+            else:
+                lit_px = (yy >= EAR_LIT_Y0) & (yy <= EAR_LIT_Y1)
+            hit_core = np.zeros((rows, cols))
+            hit_lit = np.zeros((rows, cols))
+            for iy in range(SKIN_SUB):
+                oy = (iy + 0.5) / SKIN_SUB
+                for ix in range(SKIN_SUB):
+                    ox = (ix + 0.5) / SKIN_SUB
+                    sxs, sys_ = _sub_xy(gx, gy, ox, oy)
+                    xi = np.clip(sxs.astype(np.int32), 0, pw - 1)
+                    yi = np.clip(sys_.astype(np.int32), 0, ph - 1)
+                    hit_core += np.where(ear_zone & ear_core, core_px[yi, xi], 0)
+                    hit_lit += np.where(ear_zone, lit_px[yi, xi], 0)
+            thr = SKIN_THRESH * SKIN_SUB * SKIN_SUB
+            ear_comp = ear_zone & ((ear_core & (hit_core >= thr)) | (hit_lit >= thr)) & (ear_fg >= EAR_FG_MIN)
+            # 远侧隐藏耳（侧脸）：一侧耳格数远少于另一侧 → 那是露出的脸颊轮廓，整侧剔除
+            nl = int((ear_comp & (ear_side < 0)).sum())
+            nr = int((ear_comp & (ear_side > 0)).sum())
+            if nl > 0 and nr > 0:
+                if nl < EAR_SIDE_MIN_K * nr:
+                    ear_comp = ear_comp & (ear_side > 0)
+                elif nr < EAR_SIDE_MIN_K * nl:
+                    ear_comp = ear_comp & (ear_side < 0)
+            # 耳朵边界 AA（同颈部 2×2 邻域均值）：ear_a = cov × 深度前景；耳格 z 从轮廓锚点续接
+            ec = ear_comp.astype(np.float64)
+            ep = np.pad(ec, ((0, 1), (0, 1)), mode="edge")
+            ecov = 0.25 * (ep[:-1, :-1] + ep[:-1, 1:] + ep[1:, :-1] + ep[1:, 1:])
+            ear_a = np.where(ear_zone, ecov * ear_fg, 0.0)
+            ear_cells = int((ear_a > 0.002).sum())
+            zall = np.where(ear_zone & (ecov > 0), ear_z, zall)
+
+    # 脸/下颌/耳朵都没有覆盖 → 不可用；覆盖率把耳朵有效格计入（纯耳区贴花框也能走 3D 路径）
+    if covered_count == 0 and ear_cells == 0:
+        return None
+    cov = (covered_count + ear_cells) / float(rows * cols)
+
+    valid = ((face_a > 0.002) | (below_a > 0.002) | (ear_a > 0.002)) & np.isfinite(zall)
     zfill = fill_nearest(np.where(valid, zall, np.nan))
 
     # 网格像素尺寸（四条边平均，与 Kotlin 取四个映射角点一致）
@@ -673,12 +858,12 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
     feat_eff = 1.0 + (FEAT_DEPTH_GAIN - 1.0) * float(clamp((FEAT_YAW_HI - yaw_ratio) / (FEAT_YAW_HI - FEAT_YAW_LO), 0.0, 1.0))
     u, v = arc_from_z(gx, gy, zs, z_det, w_feat, feat_eff)
 
-    # occ：脸内 = 覆盖率 × 朝向剔除；下颌 = 衣服/前景 alpha；其余 0
+    # occ：脸内 = 覆盖率 × 朝向剔除；下颌 = 衣服/前景 alpha；耳朵 = 耳区 AA alpha；其余 0
     nl = np.linalg.norm(nrm, axis=-1)
     pl = np.linalg.norm(pos, axis=-1)
     facing = -np.sum(nrm * pos, axis=-1) / np.maximum(nl * pl, 1e-12)
     fgate = np.where(nl > 1e-9, np.clip(facing / FACING_EPS, 0.0, 1.0), 1.0)
-    occ = np.where(face_a > 0.002, face_a * fgate, below_a)
+    occ = np.where((face_a > 0.002) & np.isfinite(zall), face_a * fgate, np.maximum(below_a, ear_a))
 
     # 接触阴影：3×3 子采样抗锯齿（唇下 + 下颌）
     sh = np.zeros((rows, cols))
@@ -691,10 +876,13 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
             ox = (ix + 0.5) / SHADOW_SUB
             sxs, sys_ = _sub_xy(gx, gy, ox, oy)
             sl = _lip_at(lox, loy, lw, sxs, sys_)
-            inside = (sxs >= jaw_xc[0]) & (sxs <= jaw_xc[-1])
-            jy = np.interp(sxs, jaw_xc, jaw_yc)
-            tt = (sys_ - jy) / band
-            sj = np.where(inside & (tt > 0) & (tt < 1), JAW_STR * np.clip(1.0 - tt, 0.0, 1.0) ** 1.5, 0.0)
+            if jaw_xc.size:
+                inside = (sxs >= jaw_xc[0]) & (sxs <= jaw_xc[-1])
+                jy = np.interp(sxs, jaw_xc, jaw_yc)
+                tt = (sys_ - jy) / band
+                sj = np.where(inside & (tt > 0) & (tt < 1), JAW_STR * np.clip(1.0 - tt, 0.0, 1.0) ** 1.5, 0.0)
+            else:
+                sj = np.zeros((rows, cols))
             sh += np.maximum(sl, sj)
             if iy == SHADOW_SUB // 2 and ix == SHADOW_SUB // 2:
                 sh_jaw_cc = sj
@@ -733,6 +921,7 @@ def build_grid(gx, gy, pts, tris, depth=None, photo=None):
                jaw_row=jaw_row, face_cols=face_cols, jaw_cols=jaw_cols,
                zface=zface, zall=zall, zfill=zfill, zs=zs, z_det=z_det, w_feat=w_feat,
                u=u, v=v, occ=occ, sh=sh, sh_jaw=sh_jaw_cc, b=fit_b,
+               ear_a=ear_a, ear_fg=ear_fg, ear_cells=ear_cells,
                face_h_px=face_h_px, band=band)
     out.update(below_extra)
     return out
@@ -773,6 +962,17 @@ def write_golden(d):
     rgba = np.stack([d["u"], d["v"], d["occ"], d["sh"]], -1).astype("<f4")
     rgba.tofile(out / "face_surface_lut.bin")
     print(f"golden: {d['cols']}x{d['rows']} ({rgba.size * 4}B)  cov={d['cov']:.6f}")
+
+
+EAR_BOX = (135.0, 300.0, 260.0, 470.0)   # 左耳 + 左脸边混合框（5b 耳朵分支对拍）
+
+
+def write_ear_golden():
+    d = build(box=EAR_BOX)
+    assert d["ear_cells"] > 100, f"ear cells {d['ear_cells']}"
+    rgba = np.stack([d["u"], d["v"], d["occ"], d["sh"]], -1).astype("<f4")
+    rgba.tofile(HERE / "fixtures" / "face_surface_ear_lut.bin")
+    print(f"ear golden: {d['cols']}x{d['rows']} ({rgba.size * 4}B)  cov={d['cov']:.6f}  ear={d['ear_cells']}")
 
 
 def render_grid_lut(d, face, contact=True):
@@ -838,6 +1038,7 @@ def main():
           f"下颌 sh max={d['sh_jaw'].max():.3f}")
 
     write_golden(d)
+    write_ear_golden()
 
     face = FW.load_face()
     out_grid = render_grid_lut(d, face, contact=True)
