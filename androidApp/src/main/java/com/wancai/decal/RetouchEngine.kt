@@ -254,11 +254,14 @@ object RetouchEngine {
                     }
                     if (tonePreset != null && toneK > 0f) {
                         val k = toneK * m
-                        Cb += (tonePreset.cb - Cb) * k
-                        Cr += (tonePreset.cr - Cr) * k
-                        // 提亮按高光余量收敛，压暗按中间调收敛，避免高光过曝/暗部死黑
+                        // 整体色度先按预设收敛（色卡颜色准确），再把被抹掉的局部血色与明暗起伏加回来
                         val yRoom = if (tonePreset.yShift >= 0f) 1f - Y / 255f else Y / 255f
-                        Y += tonePreset.yShift * k * yRoom.coerceIn(0f, 1f)
+                        val baseY = Y + tonePreset.yShift * k * yRoom.coerceIn(0f, 1f)
+                        val baseCb = Cb + (tonePreset.cb - Cb) * k
+                        val baseCr = Cr + (tonePreset.cr - Cr) * k
+                        Y = baseY + (Y - refY) * k * 0.45f
+                        Cb = baseCb + (Cb - refCb) * k * 0.55f
+                        Cr = baseCr + (Cr - refCr) * k * 0.55f
                     }
                     r = Y + 1.402f * (Cr - 128f)
                     g = Y - 0.344136f * (Cb - 128f) - 0.714136f * (Cr - 128f)
