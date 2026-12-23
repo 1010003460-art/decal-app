@@ -14,6 +14,7 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
  *
  * 输出 478 个归一化 3D 点（x,y ∈ [0,1]，z 与 x 同尺度、朝相机为负），
  * 以及 4×4 行主序 facialTransformationMatrix（偏航/俯仰用来挡大侧脸）。
+ * 原图未检出时水平镜像再检一次（MediaPipe 对极端侧脸朝向有偏向），关键点 x 映回。
  * 只做「一张静态照片里的脸在哪、三维怎么起伏」，不跟踪、不认表情。
  */
 class FaceMesh(private val context: Context) {
@@ -60,10 +61,7 @@ class FaceMesh(private val context: Context) {
         }
     }
 
-    /** 检出的人脸（最多 2 张）；模型不可用/失败返回 null（和「没人脸」的空表区分开）。 */
-    fun detect(bmp: Bitmap): List<Face>? {
-        val f = lm ?: return null
-        // MediaPipe 关 MPImage 会 recycle 传入的 Bitmap → 只喂缩好的副本（同 Occlusion.kt）
+    private fun detectOn(f: FaceLandmarker, bmp: Bitmap): List<Face>? {
         val longest = maxOf(bmp.width, bmp.height)
         val scaled = if (longest > FEED_MAX) {
             val k = FEED_MAX.toFloat() / longest
@@ -75,10 +73,7 @@ class FaceMesh(private val context: Context) {
         return try {
             val res = f.detect(mp)
             val lists = res.faceLandmarks()
-            if (lists.isEmpty()) {
-                Log.i("Decal", "face detect: faces=0 (${own.width}x${own.height})")
-                return emptyList()
-            }
+            if (lists.isEmpty()) return emptyList()
             val mats = res.facialTransformationMatrixes().orElse(null)
             lists.mapIndexed { i, marks ->
                 val pts = FloatArray(N_LANDMARKS * 3)
@@ -95,6 +90,28 @@ class FaceMesh(private val context: Context) {
         } finally {
             mp.close()
             if (!own.isRecycled) own.recycle()
+        }
+    }
+
+    /** 检出的人脸（最多 2 张）；模型不可用/失败返回 null（和「没人脸」的空表区分开）。 */
+    fun detect(bmp: Bitmap): List<Face>? {
+        val f = lm ?: return null
+        val direct = detectOn(f, bmp)
+        if (direct == null || direct.isNotEmpty()) return direct
+        // MediaPipe 对极端侧脸的左右朝向有偏向：原图未检出时水平镜像再试，
+        // 关键点 x 映回 1-x；这种极端侧脸本就不参与贴花透视，matrix 置空。
+        val m = android.graphics.Matrix().apply { setScale(-1f, 1f) }
+        val flipped = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        return try {
+            val mirrored = detectOn(f, flipped)?.map { face ->
+                val p = face.pts.copyOf()
+                for (i in 0 until N_LANDMARKS) p[i * 3] = 1f - p[i * 3]
+                Face(p, null)
+            }
+            if (!mirrored.isNullOrEmpty()) Log.i("Decal", "face detect: recovered ${mirrored.size} by flip")
+            mirrored
+        } finally {
+            if (!flipped.isRecycled) flipped.recycle()
         }
     }
 }

@@ -341,6 +341,21 @@ class RetouchTest {
         assertTrue(at(0.53, 0.65) < 0.05f, "嘴唇应排除")
         assertTrue(at(0.50, 0.58) > 0.95f, "鼻梁皮肤不应被排除")
     }
+
+    @Test
+    fun lip_geo_detects_self_intersecting_profile_ring() {
+        val pts = syntheticFace()
+        putRing(pts, LipGeo.OUTER, 0.44, 0.62, 0.63, 0.67, ys)
+        val ok = LipGeo.polygon(pts, 658, 980, null, null, false)
+        assertNotNull(ok)
+        assertFalse(LipGeo.unreliable(ok), "正常闭合唇环不应判为自交")
+        // 极端正侧面唇环压缩翻转后出现边自交
+        val bow = floatArrayOf(
+            0f, 0f, 100f, 100f, 100f, 0f, 0f, 100f,
+            10f, 10f, 90f, 90f, 90f, 10f, 10f, 90f,
+        )
+        assertTrue(LipGeo.unreliable(bow), "自交唇环应判为不可靠")
+    }
 }
 
 private fun putLip(pts: FloatArray, idx: Int, x: Double, y: Double, ys: Double) {

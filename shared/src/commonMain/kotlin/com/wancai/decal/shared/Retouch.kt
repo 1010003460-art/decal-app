@@ -365,6 +365,39 @@ object LipGeo {
         return out
     }
 
+    /**
+     * 极端正侧面时 FaceLandmarker 的 2D 唇环会压缩/翻转、出现边自交，
+     * 此时按多边形填色会戳出尖角；检测到自交即退回色度引导的软唇区。
+     */
+    fun unreliable(poly: FloatArray): Boolean {
+        val n = poly.size / 2
+        if (n < 8) return true
+        for (i in 0 until n) {
+            val a1 = i * 2; val a2 = ((i + 1) % n) * 2
+            for (j in i + 2 until n) {
+                if (i == 0 && j == n - 1) continue
+                val b1 = j * 2; val b2 = ((j + 1) % n) * 2
+                if (cross(poly[a1], poly[a1 + 1], poly[a2], poly[a2 + 1],
+                        poly[b1], poly[b1 + 1], poly[b2], poly[b2 + 1])) return true
+            }
+        }
+        return false
+    }
+
+    private fun cross(
+        ax: Float, ay: Float, bx: Float, by: Float,
+        cx: Float, cy: Float, dx: Float, dy: Float,
+    ): Boolean {
+        fun s(px: Float, py: Float, qx: Float, qy: Float, rx: Float, ry: Float) =
+            (qx - px) * (ry - py) - (qy - py) * (rx - px)
+        val d1 = s(ax, ay, bx, by, cx, cy)
+        val d2 = s(ax, ay, bx, by, dx, dy)
+        val d3 = s(cx, cy, dx, dy, ax, ay)
+        val d4 = s(cx, cy, dx, dy, bx, by)
+        return ((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f)) &&
+            ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f))
+    }
+
     /** 射线法判断点是否在闭合多边形内。 */
     fun inside(poly: FloatArray, x: Float, y: Float): Boolean {
         var hit = false
