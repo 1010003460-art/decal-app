@@ -281,6 +281,11 @@ class MainActivity : ComponentActivity() {
         }
 
         // 兼容旧探针：启动即检查更新
+        if (BuildConfig.DEBUG) {
+            intent?.getStringExtra("probe_photo")?.let { path ->
+                root.post { model.setPhotoFromFile(path) }
+            }
+        }
         runCatching {
             val probeUrl = intent?.getStringExtra("probe_update_url")
             if (!probeUrl.isNullOrBlank()) {
