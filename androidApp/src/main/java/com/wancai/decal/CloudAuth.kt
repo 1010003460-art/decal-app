@@ -395,45 +395,19 @@ object CloudAuth {
     }
 
     private fun dbHttp(method: String, path: String, body: JSONObject?, token: String?): DbResp {
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(DB_BASE + path).openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = 12000
-                readTimeout = 15000
-                doInput = true
-                setRequestProperty("x-wb-webapp-access-key", PUBLISHABLE_KEY)
-                setRequestProperty("Accept", "application/json")
-                if (token != null) setRequestProperty("Authorization", "Bearer $token")
-                if (body != null) {
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                }
-            }
-            if (body != null) {
-                conn.outputStream.use { os: OutputStream -> os.write(body.toString().toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { s ->
-                BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-            } ?: ""
-            return DbResp(code in 200..299, code, text)
-        } catch (e: Exception) {
-            return DbResp(false, 0, "")
-        } finally {
-            conn?.disconnect()
-        }
+        val (code, text) = httpRaw(DB_BASE, method, path, body, token)
+        return DbResp(code in 200..299, code, text)
     }
 
     // ---------------------------------------------------------------- HTTP
 
     private data class Resp(val ok: Boolean, val status: Int, val json: JSONObject?, val message: String)
 
-    private fun request(method: String, path: String, body: JSONObject?, token: String?): Resp {
+    /** 网络异常返回 status=0、body=""；调用方据此区分断网与 HTTP 错误。 */
+    private fun httpRaw(base: String, method: String, path: String, body: JSONObject?, token: String?): Pair<Int, String> {
         var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(BASE + path).openConnection() as HttpURLConnection).apply {
+        return try {
+            conn = (URL(base + path).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 12000
                 readTimeout = 15000
@@ -451,22 +425,27 @@ object CloudAuth {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.use { s ->
+            code to (stream?.use { s ->
                 BufferedReader(InputStreamReader(s, Charsets.UTF_8)).readText()
-            } ?: ""
-            val json = runCatching { if (text.isBlank()) null else JSONObject(text) }.getOrNull()
-            if (code in 200..299) return Resp(true, code, json, "")
-            val raw = json?.let { j ->
-                listOf("error_description", "message", "msg", "error").firstNotNullOfOrNull { k ->
-                    j.optString(k, "").takeIf { it.isNotEmpty() && it != "null" }
-                }
-            } ?: ""
-            return Resp(false, code, json, raw)
+            } ?: "")
         } catch (e: Exception) {
-            return Resp(false, 0, null, "NETWORK")
+            0 to ""
         } finally {
             conn?.disconnect()
         }
+    }
+
+    private fun request(method: String, path: String, body: JSONObject?, token: String?): Resp {
+        val (code, text) = httpRaw(BASE, method, path, body, token)
+        if (code == 0) return Resp(false, 0, null, "NETWORK")
+        val json = runCatching { if (text.isBlank()) null else JSONObject(text) }.getOrNull()
+        if (code in 200..299) return Resp(true, code, json, "")
+        val raw = json?.let { j ->
+            listOf("error_description", "message", "msg", "error").firstNotNullOfOrNull { k ->
+                j.optString(k, "").takeIf { it.isNotEmpty() && it != "null" }
+            }
+        } ?: ""
+        return Resp(false, code, json, raw)
     }
 
     private fun parseSession(json: JSONObject?): Session? {

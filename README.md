@@ -83,7 +83,7 @@ shared/               KMP 共享纯算法（commonMain，Android 与桌面 JVM �
   Fold.kt             平面驱动双单应（折角几何：左右墙各一套 pixel↔uv 单应）
   FoldDetect.kt       自动折角识别（双平面 RANSAC + 边缘吸附 + 七项判据）+ 整图自动判断链 auto()
   PlaneFit.kt         自动透视贴合：无折角时对深度做单平面 RANSAC，把四角框摆成主平面的透视梯形
-  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest / FaceSurfaceMountTest（45 条，`./gradlew :shared:jvmTest`）
+  commonTest/         HomographyTest / WarpTest / Warp2DTest / LightFieldTest / FoldTest / PlaneFitTest / FaceSurfaceTest / FaceSurfaceGoldenTest / FaceSurfaceMountTest / BlendModesTest / RetouchTest / DecalDocTest（79 条，`./gradlew :shared:jvmTest`）
 androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView + Canvas 手柄 + 原生面板
   java/…/DecalRenderer.kt   GLES 3.0 渲染器（纹理槽 0..4 与 Metal 版一致；槽 5 = 折角参数 16×1 R32F）+ 4096 离屏导出；贴花纹理开 mipmap（三线性 + 支持时 8× 各向异性）
   java/…/DecalModel.kt      状态派生 / 手势 / 后台线程 / MediaStore 存图
@@ -93,8 +93,10 @@ androidApp/           原生 Android 壳（View，无 Compose）：GLSurfaceView
   assets/decal.frag         Shaders.metal 的 GLSL ES 3.00 逐段翻译（槽 4 RGBA32F LUT 手动双线性，与 Metal 同口径）
   assets/depth_anything_v2_small_wi8_afp32.tflite  由 test/fetch_android_model.sh 下载，不入库
   assets/deeplab_v3.tflite  同上（前景分割，2.78MB，Apache-2.0）
+  assets/face_landmarker.task / selfie_multiclass_256x256.tflite  同上（人脸网格 / 皮肤分割）
+  assets/easyportrait_lips_512.tflite  唇部分割 15.1MB，随仓库提交；皮肤与唇部分割只在首次用美颜时按需计算
 test/                 验证脚本（素材与产物已 gitignore）
-  fetch_android_model.sh  下载 Android 两个模型（深度 + DeepLab-V3）并校验 sha256
+  fetch_android_model.sh  下载 Android 四个模型并校验 sha256
 verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 ```
 
@@ -127,7 +129,7 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 | **Android 人脸披挂式 Phase 4c（性能 + 轮廓样条）** | 同 Phase 4b 整脸 + MAX 框 + bottle/building 回归 | 整脸 `warp src=face grid=126x193 faceCov=0.405 uMid=0.573 time=57ms`（改前 110ms）；LUT 对拍 u 7.33e-6 / v 6.97e-6 / occ 4.05e-3 / sh 非边界 1.36e-3（96 边界格照旧单独列出）**PASS**；渲染 decal-only MAE 4.59/255、p50 2.0、p90 11.9（n=125871）；目视 `face_full_app.jpg`：脸颊/下颌角轮廓由多边形折线变圆滑曲线、无台阶、嘴部阴影柔和、颈部贴花止于衣领；MAX 框 `grid=127x43 faceCov=0.736 time=18ms`，LUT PASS（u 9.8e-5 / v 1.1e-5 / occ 5.9e-3 / sh 非边界 8.9e-4），渲染 MAE 4.49/255；bottle `depth2d 33x16 uMid=0.566`、building `warp identity (fold mode)` 不变 |
 | **Android 人脸披挂式 Phase 4d（暖色衣物）** | 暖色样片 `test/warm_shirt.jpg`（984×1368，黄衬衫；probe_corners 30,24,770,24,770,770,30,770 + `decal_checker.png` + `probe_dump_warp` + `probe_save`） | 判据改为「基础 YCbCr + 脸部参考限幅」：脸内覆盖格中心皮肤像素中位色度 wRef≈29 / cRef≈115 → warm ≤ 44、Cb ≥ 103；黄衬衫（warm 51..75 / Cb 81..97）被挡。模拟器 `warp src=face grid=126x193 faceCov=0.312 uMid=0.596 box=(0.5,0.5,0.1965,0.3000,0.0) time=52ms`；导出目视 `warm_app.jpg`：棋盘只盖脸+颈+衣领上缘，黄衬衫完全未盖；App LUT 统计：衣服区 occ>0.5 = 1/699 格、V 领内胸口皮肤 occ>0.5 = 1881/1924（97.6%）；Python 离线对照（同图同框）：旧判据衣服误盖 38.6% → 新判据 0.1%，胸口皮肤 97.2%；`face.png` golden 不变（md5 相同，46/46 通过，含新单测 `warmYellowClothesAreClipped`） |
 | **Android 人脸披挂式 Phase 4e（米色/浅色衣物）** | 三张样片 `test/beige1..3.jpg`（米白条纹短袖侧脸 / 米色长袖 / 米白针织衬衫；`--ef probe_hu 0.46` + 各自 `probe_corners` + `decal_checker.png` + `probe_dump_warp` + `probe_save`） | 加「BFS 边界阻断」：相邻格中心 `|ΔY|>0.10` 或 `Δ(Cb,Cr)>5` 不连通（米色衣与皮肤色度接近，靠边界亮/色跃变分开）。离线同图旧→新：衣服区覆盖 c1 28%→0、c2 45%→0、c3 44%→0，皮肤覆盖 94~97%；模拟器均走 face：c1 `grid=114x175 faceCov=0.309 time=48ms`、c2 `126x193 0.354 55ms`、c3 `126x193 0.334 61ms`（`box=(0.5,0.5,0.374,0.4600,0.0)`）；导出目视 `c1..3_app.jpg`：棋盘只盖脸+颈（c3 含领口 V 内胸口皮肤），三张米色衣均未盖；`face.png` golden md5 不变，shared 47/47（新单测 `beigeClothesAreClippedByEdge`）；新增探针 `--ef probe_hu` 设置贴花尺寸 |
-| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 45 条） | 45/45 通过，与 Swift / Python 版同口径 |
+| Android 共享数学 | `./gradlew :shared:jvmTest`（commonTest + jvmTest 共 79 条） | 79/79 通过，与 Swift / Python 版同口径 |
 | Android 自动折角（几何对账） | `shared/FoldBuildingTest` ↔ `test/fold_proto/golden_fold.py`（建筑真图 Q1 深度） | u0 0.5658 vs 0.565931；uvL (0.3405,0.6354) vs (0.340482,0.635294)；uvR (0.7004,0.5850) vs (0.700388,0.585144)；折线上左右 uv 差 <1e-6 |
 | Android 自动折角（真实导出） | 模拟器 building.png + `--es probe_corners "630,270,795,290,805,395,640,390"`；bottle.png 回归 | `fold detect ok accepted=true`、`uploadFold data=1.000,...,u0=0.566`；导出 `test/android_probe/export_fold_plane_Q1.jpg`：MAX 在转角处明显折弯、跨折痕连续；bottle.png 拒绝（accepted=false，warp slope 0.567 同改前） |
 | Android 拖框（角点）交互 | building.png Q1 折角 + `input motionevent` DOWN/MOVE/UP 真拖右上手柄；bottle.png 回归 | 修前两处：① 首图后控制条出现 stage 2209→1734，`onSurfaceChanged` 只更新 GL 侧，overlay 仍按 2209 绘制 → 手柄偏移 237px、点可见手柄实际抓到别的角，框和贴花骤变（`OverlayView.onSizeChanged` 取自身尺寸后手柄回到 (694,929)/(876,952)/(887,1067)/(705,1062)，`fix1_before_c.png`）；② 拖角点清 `fold` 退回单应平面、松手再异步重检 → 贴花拉平再折回（`fix1_drag_release_c.png` vs `fix1_drag_after_c.png`）；现拖动中沿用上次折线+两平面 `FoldGeom.split` 同步重算（u0 0.566→0.533→0.508 连续上传、无 warp lut active），`fix2_grid.png` 四态贴花连续折弯不跳；bottle 回归 accepted=false、slope 0.567 不变 |
@@ -151,9 +153,8 @@ verify_homography.mjs 单应数学自检（与 Swift 侧同算法）
 Android 模拟器实测读数（Windows 本机，`decal_test` AVD）：depth infer 2.46~3.4s、遮挡 infer 1.46~1.7s
 （软件 CPU，真机应低一个量级）；导出 JPEG 在相册 `Pictures/Decal/`。
 
-**未验证**：原生版尚未真机跑过（构建机是 Windows，没有模拟器）。
-shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节，但首跑仍可能出现
-位置偏移、手势失灵一类问题——报现象即可定位。
+**未验证**：Android 已用模拟器（x86_64 软件 CPU）跑通全链路，但尚未在真实手机上实测；
+iOS 端只在 CI 编译并跑模拟器 UI smoke 测试，新链路未真机验证。
 
 ## 已知边界（设计边界，不是 bug）
 
@@ -178,7 +179,7 @@ shader 与数学是逐行翻译、Uniforms 布局是手算对齐的 112 字节�
 | **暗部有可见性下限** | `kk` 下限 0.45：深阴影里贴花最暗只压到 45% 亮度（不再继续变黑/消失），亮部封顶 1.2；极暗处会比纯乘法亮一些，是为可读性做的取舍 |
 | **只处理漫反射** | 玻璃、金属这类高频反射表面，乘法算不出来 |
 | **单张静态照片** | 不做实时相机 |
-| **检查更新是局域网临时服务** | 仅 Android debug 包：更新服务器是开发电脑上的 `test/publish_update.py` / `test/update_server.py`（端口 8765，后台运行），手机与电脑必须同一 Wi-Fi 且电脑开机、服务在跑；不走外网/应用商店，没有灰度、差分包与回滚（每次整包 ~103MB，局域网 8~9s）；覆盖安装要求同包名同 debug 签名；iOS 无此功能（iOS 仍走 CI 出未签名 ipa） |
+| **检查更新是局域网临时服务** | 仅 Android debug 包：更新服务器是开发电脑上的 `test/publish_update.py` / `test/update_server.py`（端口 8765，后台运行），手机与电脑必须同一 Wi-Fi 且电脑开机、服务在跑；不走外网/应用商店，没有灰度、差分包与回滚（每次整包 ~143MB，局域网 8~9s）；覆盖安装要求同包名同 debug 签名；iOS 无此功能（iOS 仍走 CI 出未签名 ipa） |
 
 ## 构建
 
@@ -206,7 +207,7 @@ push → Actions「Android Build」→ Artifacts「Decal-android-debug-apk」
 
 ```bash
 bash test/fetch_android_model.sh          # 首次：下模型（带 sha256 校验）
-./gradlew :shared:jvmTest                 # 共享数学 29 条
+./gradlew :shared:jvmTest                 # 共享数学 79 条
 ./gradlew :androidApp:assembleDebug       # 产物 androidApp/build/outputs/apk/debug/androidApp-debug.apk
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```
