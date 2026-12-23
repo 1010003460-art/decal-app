@@ -503,7 +503,8 @@ class MainActivity : ComponentActivity() {
             progressTintList = ColorStateList.valueOf(UI.ACCENT)
             progressBackgroundTintList = ColorStateList.valueOf(0x26FFFFFF)
             thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            setPadding(0, 0, 0, 0)
+            // 左右留出拇指半径，避免 25% / 400% 两端的圆形滑块被裁掉一半
+            setPadding(dp(12f), 0, dp(12f), 0)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     if (!fromUser) return
