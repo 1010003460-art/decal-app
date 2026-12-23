@@ -87,8 +87,10 @@ class DecalModel(
         )
     )
 
-    /** 当前照片检出的 478 点人脸（已过滤正侧面）；换图替换、同图拖动重算 LUT 用。 */
+    /** 贴花深度源用的 478 点人脸（已过滤正侧面）；换图替换、同图拖动重算 LUT 用。 */
     private var faceLandmarks: List<FaceLandmarks> = emptyList()
+    /** 美颜用的全量 478 点人脸（含大角度侧脸）：侧脸唇色/肤色保护也依赖它。 */
+    private var beautyFaceLandmarks: List<FaceLandmarks> = emptyList()
 
     private var drag: Drag? = null
     /** 当前照片的灰度图（≤1280 长边），给折角识别的边缘吸附用。 */
@@ -139,8 +141,12 @@ class DecalModel(
     @Volatile var skinMask: SkinMask? = null
         private set
 
-    /** 主脸 478×3 归一化关键点（美颜五官液化用）；无人脸为 null。 */
+    /** 主脸 478×3 归一化关键点（贴花深度源用）；无人脸为 null。 */
     fun primaryFacePts(): FloatArray? = faceLandmarks.firstOrNull()?.pts
+
+    /** 美颜主脸关键点：优先正面/斜角，退化到全量（大角度侧脸也能上唇色）。 */
+    fun beautyFacePts(): FloatArray? =
+        faceLandmarks.firstOrNull()?.pts ?: beautyFaceLandmarks.firstOrNull()?.pts
 
     /** 新照片分析完成（主线程回调）：编辑器据此丢弃旧美颜缓存并按当前参数重算。 */
     var onPhotoApplied: (() -> Unit)? = null
@@ -508,11 +514,10 @@ class DecalModel(
                 null
             }
             lastFaceMs = SystemClock.uptimeMillis() - tFace
-            // 只挡接近正侧面（|偏航比| > 1.35 约 >70°）：正面/四分之三侧脸都保留
+            // 贴花只挡接近正侧面（|偏航比| > 1.35 约 >70°）；美颜保留全量关键点
             val yaw = detected.orEmpty().map { faceYawRatio(it.pts) }
-            val faceList = detected.orEmpty()
-                .filterIndexed { i, _ -> abs(yaw[i]) <= FACE_YAW_MAX }
-                .map { FaceLandmarks(it.pts) }
+            val allFaceList = detected.orEmpty().map { FaceLandmarks(it.pts) }
+            val faceList = allFaceList.filterIndexed { i, _ -> abs(yaw[i]) <= FACE_YAW_MAX }
             android.util.Log.i(
                 "Decal",
                 "face infer ${lastFaceMs}ms raw=${detected?.size ?: -1} kept=${faceList.size} " +
@@ -592,7 +597,7 @@ class DecalModel(
             stage("正在准备画布…", 96)
             main.post {
                 photoBitmap = bmp
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, foldRun, autoQuad, skin)
+                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, allFaceList, foldRun, autoQuad, skin)
                 busy = false
                 progressLabel = ""
                 progress = 0
@@ -603,13 +608,14 @@ class DecalModel(
 
     private fun applyPhoto(
         photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
-        grayImg: GrayImage?, faceList: List<FaceLandmarks>, foldRun: FoldRun, autoQuad: List<Pt>?,
-        skin: SkinMask?,
+        grayImg: GrayImage?, faceList: List<FaceLandmarks>, allFaceList: List<FaceLandmarks>,
+        foldRun: FoldRun, autoQuad: List<Pt>?, skin: SkinMask?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         gray = grayImg
         faceLandmarks = faceList
+        beautyFaceLandmarks = allFaceList
         skinMask = skin
         foldGen++
         s.fold = foldRun.geom

@@ -1008,7 +1008,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private var retouchKey: String? = null
 
     /** 当前照片是否有可用的人像数据（有皮肤掩码或五官点）。 */
-    fun hasFace(): Boolean = model.skinMask != null || model.primaryFacePts() != null
+    fun hasFace(): Boolean = model.skinMask != null || model.beautyFacePts() != null
 
     private fun retouchName(which: String): String = when (which) {
         "smooth" -> "磨皮"; "whiten" -> "美白"; "even" -> "匀肤"
@@ -1138,7 +1138,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     if (params.isIdentity) { retouchBmp = null; retouchFor = RetouchParams.NONE; continue }
                     val t0 = SystemClock.uptimeMillis()
                     val out = try {
-                        RetouchEngine.apply(base, model.skinMask, model.primaryFacePts(), params, RetouchEngine.PREVIEW_MAX_SIDE)
+                        RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), params, RetouchEngine.PREVIEW_MAX_SIDE)
                     } catch (e: Exception) {
                         android.util.Log.w("Decal", "retouch failed", e)
                         null
@@ -1204,7 +1204,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         val p = doc.retouch
                         if (p.isIdentity) return base
                         return try {
-                            RetouchEngine.apply(base, model.skinMask, model.primaryFacePts(), p, maxOf(w, h))
+                            RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), p, maxOf(w, h))
                         } catch (e: Exception) {
                             android.util.Log.w("Decal", "export retouch failed", e)
                             base

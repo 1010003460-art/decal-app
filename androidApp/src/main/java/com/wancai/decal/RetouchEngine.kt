@@ -20,7 +20,8 @@ import kotlin.math.sqrt
  *   1. 五官液化：基于 FaceMesh 478 点的高斯位移场，双线性反向采样（只在人脸 ROI 内）
  *   2. 皮肤区域：5×5 双边保边磨皮 + YCbCr 匀肤/美白 + 肤色预设换色（只作用于皮肤掩码）
  *   3. 唇部区域：478 点外/内唇环多边形，口红按「相对色度平移 + 亮度比例缩放」半透明染色，
- *      目标色混入唇周肤色基调，5px 柔边羽化融入皮肤，保留全部唇纹与明暗层次
+ *      目标色混入唇周肤色基调，5px 柔边羽化融入皮肤，保留全部唇纹与明暗层次；
+ *      极端正侧面唇环自交时退回色度引导的软唇区，避免错位多边形戳出尖角
  *
  * 所有强度都乘以皮肤掩码（或高斯权重），由参数 0..1 线性控制；参数全 0 直接返回原图引用。
  */
@@ -71,7 +72,7 @@ object RetouchEngine {
 
         // ---- 3. 唇部区域：纯色唇色 ----
         if (p.lipColor != 0 && p.lipColorStrength > 0f && facePts != null) {
-            changed = lipColor(cur, w, h, facePts, geo, p) || changed
+            changed = lipColor(cur, w, h, facePts, geo, skin, p) || changed
         }
 
         if (!changed) return src
@@ -290,9 +291,12 @@ object RetouchEngine {
      *   - 内唇环扣口腔，张嘴不染牙齿
      */
     private fun lipColor(
-        pix: IntArray, w: Int, h: Int, facePts: FloatArray, geo: FaceGeo?, p: RetouchParams,
+        pix: IntArray, w: Int, h: Int, facePts: FloatArray, geo: FaceGeo?,
+        skin: SkinMask?, p: RetouchParams,
     ): Boolean {
         val outer = LipGeo.polygon(facePts, w, h, geo, p, false) ?: return false
+        // 极端正侧面唇环自交/翻转：改用色度引导的软唇区，避免多边形戳出尖角
+        if (LipGeo.unreliable(outer)) return lipColorChroma(pix, w, h, facePts, skin, p)
         val inner = LipGeo.polygon(facePts, w, h, geo, p, true)
         var bx0 = w.toFloat(); var by0 = h.toFloat(); var bx1 = -1f; var by1 = -1f
         var cx = 0f; var cy = 0f
@@ -415,5 +419,117 @@ object RetouchEngine {
         }
         System.arraycopy(out, 0, pix, 0, out.size)
         return true
+    }
+
+    /**
+     * 极端正侧面（约 >80°）唇环自交时的兜底：不信任错位多边形，
+     * 在关键点估计的嘴部窗口内，用「比唇周皮肤更红更暗 + 皮肤掩码」找真实唇区，
+     * 再按相对色度平移上色，形状完全由唇部自身色度决定，不会戳出尖角。
+     */
+    private fun lipColorChroma(
+        pix: IntArray, w: Int, h: Int, facePts: FloatArray, skin: SkinMask?, p: RetouchParams,
+    ): Boolean {
+        if (skin == null) return false
+        val ids = LipGeo.OUTER + LipGeo.INNER
+        val xs = FloatArray(ids.size)
+        val ys = FloatArray(ids.size)
+        for (i in ids.indices) {
+            xs[i] = facePts[ids[i] * 3] * w
+            ys[i] = facePts[ids[i] * 3 + 1] * h
+        }
+        xs.sort(); ys.sort()
+        val q = ids.size / 10
+        val bx0 = xs[q]; val bx1 = xs[ids.size - 1 - q]
+        val by0 = ys[q]; val by1 = ys[ids.size - 1 - q]
+        val cx = (bx0 + bx1) * 0.5f
+        val cy = (by0 + by1) * 0.5f
+        val rx = max(10f, (bx1 - bx0) * 0.62f)
+        val ry = max(8f, (by1 - by0) * 0.82f)
+        val x0 = max(0, (cx - rx * 1.7f).toInt())
+        val y0 = max(0, (cy - ry * 1.7f).toInt())
+        val x1 = min(w - 1, (cx + rx * 1.7f).toInt())
+        val y1 = min(h - 1, (cy + ry * 1.7f).toInt())
+        if (x1 <= x0 || y1 <= y0) return false
+
+        // 先用窗口外环带（椭圆 1.05~1.7 倍）估计唇周肤色基调
+        var sY = 0f; var sCb = 0f; var sCr = 0f; var sA = 0f
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val u = (x + 0.5f - cx) / rx
+                val v = (y + 0.5f - cy) / ry
+                val r2 = u * u + v * v
+                if (r2 < 1.05f || r2 > 2.9f) continue
+                val sm = skin.sample((x + 0.5f) / w, (y + 0.5f) / h)
+                if (sm < 0.5f) continue
+                val c = pix[y * w + x]
+                val r = (c ushr 16 and 0xFF).toFloat()
+                val g = (c ushr 8 and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                val yc = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val cr = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                val cw = FaceProtect.chromaWeight(yc, cb, cr)
+                if (cw <= 0.01f) continue
+                sY += cw * yc; sCb += cw * cb; sCr += cw * cr; sA += cw
+            }
+        }
+        if (sA <= 1f) return false
+        val skinY = sY / sA; val skinCb = sCb / sA; val skinCr = sCr / sA
+
+        val tr = (p.lipColor ushr 16 and 0xFF).toFloat()
+        val tg = (p.lipColor ushr 8 and 0xFF).toFloat()
+        val tb = (p.lipColor and 0xFF).toFloat()
+        var tY = 0.299f * tr + 0.587f * tg + 0.114f * tb
+        var tCb = -0.168736f * tr - 0.331264f * tg + 0.5f * tb + 128f
+        var tCr = 0.5f * tr - 0.418688f * tg - 0.081312f * tb + 128f
+        tY = tY * 0.90f + skinY * 0.10f
+        tCb = tCb * 0.84f + skinCb * 0.16f
+        tCr = tCr * 0.84f + skinCr * 0.16f
+        val dY = (tY - skinY).coerceIn(-35f, 35f)
+        val dCb = (tCb - skinCb).coerceIn(-50f, 50f)
+        val dCr = (tCr - skinCr).coerceIn(-50f, 70f)
+        val kMax = p.lipColorStrength.coerceIn(0f, 1f)
+
+        val out = pix.copyOf()
+        var any = false
+        for (y in y0..y1) {
+            for (x in x0..x1) {
+                val u = (x + 0.5f - cx) / rx
+                val v = (y + 0.5f - cy) / ry
+                val r2 = u * u + v * v
+                if (r2 > 1.45f) continue
+                val sm = skin.sample((x + 0.5f) / w, (y + 0.5f) / h)
+                if (sm < 0.25f) continue
+                val c = pix[y * w + x]
+                val r = (c ushr 16 and 0xFF).toFloat()
+                val g = (c ushr 8 and 0xFF).toFloat()
+                val b = (c and 0xFF).toFloat()
+                val yc = 0.299f * r + 0.587f * g + 0.114f * b
+                val cb = -0.168736f * r - 0.331264f * g + 0.5f * b + 128f
+                val cr = 0.5f * r - 0.418688f * g - 0.081312f * b + 128f
+                val redness = (cr - skinCr) - 0.12f * (cb - skinCb)
+                val darkness = skinY - yc
+                val chroma = smoothstep(2f, 14f, redness) * smoothstep(0f, 18f, darkness)
+                val space = smoothstep(1.45f, 0.40f, r2)
+                val k = kMax * chroma * space * sm
+                if (k <= 0.001f) continue
+                any = true
+                val Y = yc + dY * 0.35f * k
+                val Cb = cb + dCb * 0.75f * k
+                val Cr = cr + dCr * 0.75f * k
+                out[y * w + x] = (0xFF shl 24) or
+                    ((Y + 1.402f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 16) or
+                    ((Y - 0.344136f * (Cb - 128f) - 0.714136f * (Cr - 128f)).roundToInt().coerceIn(0, 255) shl 8) or
+                    (Y + 1.772f * (Cb - 128f)).roundToInt().coerceIn(0, 255)
+            }
+        }
+        if (!any) return false
+        System.arraycopy(out, 0, pix, 0, out.size)
+        return true
+    }
+
+    private fun smoothstep(a: Float, b: Float, x: Float): Float {
+        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 }
