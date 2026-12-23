@@ -1124,6 +1124,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             return
         }
         if (model.photoBitmap == null) return
+        if (!model.beautyAssetsReady) {
+            model.ensureBeautyAssets { scheduleRetouch() }
+            return
+        }
         retouchToken++
         retouchPending = true
         if (retouchBusy) return
@@ -1203,6 +1207,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         val base = model.photoBitmap ?: return null
                         val p = doc.retouch
                         if (p.isIdentity) return base
+                        model.ensureBeautyAssetsSync()
                         return try {
                             RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), model.lipMask, p, maxOf(w, h))
                         } catch (e: Exception) {

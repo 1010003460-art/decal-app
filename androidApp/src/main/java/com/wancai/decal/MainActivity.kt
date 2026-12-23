@@ -38,6 +38,7 @@ import com.wancai.decal.shared.Bg
 import com.wancai.decal.shared.BgKind
 import com.wancai.decal.shared.DecalDoc
 import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 /**
@@ -99,6 +100,16 @@ class MainActivity : ComponentActivity() {
     private var updateBusy = false
     private var updateDownloading = false
     private var pendingInstallApk: File? = null
+    private val updateExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var destroyed = false
+    private var cancelUpdateDownload: (() -> Unit)? = null
+
+    /** 后台更新线程回主线程前先确认 Activity 还活着，避免销毁后弹窗 / 泄漏。 */
+    private fun runOnUiIfAlive(block: () -> Unit) {
+        mainHandler.post {
+            if (!destroyed && !isFinishing && !isDestroyed) block()
+        }
+    }
 
     private val requestInstallPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val apk = pendingInstallApk
@@ -282,6 +293,14 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         if (::ctrl.isInitialized && ctrl.comparing) { ctrl.setComparing(false); updateHint() }
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        cancelUpdateDownload?.invoke()
+        updateExecutor.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
     }
 
     // ================================================================ 界面搭建
@@ -912,7 +931,7 @@ class MainActivity : ComponentActivity() {
         val initialBase = ApkUpdater.baseUrl(this)
         Log.i("Decal", "update check $initialBase")
         showToast("正在检查更新…")
-        Thread {
+        updateExecutor.execute {
             var base = initialBase
             var autoFound = false
             val info = try {
@@ -923,12 +942,12 @@ class MainActivity : ComponentActivity() {
                     if (found != null) {
                         base = found
                         autoFound = true
-                        ApkUpdater.setBaseUrl(this, found)
+                        ApkUpdater.setBaseUrl(applicationContext, found)
                         ApkUpdater.fetchManifest(base)
                     } else throw e
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                runOnUiIfAlive {
                     updateBusy = false
                     Log.w("Decal", "update check failed: ${e.javaClass.simpleName}: ${e.message}")
                     val myIp = ApkUpdater.localIpv4().ifBlank { "未知" }
@@ -939,9 +958,9 @@ class MainActivity : ComponentActivity() {
                         .setNeutralButton("服务器地址") { _, _ -> editServerUrl() }
                         .show()
                 }
-                return@Thread
+                return@execute
             }
-            runOnUiThread {
+            runOnUiIfAlive {
                 updateBusy = false
                 val tag = if (autoFound) "（自动发现）" else ""
                 if (info.versionCode > BuildConfig.VERSION_CODE) {
@@ -967,7 +986,7 @@ class MainActivity : ComponentActivity() {
                         .show()
                 }
             }
-        }.start()
+        }
     }
 
     private fun startUpdateDownload(info: UpdateInfo) {
@@ -995,18 +1014,19 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("取消", null)
             .create()
         dlg.show()
-        var cancelled = false
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        cancelUpdateDownload = { cancelled.set(true) }
         dlg.getButton(DialogInterface.BUTTON_NEGATIVE)?.setOnClickListener {
-            cancelled = true
+            cancelled.set(true)
             updateDownloading = false
             dlg.dismiss()
         }
-        Thread {
+        updateExecutor.execute {
             try {
                 ApkUpdater.download(info, dest) { done, total ->
-                    if (cancelled) throw RuntimeException("已取消")
+                    if (cancelled.get()) throw RuntimeException("已取消")
                     val pct = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
-                    runOnUiThread {
+                    runOnUiIfAlive {
                         if (dlg.isShowing) {
                             pb.progress = pct
                             tv.text = if (total > 0) {
@@ -1017,16 +1037,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                runOnUiThread {
+                runOnUiIfAlive {
                     updateDownloading = false
+                    cancelUpdateDownload = null
                     if (dlg.isShowing) dlg.dismiss()
                     installApk(dest)
                 }
             } catch (e: Exception) {
-                runOnUiThread {
+                runOnUiIfAlive {
                     updateDownloading = false
+                    cancelUpdateDownload = null
                     if (dlg.isShowing) dlg.dismiss()
-                    if (!cancelled) {
+                    if (!cancelled.get()) {
                         AlertDialog.Builder(this)
                             .setTitle("下载更新失败")
                             .setMessage(e.message ?: e.javaClass.simpleName)
@@ -1035,7 +1057,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-        }.start()
+        }
     }
 
     private fun installApk(apk: File) {
@@ -1087,9 +1109,9 @@ class MainActivity : ComponentActivity() {
             }
             .setNeutralButton("自动发现") { _, _ ->
                 Toast.makeText(this, "正在搜索电脑上的更新服务…", Toast.LENGTH_SHORT).show()
-                Thread {
+                updateExecutor.execute {
                     val found = ApkUpdater.discover()
-                    runOnUiThread {
+                    runOnUiIfAlive {
                         if (found != null) {
                             Toast.makeText(this, "已找到：$found", Toast.LENGTH_SHORT).show()
                             ApkUpdater.setBaseUrl(this, found)
@@ -1098,7 +1120,7 @@ class MainActivity : ComponentActivity() {
                             Toast.makeText(this, "没找到更新服务，请确认手机和电脑连在同一个 Wi-Fi", Toast.LENGTH_LONG).show()
                         }
                     }
-                }.start()
+                }
             }
             .setNegativeButton("取消", null)
             .show()

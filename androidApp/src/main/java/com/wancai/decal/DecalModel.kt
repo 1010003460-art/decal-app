@@ -125,8 +125,6 @@ class DecalModel(
 
     /** 前景分割遮挡（MediaPipe DeepLab-V3，同样首次用时懒加载）。 */
     private val occlusion by lazy { Occlusion(app) }
-    var lastOcclMs = -1L
-        private set
 
     /** 人脸网格（MediaPipe Face Landmarker，首次用时懒加载；模型缺失时不可用 → 只走深度路径）。 */
     private val faceMesh by lazy { FaceMesh(app) }
@@ -161,6 +159,9 @@ class DecalModel(
 
     /** 最近一次载入的照片位图（新编辑器画布直接绘制用；不回收，换图替换）。 */
     @Volatile var photoBitmap: Bitmap? = null
+    /** 皮肤/唇部分割结果对应的照片；换图置空，首次用美颜时按需计算。 */
+    @Volatile private var beautyAssetsFor: Bitmap? = null
+    @Volatile private var beautyAssetsLoading = false
 
     private data class Drag(
         val kind: Int,       // 0 = 角点, 1 = 贴花
@@ -476,23 +477,7 @@ class DecalModel(
             val photoRgba = bitmapToRgba(bmp, premultiply = false)
             val light = buildLight(bmp)
             val grayImg = buildGray(bmp)
-            // 遮挡分割跟深度一样用这张解码后的图，不额外解码一遍
-            stage("正在识别前景…", 30)
-            val tO = SystemClock.uptimeMillis()
-            val occl = try {
-                occlusion.mask(bmp)
-            } catch (e: Exception) {
-                android.util.Log.w("Decal", "occl failed", e)
-                null
-            }
-            lastOcclMs = SystemClock.uptimeMillis() - tO
-            android.util.Log.i(
-                "Decal",
-                "occl infer ${lastOcclMs}ms ok=${occl != null} " +
-                    "avail=${occlusion.isAvailable} err=${occlusion.initError} " +
-                    "dims=${occl?.w}x${occl?.h}"
-            )
-            stage("正在估算深度…", 55)
+            stage("正在估算深度…", 45)
             val tD = SystemClock.uptimeMillis()
             val depth = depthModel.infer(bmp)
             lastDepthMs = SystemClock.uptimeMillis() - tD
@@ -513,7 +498,7 @@ class DecalModel(
                     "avail=${depthModel.isAvailable} err=${depthModel.initError} " +
                     "dims=${depth?.width}x${depth?.height}"
             )
-            stage("正在识别人像…", 70)
+            stage("正在识别人像…", 65)
             val tFace = SystemClock.uptimeMillis()
             val detected = try {
                 faceMesh.detect(bmp)
@@ -531,32 +516,6 @@ class DecalModel(
                 "face infer ${lastFaceMs}ms raw=${detected?.size ?: -1} kept=${faceList.size} " +
                     "yaw=[${yaw.joinToString(",") { "%.2f".format(it) }}] " +
                     "avail=${faceMesh.isAvailable} err=${faceMesh.initError}"
-            )
-            stage("正在识别人像皮肤…", 76)
-            val tS = SystemClock.uptimeMillis()
-            val skin = try {
-                skinSeg.skin(bmp)
-            } catch (e: Exception) {
-                android.util.Log.w("Decal", "skin seg failed", e)
-                null
-            }
-            lastSkinMs = SystemClock.uptimeMillis() - tS
-            android.util.Log.i(
-                "Decal",
-                "skin infer ${lastSkinMs}ms ok=${skin != null} avail=${skinSeg.isAvailable} err=${skinSeg.initError} dims=${skin?.w}x${skin?.h}"
-            )
-            stage("正在识别唇部…", 79)
-            val tL = SystemClock.uptimeMillis()
-            val lip = try {
-                lipSeg.lips(bmp, allFaceList.firstOrNull()?.pts)
-            } catch (e: Exception) {
-                android.util.Log.w("Decal", "lip seg failed", e)
-                null
-            }
-            lastLipMs = SystemClock.uptimeMillis() - tL
-            android.util.Log.i(
-                "Decal",
-                "lip infer ${lastLipMs}ms ok=${lip != null} avail=${lipSeg.isAvailable} err=${lipSeg.initError} dims=${lip?.w}x${lip?.h}"
             )
             stage("正在匹配画面透视…", 82)
             val defaultQuad = defaultCorners(w.toDouble(), h.toDouble())
@@ -618,7 +577,7 @@ class DecalModel(
             stage("正在准备画布…", 96)
             main.post {
                 photoBitmap = bmp
-                applyPhoto(photoRgba, w, h, light, depth, occl, grayImg, faceList, allFaceList, foldRun, autoQuad, skin, lip)
+                applyPhoto(photoRgba, w, h, light, depth, grayImg, faceList, allFaceList, foldRun, autoQuad)
                 busy = false
                 progressLabel = ""
                 progress = 0
@@ -628,17 +587,19 @@ class DecalModel(
     }
 
     private fun applyPhoto(
-        photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?, occl: ImgData?,
+        photoRgba: ByteArray, w: Int, h: Int, light: LightData, depth: DepthData?,
         grayImg: GrayImage?, faceList: List<FaceLandmarks>, allFaceList: List<FaceLandmarks>,
-        foldRun: FoldRun, autoQuad: List<Pt>?, skin: SkinMask?, lip: LipMask?,
+        foldRun: FoldRun, autoQuad: List<Pt>?,
     ) {
         val s = state
         val wasPhoto = s.hasPhoto   // 换图保留「贴花」模式，否则拖贴花又没反应
         gray = grayImg
         faceLandmarks = faceList
         beautyFaceLandmarks = allFaceList
-        skinMask = skin
-        lipMask = lip
+        skinMask = null
+        lipMask = null
+        beautyAssetsFor = null
+        renderer.occlData = null
         foldGen++
         s.fold = foldRun.geom
         foldPlanes = foldRun.planes
@@ -651,7 +612,6 @@ class DecalModel(
         android.util.Log.i("Decal", "light anchor=%.3f low=%dx%d".format(s.anchor, light.w, light.h))
         renderer.photoData = ImgData(w, h, photoRgba)
         renderer.lightData = ImgData(light.w, light.h, light.rgba)
-        renderer.occlData = occl
 
         drag = null
         s.corners = autoQuad ?: defaultCorners(s.imgW, s.imgH)
@@ -665,10 +625,66 @@ class DecalModel(
         s.hasPhoto = true
         rebuild()
         rebuildWarp()
-        // 开着遮挡换图但分割没结果 → 明确说一声，否则「开了没效果」看起来像 bug
-        if (s.occlEnabled && occl == null) toast("这张照片没分出前景，遮挡暂时不生效")
         onPhotoApplied?.invoke()
         onUI?.invoke()
+    }
+
+    /** 当前照片的皮肤/唇部分割是否已算好（同一张照片只算一次；换图自动失效）。 */
+    val beautyAssetsReady: Boolean get() = photoBitmap != null && beautyAssetsFor === photoBitmap
+
+    /** 首次用到美颜时才跑皮肤/唇部分割，避免每张照片都付两个模型的开销。 */
+    fun ensureBeautyAssets(onDone: (() -> Unit)? = null) {
+        if (photoBitmap == null) return
+        if (beautyAssetsReady) {
+            onDone?.let { main.post(it) }
+            return
+        }
+        if (beautyAssetsLoading) return
+        beautyAssetsLoading = true
+        Thread {
+            try {
+                ensureBeautyAssetsSync()
+            } finally {
+                beautyAssetsLoading = false
+                onDone?.let { main.post(it) }
+            }
+        }.start()
+    }
+
+    /** 导出在后台线程调用：同步补齐美颜掩码，保证与预览同口径。 */
+    fun ensureBeautyAssetsSync() {
+        val bmp = photoBitmap ?: return
+        if (beautyAssetsFor === bmp) return
+        synchronized(this) {
+            if (beautyAssetsFor === bmp) return
+            val b = photoBitmap ?: return
+            val tSkin = SystemClock.uptimeMillis()
+            val skin = try {
+                skinSeg.skin(b)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "skin seg failed", e)
+                null
+            }
+            lastSkinMs = SystemClock.uptimeMillis() - tSkin
+            val tLip = SystemClock.uptimeMillis()
+            val lip = try {
+                lipSeg.lips(b, beautyFaceLandmarks.firstOrNull()?.pts)
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "lip seg failed", e)
+                null
+            }
+            lastLipMs = SystemClock.uptimeMillis() - tLip
+            android.util.Log.i(
+                "Decal",
+                "beauty assets skin=${skin != null} (${lastSkinMs}ms) lip=${lip != null} (${lastLipMs}ms) " +
+                    "skinAvail=${skinSeg.isAvailable} lipAvail=${lipSeg.isAvailable}"
+            )
+            if (photoBitmap === b) {
+                skinMask = skin
+                lipMask = lip
+                beautyAssetsFor = b
+            }
+        }
     }
 
     /** 遮挡开关（对应 iOS Editor.toggleOcclusion）。没有分割结果时说清楚，否则像坏了。 */
