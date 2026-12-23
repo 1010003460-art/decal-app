@@ -295,8 +295,12 @@ object RetouchGeo {
 data class SkinTonePreset(
     val id: Int,
     val name: String,
+    /** 色卡绝对色度（锚点，保证色准） */
     val cb: Float,
     val cr: Float,
+    /** 相对原肤的色度偏移（自适应，避免暖黄/橄榄底泛紫、深肤色发黄绿） */
+    val dCb: Float,
+    val dCr: Float,
     val yShift: Float,
     val swatch: Int,
 )
@@ -304,17 +308,17 @@ data class SkinTonePreset(
 object SkinTones {
     /**
      * 0 = 原肤（不换色）；1..6 为可选肤色。
-     * cb/cr 由对应 swatch 色卡换算成 YCbCr 色度（深肤色略向原肤收敛以保留血色），
-     * yShift 只取色卡亮度差的温和比例，避免白皙过曝、古铜发黑。
+     * 有效目标 = 0.5 × (色卡绝对色度) + 0.5 × (原肤参考 + 相对偏移)，
+     * 兼顾色卡所见即所得与不同底色的自然过渡；yShift 取色卡亮度差的温和比例。
      */
     val ALL = listOf(
-        SkinTonePreset(0, "原肤", 0f, 0f, 0f, 0xFFE3C4AE.toInt()),
-        SkinTonePreset(1, "白皙", 117f, 142f, 10f, 0xFFF3D9CB.toInt()),
-        SkinTonePreset(2, "粉嫩", 120f, 148f, 4f, 0xFFF0C9C6.toInt()),
-        SkinTonePreset(3, "暖黄", 102f, 149f, 2f, 0xFFE6C39A.toInt()),
-        SkinTonePreset(4, "蜜桃", 107f, 152f, 6f, 0xFFF0C4A8.toInt()),
-        SkinTonePreset(5, "小麦", 100f, 156f, -16f, 0xFFC68F69.toInt()),
-        SkinTonePreset(6, "古铜", 101f, 156f, -32f, 0xFF9E6645.toInt()),
+        SkinTonePreset(0, "原肤", 0f, 0f, 0f, 0f, 0f, 0xFFE3C4AE.toInt()),
+        SkinTonePreset(1, "白皙", 117f, 142f, 5f, -5f, 10f, 0xFFF3D9CB.toInt()),
+        SkinTonePreset(2, "粉嫩", 120f, 148f, 8f, 0f, 4f, 0xFFF0C9C6.toInt()),
+        SkinTonePreset(3, "暖黄", 102f, 149f, -10f, 0f, 2f, 0xFFE6C39A.toInt()),
+        SkinTonePreset(4, "蜜桃", 107f, 152f, -5f, 3f, 6f, 0xFFF0C4A8.toInt()),
+        SkinTonePreset(5, "小麦", 100f, 156f, -12f, 6f, -16f, 0xFFC68F69.toInt()),
+        SkinTonePreset(6, "古铜", 101f, 156f, -10f, 6f, -32f, 0xFF9E6645.toInt()),
     )
 
     fun of(id: Int): SkinTonePreset? = ALL.firstOrNull { it.id == id && it.id != 0 }
