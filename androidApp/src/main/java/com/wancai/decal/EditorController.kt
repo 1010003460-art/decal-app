@@ -1007,8 +1007,25 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private var retouchLabel = ""
     private var retouchKey: String? = null
 
-    /** 当前照片是否有可用的人像数据（有皮肤掩码或五官点）。 */
-    fun hasFace(): Boolean = model.skinMask != null || model.beautyFacePts() != null
+    /** 当前照片是否有可用的人像数据（皮肤掩码 / 唇掩码 / 五官点任一即可）。 */
+    fun hasFace(): Boolean = model.skinMask != null || model.lipMask != null || model.beautyFacePts() != null
+
+    /** 打开美颜面板时补算皮肤/唇部分割：小脸漏检时也能靠皮肤掩码启用美颜。 */
+    fun ensureBeautyAssetsForUi() {
+        if (model.photoBitmap != null && !model.beautyAssetsReady) {
+            model.ensureBeautyAssets { notifyUi() }
+        }
+    }
+
+    /** 判断能否用美颜；掩码还在后台计算时提示稍候而不是直接拒绝。 */
+    private fun canRetouch(): Boolean {
+        if (hasFace()) return true
+        if (model.photoBitmap != null && !model.beautyAssetsReady) {
+            ensureBeautyAssetsForUi()
+            toast?.invoke("正在识别人像，请稍候再试")
+        }
+        return false
+    }
 
     private fun retouchName(which: String): String = when (which) {
         "smooth" -> "磨皮"; "whiten" -> "美白"; "even" -> "匀肤"
@@ -1034,8 +1051,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             toast?.invoke("先选${if (which == "skinToneStrength") "肤色" else "唇色"}再调强度")
             return false
         }
-        if (!hasFace() && neu.value(which) > 0f) {
-            if (old.value(which) == 0f) toast?.invoke("未识别到人像 · ${retouchName(which)}需要正脸照片")
+        if (!canRetouch() && neu.value(which) > 0f) {
+            if (old.value(which) == 0f) toast?.invoke("未识别到人像 · ${retouchName(which)}需要人像照片")
             return false
         }
         val before = retouchBefore
@@ -1067,8 +1084,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             else -> return false
         }
         if (neu == old) return false
-        if (neu.hasColor && !hasFace()) {
-            toast?.invoke("未识别到人像 · ${if (which == "skinTone") "换肤色" else "换唇色"}需要正脸照片")
+        if (neu.hasColor && !canRetouch()) {
+            toast?.invoke("未识别到人像 · ${if (which == "skinTone") "换肤色" else "换唇色"}需要人像照片")
             return false
         }
         val before = doc.snapshot()
@@ -1088,8 +1105,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             lipColor = doc.retouch.lipColor,
             lipColorStrength = doc.retouch.lipColorStrength,
         )
-        if (!np.isIdentity && !hasFace()) {
-            toast?.invoke("未识别到人像 · 美颜需要正脸照片")
+        if (!np.isIdentity && !canRetouch()) {
+            toast?.invoke("未识别到人像 · 美颜需要人像照片")
             return
         }
         if (doc.retouch == np) return

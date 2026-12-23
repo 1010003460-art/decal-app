@@ -46,9 +46,10 @@ class FaceMesh(private val context: Context) {
                 .setBaseOptions(base)
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumFaces(2)
-                .setMinFaceDetectionConfidence(0.5f)
-                .setMinFacePresenceConfidence(0.5f)
-                .setMinTrackingConfidence(0.5f)
+                // 中景/全身照里脸只占画面一小块，默认 0.5 太严，降到 0.3 配合裁剪重试
+                .setMinFaceDetectionConfidence(0.3f)
+                .setMinFacePresenceConfidence(0.3f)
+                .setMinTrackingConfidence(0.3f)
                 .setOutputFaceBlendshapes(false)
                 .setOutputFacialTransformationMatrixes(true)
                 .build()
@@ -102,16 +103,57 @@ class FaceMesh(private val context: Context) {
         // 关键点 x 映回 1-x；这种极端侧脸本就不参与贴花透视，matrix 置空。
         val m = android.graphics.Matrix().apply { setScale(-1f, 1f) }
         val flipped = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-        return try {
-            val mirrored = detectOn(f, flipped)?.map { face ->
+        val mirrored = try {
+            detectOn(f, flipped)?.map { face ->
                 val p = face.pts.copyOf()
                 for (i in 0 until N_LANDMARKS) p[i * 3] = 1f - p[i * 3]
                 Face(p, null)
             }
-            if (!mirrored.isNullOrEmpty()) Log.i("Decal", "face detect: recovered ${mirrored.size} by flip")
-            mirrored
         } finally {
             if (!flipped.isRecycled) flipped.recycle()
         }
+        if (!mirrored.isNullOrEmpty()) {
+            Log.i("Decal", "face detect: recovered ${mirrored.size} by flip")
+            return mirrored
+        }
+        // 中景/全身照里脸太小，整图缩到 1024 后低于检测器最小锚点；裁出常见人像区域再放大重试。
+        // 裁图坐标按原图归一化，检测后把关键点映回整图 uv。
+        val crops = listOf(
+            floatArrayOf(0.00f, 0.00f, 1.00f, 0.60f), // 上半身
+            floatArrayOf(0.15f, 0.02f, 0.70f, 0.55f), // 中上偏中
+            floatArrayOf(0.20f, 0.08f, 0.60f, 0.48f), // 更紧的中上
+            floatArrayOf(0.00f, 0.00f, 1.00f, 0.35f), // 头顶靠上
+        )
+        for (c in crops) {
+            val left = (bmp.width * c[0]).toInt()
+            val top = (bmp.height * c[1]).toInt()
+            val cw = (bmp.width * c[2]).toInt().coerceAtLeast(1)
+            val ch = (bmp.height * c[3]).toInt().coerceAtLeast(1)
+            val crop = try {
+                Bitmap.createBitmap(bmp, left, top, cw, ch)
+            } catch (e: IllegalArgumentException) {
+                continue
+            }
+            val found = try {
+                detectOn(f, crop)
+            } finally {
+                if (!crop.isRecycled) crop.recycle()
+            }
+            if (!found.isNullOrEmpty()) {
+                val mapped = found.map { face ->
+                    val p = face.pts.copyOf()
+                    for (i in 0 until N_LANDMARKS) {
+                        p[i * 3] = (left + p[i * 3] * cw) / bmp.width
+                        p[i * 3 + 1] = (top + p[i * 3 + 1] * ch) / bmp.height
+                    }
+                    // 裁剪放大后 z 的量纲已变，五官细节 z 不可靠，置零避免假浮雕
+                    for (i in 0 until N_LANDMARKS) p[i * 3 + 2] = 0f
+                    Face(p, null)
+                }
+                Log.i("Decal", "face detect: recovered ${mapped.size} by crop ${c[0]}..${c[0] + c[2]}")
+                return mapped
+            }
+        }
+        return emptyList()
     }
 }
