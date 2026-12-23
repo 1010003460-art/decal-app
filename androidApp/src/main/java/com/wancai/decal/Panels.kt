@@ -1,5 +1,6 @@
 package com.wancai.decal
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -25,6 +26,7 @@ import com.wancai.decal.shared.DecalDoc
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
 import com.wancai.decal.shared.RetouchParams
+import com.wancai.decal.shared.SkinTones
 import com.wancai.decal.shared.TextSpec
 import kotlin.math.roundToInt
 
@@ -126,7 +128,12 @@ class SheetHost(
     private lateinit var brNose: SliderRow
     private lateinit var brLip: SliderRow
     private lateinit var brBrow: SliderRow
+    private lateinit var brSkinTone: SliderRow
+    private lateinit var brLipColor: SliderRow
+    private lateinit var brSkinSwatches: LinearLayout
+    private lateinit var brLipSwatches: LinearLayout
     private lateinit var brNote: TextView
+    private var customLipColor = 0xFFD9557A.toInt()
 
     // ---------------- 导出 ----------------
     private lateinit var exResSeg: SegmentedView
@@ -439,6 +446,108 @@ class SheetHost(
 
     // ================================================================ 美颜与五官
 
+    /** 一排圆形色卡；每个 cell 的 tag 存索引，便于 refresh 时高亮当前选中项。 */
+    private fun swatchRow(
+        items: List<Pair<String, Int>>,
+        selected: Int,
+        onPick: (Int) -> Unit,
+        extra: Pair<String, Int>? = null,
+    ): LinearLayout {
+        val row = LinearLayout(host).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+        }
+        fun addChip(idx: Int, name: String, color: Int, onClick: () -> Unit) {
+            val on = idx == selected
+            val cell = LinearLayout(host).apply {
+                orientation = VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                tag = idx
+                setOnClickListener { onClick() }
+            }
+            cell.addView(View(host).apply {
+                tag = color
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color)
+                    setStroke(dp(if (on) 2f else 1f), (if (on) 0xFFFFFFFF else 0x40FFFFFF).toInt())
+                }
+            }, lp(dp(25f), dp(25f)))
+            cell.addView(host.tv(name, 9f, (if (on) 0xFFFFFFFF else 0xFF8F98AA).toInt(), bold = on).apply {
+                gravity = Gravity.CENTER
+            }, lp(WC, WC, t = dp(3f)))
+            row.addView(cell, lp(0, WC, 1f))
+        }
+        items.forEachIndexed { idx, (name, color) -> addChip(idx, name, color) { onPick(idx) } }
+        if (extra != null) addChip(items.size, extra.first, extra.second) { onPick(items.size) }
+        return row
+    }
+
+    /** 更新色卡高亮（selected = -1 表示当前是自定义色，不在预设里）。 */
+    private fun highlightSwatches(row: LinearLayout, selected: Int) {
+        for (i in 0 until row.childCount) {
+            val cell = row.getChildAt(i)
+            val on = cell.tag == selected
+            val dot = (cell as LinearLayout).getChildAt(0)
+            dot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(dot.tag as? Int ?: 0xFF888888.toInt())
+                setStroke(dp(if (on) 2f else 1f), (if (on) 0xFFFFFFFF else 0x40FFFFFF).toInt())
+            }
+            val label = cell.getChildAt(1) as TextView
+            label.setTextColor((if (on) 0xFFFFFFFF else 0xFF8F98AA).toInt())
+            label.setTypeface(label.typeface, if (on) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
+    /** 自选纯色唇色：RGB 三滑杆实时预览，点「应用」写入文档。 */
+    private fun showLipColorPicker() {
+        val box = LinearLayout(host).apply {
+            orientation = VERTICAL
+            setPadding(dp(18f), dp(8f), dp(18f), dp(4f))
+        }
+        var r = customLipColor ushr 16 and 0xFF
+        var g = customLipColor ushr 8 and 0xFF
+        var b = customLipColor and 0xFF
+        val preview = View(host).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(customLipColor)
+                setStroke(dp(1f), 0x66FFFFFF)
+            }
+        }
+        box.addView(preview, lp(dp(38f), dp(38f), l = dp(78f), b = dp(6f)))
+        fun updatePreview() {
+            customLipColor = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            preview.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(customLipColor)
+                setStroke(dp(1f), 0x66FFFFFF)
+            }
+        }
+        val rows: List<Triple<String, Int, (Int) -> Unit>> = listOf(
+            Triple("红", r) { v -> r = v },
+            Triple("绿", g) { v -> g = v },
+            Triple("蓝", b) { v -> b = v },
+        )
+        for ((label, init, setter) in rows) {
+            box.addView(SliderRow(host, label, 0, 255, init, { "$it" },
+                onChange = { v -> setter(v); updatePreview() }, icon = "effects", labelWidthDp = 40f),
+                lp(MP, dp(36f)))
+        }
+        AlertDialog.Builder(host).setTitle("自选纯色唇色")
+            .setView(box)
+            .setPositiveButton("应用") { _, _ ->
+                ctrl.endRetouch()
+                ctrl.setRetouchColor("lipColor", customLipColor)
+                refreshBeauty()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun buildBeauty(): View {
         val root = LinearLayout(host).apply { orientation = VERTICAL }
         root.addView(sheetHead("美颜与五官", "端侧离线识别 · 原图不改 · 可随时撤销", action = "还原", onAction = {
@@ -507,17 +616,49 @@ class SheetHost(
         brNose = mk("瘦鼻", "noseSlim")
         brLip = mk("丰唇", "lipFull")
         brBrow = mk("提眉", "browLift")
+        brSkinTone = mk("换肤", "skinToneStrength")
+        brLipColor = mk("唇色", "lipColorStrength")
 
         section("肤色")
         body.addView(sliderWrap(brSmooth))
         body.addView(sliderWrap(brWhiten))
         body.addView(sliderWrap(brEven))
+        section("换肤色 · 只作用于皮肤")
+        brSkinSwatches = swatchRow(SkinTones.ALL.map { it.name to it.swatch }, 0, onPick = { idx ->
+            ctrl.endRetouch()
+            ctrl.setRetouchColor("skinTone", SkinTones.ALL[idx].id)
+            refreshBeauty()
+        })
+        body.addView(brSkinSwatches, lp(MP, WC))
+        body.addView(sliderWrap(brSkinTone))
         section("五官")
         body.addView(sliderWrap(brFace))
         body.addView(sliderWrap(brEye))
         body.addView(sliderWrap(brNose))
         body.addView(sliderWrap(brLip))
         body.addView(sliderWrap(brBrow))
+        section("换唇色 · 纯色口红")
+        val lipPresets = listOf(
+            "原唇" to 0,
+            "豆沙" to 0xFFB56868.toInt(),
+            "珊瑚" to 0xFFE8836E.toInt(),
+            "正红" to 0xFFD02D3A.toInt(),
+            "玫红" to 0xFFC93E82.toInt(),
+            "浆果" to 0xFF8C2D55.toInt(),
+            "奶茶" to 0xFFC58B7C.toInt(),
+            "橘调" to 0xFFF0704A.toInt(),
+        )
+        brLipSwatches = swatchRow(lipPresets, 0, onPick = { idx ->
+            ctrl.endRetouch()
+            if (idx == lipPresets.size) {
+                showLipColorPicker()
+            } else {
+                ctrl.setRetouchColor("lipColor", lipPresets[idx].second)
+                refreshBeauty()
+            }
+        }, extra = "自选" to customLipColor)
+        body.addView(brLipSwatches, lp(MP, WC))
+        body.addView(sliderWrap(brLipColor))
 
         body.addView(host.tv("云端 AI 精修 · 服务端模型（上线后开放）", 10f, 0xFF6E7789.toInt()),
             lp(WC, WC, l = dp(14f), t = dp(9f)))
@@ -547,8 +688,30 @@ class SheetHost(
         brNose.setValue((p.noseSlim * 100).roundToInt())
         brLip.setValue((p.lipFull * 100).roundToInt())
         brBrow.setValue((p.browLift * 100).roundToInt())
+        brSkinTone.setValue((p.skinToneStrength * 100).roundToInt())
+        brLipColor.setValue((p.lipColorStrength * 100).roundToInt())
+        highlightSwatches(brSkinSwatches, SkinTones.ALL.indexOfFirst { it.id == p.skinTone })
+        val lipPresetIdx = when {
+            p.lipColor == 0 -> 0
+            else -> listOf(
+                0,
+                0xFFB56868.toInt(), 0xFFE8836E.toInt(), 0xFFD02D3A.toInt(),
+                0xFFC93E82.toInt(), 0xFF8C2D55.toInt(), 0xFFC58B7C.toInt(), 0xFFF0704A.toInt(),
+            ).indexOf(p.lipColor)
+        }
+        highlightSwatches(brLipSwatches, lipPresetIdx)
+        val customChip = brLipSwatches.getChildAt(brLipSwatches.childCount - 1) as? LinearLayout
+        customChip?.getChildAt(0)?.let { dot ->
+            dot.tag = customLipColor
+            dot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(customLipColor)
+                setStroke(dp(if (lipPresetIdx == -1) 2f else 1f),
+                    (if (lipPresetIdx == -1) 0xFFFFFFFF else 0x40FFFFFF).toInt())
+            }
+        }
         val hasFace = ctrl.hasFace()
-        brNote.text = if (hasFace) "已识别人像 · 磨皮只作用于皮肤，眉眼唇发不糊" else "未识别到人像 · 美颜需要正脸照片"
+        brNote.text = if (hasFace) "已识别人像 · 换肤/磨皮只作用于皮肤，唇色只作用于嘴唇" else "未识别到人像 · 美颜需要正脸照片"
         brNote.setTextColor((if (hasFace) 0xFF7E8899 else 0xFFFFB27A).toInt())
     }
 

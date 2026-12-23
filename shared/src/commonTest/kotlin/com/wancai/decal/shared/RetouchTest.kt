@@ -233,4 +233,86 @@ class RetouchTest {
         doc.resetAll()
         assertTrue(doc.retouch.isIdentity, "重置全部应清空美颜")
     }
+
+    // ------------------------------------------------------------ 换肤色 / 换唇色
+
+    @Test
+    fun skin_tone_params_and_presets() {
+        assertEquals(7, SkinTones.ALL.size)
+        assertNull(SkinTones.of(0), "原肤不参与换色计算")
+        for (t in SkinTones.ALL) {
+            if (t.id == 0) continue
+            assertNotNull(SkinTones.of(t.id)) // 1..6 都有算法参数
+        }
+        val p = RetouchParams().withSkinTone(5)
+        assertEquals(5, p.skinTone)
+        assertTrue(p.skinToneStrength > 0f, "选肤色时自动启用强度")
+        assertTrue(p.hasColor && p.hasTone && !p.isIdentity)
+        assertEquals(p.skinToneStrength, p.value("skinToneStrength"))
+        assertEquals(0.4f, p.with("skinToneStrength", 0.4f).skinToneStrength)
+        assertTrue(p.withSkinTone(0).isIdentity, "选原肤应清零肤色参数")
+        assertTrue(RetouchParams(skinTone = 3, skinToneStrength = 0f).isIdentity)
+        assertEquals(1f, RetouchParams(skinTone = 2, skinToneStrength = 3f).clamped().skinToneStrength)
+    }
+
+    @Test
+    fun lip_color_params_and_snapshot() {
+        val red = 0xFFD02D3A.toInt()
+        val p = RetouchParams().withLipColor(red)
+        assertEquals(red, p.lipColor)
+        assertTrue(p.lipColorStrength > 0f, "选唇色时自动启用强度")
+        assertTrue(p.hasColor && p.hasTone && !p.isIdentity)
+        assertEquals(p.lipColorStrength, p.value("lipColorStrength"))
+        assertEquals(0.5f, p.with("lipColorStrength", 0.5f).lipColorStrength)
+        assertTrue(p.withLipColor(0).isIdentity, "选原唇应清零唇色参数")
+        assertTrue(RetouchParams(lipColor = red, lipColorStrength = 0f).isIdentity)
+
+        val doc = DecalDoc()
+        doc.retouch = p
+        val snap = doc.snapshot()
+        doc.retouch = RetouchParams.NONE
+        doc.restore(snap)
+        assertEquals(red, doc.retouch.lipColor)
+    }
+
+    @Test
+    fun lip_geo_polygon_marks_mouth_and_follows_lip_full() {
+        val pts = syntheticFace()
+        // 外唇环围成矩形 [0.44,0.62]×[0.63,0.67]（FaceGeo 单位），内唇环为中间细缝
+        putRing(pts, LipGeo.OUTER, 0.44, 0.62, 0.63, 0.67, ys)
+        putRing(pts, LipGeo.INNER, 0.47, 0.59, 0.648, 0.652, ys)
+        val wPx = 658; val hPx = 980
+        val outer = LipGeo.polygon(pts, wPx, hPx, null, null, false)
+        val inner = LipGeo.polygon(pts, wPx, hPx, null, null, true)
+        assertNotNull(outer); assertNotNull(inner)
+        val cx = (0.53 * wPx).toFloat(); val cy = (0.64 * hPx / ys).toFloat()
+        assertTrue(LipGeo.inside(outer, cx, cy), "上唇在外唇环内")
+        assertFalse(LipGeo.inside(inner, cx, cy), "上唇不在内唇环（口腔）内")
+        assertFalse(LipGeo.inside(outer, (0.1 * wPx).toFloat(), (0.1 * hPx / ys).toFloat()), "远处不应被涂色")
+
+        val g = geo()
+        val moved = LipGeo.polygon(pts, wPx, hPx, g, RetouchParams(lipFull = 1f), false)
+        assertNotNull(moved)
+        var maxDelta = 0f
+        for (i in outer.indices) maxDelta = maxOf(maxDelta, abs(moved[i] - outer[i]))
+        assertTrue(maxDelta > 0.5f, "丰唇时唇色多边形应跟随位移，maxDelta=$maxDelta")
+    }
+}
+
+/** 把 20 个轮廓点均匀铺在矩形周长上（闭合环，供射线法测试）。 */
+private fun putRing(
+    pts: FloatArray, ids: IntArray, x0: Double, x1: Double, y0: Double, y1: Double, ys: Double,
+) {
+    val n = ids.size
+    for (k in 0 until n) {
+        val s = 4.0 * k / n
+        val (x, y) = when {
+            s < 1.0 -> Pair(x0 + (x1 - x0) * s, y0)
+            s < 2.0 -> Pair(x1, y0 + (y1 - y0) * (s - 1.0))
+            s < 3.0 -> Pair(x1 - (x1 - x0) * (s - 2.0), y1)
+            else -> Pair(x0, y1 - (y1 - y0) * (s - 3.0))
+        }
+        pts[ids[k] * 3] = x.toFloat()
+        pts[ids[k] * 3 + 1] = (y / ys).toFloat()
+    }
 }
