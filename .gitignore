@@ -86,3 +86,20 @@ test/fold_proto/__pycache__/
 # 直线门禁原型产物（MoGe 点云转储 / 叠图 / 报告，体积大；脚本保留可复现）
 test/moge_probe/
 test/line_gate/
+
+# 以下均为本地开发辅助文件，与 App 运行代码无关，一律不入库：
+# output/              本地验证产物（约 93MB）：品牌 LOGO 方案、曲面贴合对比图、美颜实测截图与导出样张、模拟器日志
+# 软著/                软件著作权申报材料（约 9.6MB）：营业执照、说明书、盖章/未盖章签章页，含敏感法务文件，应单独保管
+# dsh-multi-select/     与本 App 无关的独立 DSH 插件原型（侧边栏批量勾选移除工作区/会话）
+# .agents/              AI 编码助手自动生成的记忆索引（指向 .workbuddy/memory/）
+# AGENTS.md / CLAUDE.md 给 AI 编码助手看的项目说明，仅指向上述记忆索引（CLAUDE.md 为软链）
+# .wbapp_*.genie        WorkBuddy 应用卡元数据（appId / 本地目录，仅用于本地预览）
+# .workbuddytmpbatch.jsonl  浏览器自动化临时事件脚本（验证 ui-redesign.html 原型时产生）
+output/
+软著/
+dsh-multi-select/
+.agents/
+AGENTS.md
+CLAUDE.md
+.wbapp_*.genie
+.workbuddytmpbatch.jsonl
