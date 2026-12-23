@@ -297,6 +297,55 @@ class RetouchTest {
         for (i in outer.indices) maxDelta = maxOf(maxDelta, abs(moved[i] - outer[i]))
         assertTrue(maxDelta > 0.5f, "丰唇时唇色多边形应跟随位移，maxDelta=$maxDelta")
     }
+
+    @Test
+    fun face_protect_chroma_weight_excludes_eyes_teeth_and_beard() {
+        fun ycbcr(r: Float, g: Float, b: Float): Triple<Float, Float, Float> = Triple(
+            0.299f * r + 0.587f * g + 0.114f * b,
+            -0.168736f * r - 0.331264f * g + 0.5f * b + 128f,
+            0.5f * r - 0.418688f * g - 0.081312f * b + 128f,
+        )
+        val fair = ycbcr(230f, 190f, 170f)
+        val tan = ycbcr(170f, 120f, 90f)
+        val eyeWhite = ycbcr(240f, 240f, 240f)
+        val tooth = ycbcr(235f, 230f, 220f)
+        val beard = ycbcr(60f, 50f, 45f)
+        val skinFair = FaceProtect.chromaWeight(fair.first, fair.second, fair.third)
+        val skinTan = FaceProtect.chromaWeight(tan.first, tan.second, tan.third)
+        assertTrue(skinFair > 0.95f && skinTan > 0.95f, "正常肤色权重应接近 1：$skinFair $skinTan")
+        assertTrue(FaceProtect.chromaWeight(eyeWhite.first, eyeWhite.second, eyeWhite.third) < 0.05f, "眼白应排除")
+        assertTrue(FaceProtect.chromaWeight(tooth.first, tooth.second, tooth.third) < 0.15f, "牙齿应排除")
+        assertTrue(FaceProtect.chromaWeight(beard.first, beard.second, beard.third) < 0.05f, "胡须应排除")
+    }
+
+    @Test
+    fun face_protect_zones_exclude_eyes_brows_and_lips() {
+        val pts = syntheticFace()
+        putRing(pts, LipGeo.OUTER, 0.44, 0.62, 0.63, 0.67, ys)
+        putRing(pts, LipGeo.INNER, 0.47, 0.59, 0.648, 0.652, ys)
+        // 补齐眼/眉几何用的轮廓点
+        for (i in intArrayOf(7, 163, 144, 145, 153, 154, 155)) putLip(pts, i, 0.40, 0.52, ys)
+        for (i in intArrayOf(249, 390, 373, 374, 380, 381, 382)) putLip(pts, i, 0.60, 0.52, ys)
+        for (i in intArrayOf(66, 107, 108)) putLip(pts, i, 0.40, 0.46, ys)
+        for (i in intArrayOf(296, 299, 298)) putLip(pts, i, 0.60, 0.46, ys)
+        val wPx = 658; val hPx = 980
+        val zones = FaceProtect.Zones.from(pts, wPx, hPx, geo(), RetouchParams.NONE)
+        assertNotNull(zones)
+        fun at(u: Double, yv: Double): Float =
+            zones.keep(u.toFloat(), (yv / ys).toFloat(),
+                (u * wPx).toFloat(), (yv * wPx).toFloat())
+        assertTrue(at(0.40, 0.52) < 0.05f, "左眼应排除")
+        assertTrue(at(0.60, 0.52) < 0.05f, "右眼应排除")
+        assertTrue(at(0.40, 0.46) < 0.05f, "左眉应排除")
+        assertTrue(at(0.60, 0.46) < 0.05f, "右眉应排除")
+        assertTrue(at(0.53, 0.65) < 0.05f, "嘴唇应排除")
+        assertTrue(at(0.50, 0.58) > 0.95f, "鼻梁皮肤不应被排除")
+    }
+}
+
+private fun putLip(pts: FloatArray, idx: Int, x: Double, y: Double, ys: Double) {
+    pts[idx * 3] = x.toFloat()
+    pts[idx * 3 + 1] = (y / ys).toFloat()
 }
 
 /** 把 20 个轮廓点均匀铺在矩形周长上（闭合环，供射线法测试）。 */
