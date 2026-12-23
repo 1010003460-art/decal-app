@@ -355,6 +355,10 @@ class RetouchTest {
             10f, 10f, 90f, 90f, 90f, 10f, 10f, 90f,
         )
         assertTrue(LipGeo.unreliable(bow), "自交唇环应判为不可靠")
+        val hull = LipGeo.convexHull(bow)
+        assertEquals(4, hull.size / 2, "凸包应还原为外接矩形")
+        assertFalse(LipGeo.unreliable(hull), "凸包不应自交")
+        assertTrue(LipGeo.inside(hull, 50f, 50f))
     }
 }
 

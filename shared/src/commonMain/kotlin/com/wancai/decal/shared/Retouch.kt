@@ -367,11 +367,11 @@ object LipGeo {
 
     /**
      * 极端正侧面时 FaceLandmarker 的 2D 唇环会压缩/翻转、出现边自交，
-     * 此时按多边形填色会戳出尖角；检测到自交即退回色度引导的软唇区。
+     * 此时按多边形填色会戳出尖角；检测到自交即退回关键点凸包软唇区。
      */
     fun unreliable(poly: FloatArray): Boolean {
         val n = poly.size / 2
-        if (n < 8) return true
+        if (n < 3) return true
         for (i in 0 until n) {
             val a1 = i * 2; val a2 = ((i + 1) % n) * 2
             for (j in i + 2 until n) {
@@ -396,6 +396,43 @@ object LipGeo {
         val d4 = s(cx, cy, dx, dy, bx, by)
         return ((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f)) &&
             ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f))
+    }
+
+    /**
+     * 2D 凸包（Andrew monotone chain），供极端正侧面唇环自交时取关键点包络，
+     * 避免自交多边形填色戳出尖角，也不会像椭圆那样扩到脸颊/鼻翼。
+     */
+    fun convexHull(poly: FloatArray): FloatArray {
+        val pts = mutableListOf<Pair<Float, Float>>()
+        var i = 0
+        while (i < poly.size) {
+            pts.add(poly[i] to poly[i + 1])
+            i += 2
+        }
+        if (pts.size < 3) return poly.copyOf()
+        pts.sortWith(compareBy<Pair<Float, Float>> { it.first }.thenBy { it.second })
+        fun turn(o: Pair<Float, Float>, a: Pair<Float, Float>, b: Pair<Float, Float>) =
+            (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first)
+        fun chain(src: List<Pair<Float, Float>>): MutableList<Pair<Float, Float>> {
+            val out = mutableListOf<Pair<Float, Float>>()
+            for (p in src) {
+                while (out.size >= 2 && turn(out[out.size - 2], out[out.size - 1], p) <= 0f) {
+                    out.removeAt(out.size - 1)
+                }
+                out.add(p)
+            }
+            return out
+        }
+        val lower = chain(pts)
+        val upper = chain(pts.asReversed())
+        val hull = lower.dropLast(1) + upper.dropLast(1)
+        if (hull.size < 3) return poly.copyOf()
+        val out = FloatArray(hull.size * 2)
+        for (k in hull.indices) {
+            out[k * 2] = hull[k].first
+            out[k * 2 + 1] = hull[k].second
+        }
+        return out
     }
 
     /** 射线法判断点是否在闭合多边形内。 */
