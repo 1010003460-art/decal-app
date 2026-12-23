@@ -1,0 +1,236 @@
+package com.wancai.decal.shared
+
+import kotlin.math.abs
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** 美颜参数 / 五官几何 / 液化位移场测试。 */
+class RetouchTest {
+
+    private val w = 658.0
+    private val h = 980.0
+    private val ys = h / w
+
+    /** 构造一张 478 点合成人脸：坐标按 FaceGeo 单位（横轴 u；纵向 yv = 像素Y / 图宽）给。 */
+    private fun syntheticFace(): FloatArray {
+        val a = FloatArray(478 * 3)
+        fun put(i: Int, xv: Double, yv: Double) {
+            a[i * 3] = xv.toFloat()
+            a[i * 3 + 1] = (yv / ys).toFloat()
+        }
+        put(234, 0.30, 0.55); put(454, 0.70, 0.55)      // 颧区
+        put(172, 0.33, 0.68); put(397, 0.67, 0.68)      // 下颌角
+        put(10, 0.50, 0.40); put(152, 0.50, 0.75)       // 额顶 / 下巴
+        put(33, 0.37, 0.52); put(133, 0.43, 0.52)       // 左眼
+        put(263, 0.57, 0.52); put(362, 0.63, 0.52)      // 右眼
+        put(98, 0.46, 0.58); put(327, 0.54, 0.58)       // 鼻翼
+        put(61, 0.42, 0.65); put(291, 0.58, 0.65)       // 嘴角
+        put(13, 0.50, 0.64); put(14, 0.50, 0.66)        // 上下唇
+        put(70, 0.40, 0.46); put(63, 0.41, 0.455); put(105, 0.39, 0.465)   // 左眉
+        put(300, 0.60, 0.46); put(293, 0.59, 0.455); put(334, 0.61, 0.465) // 右眉
+        return a
+    }
+
+    /** FaceGeo 纵向坐标 → sampleOffset 的 v（按图高归一化）。 */
+    private fun vOf(yv: Double) = (yv / ys).toFloat()
+
+    private fun geo(): FaceGeo {
+        val g = RetouchGeo.from(syntheticFace(), w, h)
+        assertNotNull(g)
+        return g
+    }
+
+    private fun offset(g: FaceGeo, p: RetouchParams, u: Double, yv: Double): FloatArray {
+        val out = FloatArray(2)
+        RetouchGeo.sampleOffset(g, p, u, vOf(yv).toDouble(), out)
+        return out
+    }
+
+    // ------------------------------------------------------------ 参数
+
+    @Test
+    fun params_identity_and_presets() {
+        assertTrue(RetouchParams().isIdentity)
+        assertFalse(RetouchParams.NONE.hasTone)
+        assertFalse(RetouchParams.NONE.hasShape)
+
+        assertFalse(RetouchParams.ORIGINAL.isIdentity)
+        assertTrue(RetouchParams.ORIGINAL.hasTone)
+        assertFalse(RetouchParams.ORIGINAL.hasShape)
+
+        assertTrue(RetouchParams.NATURAL.hasTone && RetouchParams.NATURAL.hasShape)
+        assertTrue(RetouchParams.FINE.hasTone && RetouchParams.FINE.hasShape)
+        for (p in listOf(RetouchParams.ORIGINAL, RetouchParams.NATURAL, RetouchParams.FINE)) {
+            assertEquals(p, p.clamped(), "预设应都在 0..1 内")
+            // 预设保持克制：不超过 0.6
+            for (k in listOf("smooth", "whiten", "even", "faceSlim", "eyeSize", "noseSlim", "lipFull", "browLift")) {
+                assertTrue(p.value(k) in 0f..0.6f, "$k=${p.value(k)}")
+            }
+        }
+    }
+
+    @Test
+    fun params_with_clamps_and_ignores_unknown() {
+        val p = RetouchParams()
+        assertEquals(1f, p.with("smooth", 3f).smooth)
+        assertEquals(0f, p.with("whiten", -1f).whiten)
+        assertEquals(p, p.with("nope", 0.5f))
+        val q = p.with("eyeSize", 0.4f).with("faceSlim", 0.2f)
+        assertEquals(0.4f, q.eyeSize)
+        assertEquals(0.2f, q.faceSlim)
+        assertEquals(0f, q.value("nope"))
+        assertEquals(q, RetouchParams(eyeSize = 0.4f, faceSlim = 0.2f))
+    }
+
+    // ------------------------------------------------------------ 几何
+
+    @Test
+    fun geo_extracts_landmarks_and_rejects_bad_input() {
+        val g = geo()
+        assertTrue(abs(g.ys * w - h) < 1e-6, "ys 应为图高/图宽")
+        assertEquals(0.40, g.faceW, 1e-4)
+        assertEquals(0.35, g.faceH, 1e-4)
+        assertEquals(0.40, g.eyeLX, 1e-4)
+        assertEquals(0.60, g.eyeRX, 1e-4)
+        assertEquals(0.50, g.chinX, 1e-4)
+
+        assertNull(RetouchGeo.from(FloatArray(100), w, h))
+        assertNull(RetouchGeo.from(FloatArray(478 * 3), w, h))
+        assertNull(RetouchGeo.from(syntheticFace(), 0.0, h))
+        assertNull(RetouchGeo.from(syntheticFace(), w, 0.0))
+    }
+
+    @Test
+    fun face_box_pads_and_clamps() {
+        val b = RetouchGeo.faceBox(syntheticFace(), pad = 0.25f)
+        assertNotNull(b)
+        assertTrue(b[0] < 0.30 && b[2] > 0.70)
+        assertTrue(b[1] in 0f..1f && b[3] in 0f..1f)
+        assertNull(RetouchGeo.faceBox(FloatArray(478 * 3), 0.25f))
+        assertNull(RetouchGeo.faceBox(FloatArray(10), 0.25f))
+    }
+
+    // ------------------------------------------------------------ 位移场
+
+    @Test
+    fun zero_params_give_zero_offset() {
+        val g = geo()
+        for ((u, yv) in listOf(0.30 to 0.55, 0.40 to 0.52, 0.50 to 0.65, 0.10 to 0.10)) {
+            val o = offset(g, RetouchParams.NONE, u, yv)
+            assertTrue(abs(o[0]) == 0f && abs(o[1]) == 0f)
+        }
+    }
+
+    @Test
+    fun face_slim_pulls_cheeks_inward_symmetrically() {
+        val g = geo()
+        val p = RetouchParams(faceSlim = 0.5f)
+        // 反向采样：左颊（正向位移 +x 向内）→ offset x 为负；右颊相反
+        val l = offset(g, p, 0.30, 0.55)
+        val r = offset(g, p, 0.70, 0.55)
+        assertTrue(l[0] < -1e-4f, "左颊 offset=${l[0]}")
+        assertTrue(r[0] > 1e-4f, "右颊 offset=${r[0]}")
+        assertEquals(-l[0], r[0], 1e-5f, "左右应对称")
+        // 下巴轻微上提：正向 dy<0 → offset y > 0
+        val chin = offset(g, p, 0.50, 0.75)
+        assertTrue(chin[1] > 1e-4f, "下巴 offsetY=${chin[1]}")
+        // 远处不受影响
+        val far = offset(g, p, 0.05, 0.10)
+        assertTrue(abs(far[0]) < 1e-12f && abs(far[1]) < 1e-12f)
+        // 强度单调：参数越大位移越大
+        val strong = offset(g, RetouchParams(faceSlim = 1f), 0.30, 0.55)
+        assertTrue(abs(strong[0]) > abs(l[0]) * 1.8f)
+    }
+
+    @Test
+    fun eye_size_expands_radially_and_stays_finite_at_center() {
+        val g = geo()
+        val p = RetouchParams(eyeSize = 0.5f)
+        // 眼心右侧：正向 dx>0（远离眼心）→ 反向 offset x < 0；左侧相反
+        val rr = offset(g, p, 0.42, 0.52)
+        val ll = offset(g, p, 0.38, 0.52)
+        assertTrue(rr[0] < -1e-4f, "右半边 offset=${rr[0]}")
+        assertTrue(ll[0] > 1e-4f, "左半边 offset=${ll[0]}")
+        assertEquals(-rr[0], ll[0], 1e-5f)
+        // 眼心处不除零、不出 NaN
+        val c = offset(g, p, 0.40, 0.52)
+        assertTrue(c[0].isFinite() && c[1].isFinite())
+        assertTrue(abs(c[0]) < 1e-4f && abs(c[1]) < 1e-4f)
+        // 右眼同样生效
+        val er = offset(g, p, 0.62, 0.52)
+        assertTrue(er[0] < -1e-4f)
+    }
+
+    @Test
+    fun nose_slim_lip_full_and_brow_lift_directions() {
+        val g = geo()
+        // 瘦鼻：左鼻翼反向 offset x<0，右鼻翼 >0，对称
+        val nose = RetouchParams(noseSlim = 0.6f)
+        val nl = offset(g, nose, 0.46, 0.58)
+        val nr = offset(g, nose, 0.54, 0.58)
+        assertTrue(nl[0] < -1e-4f)
+        assertTrue(nr[0] > 1e-4f)
+        assertEquals(-nl[0], nr[0], 1e-5f)
+
+        // 丰唇：嘴角向外（左嘴角正向 -x → 反向 offset x>0），上唇向上/下唇向下
+        val lip = RetouchParams(lipFull = 0.6f)
+        val ml = offset(g, lip, 0.42, 0.65)
+        val mr = offset(g, lip, 0.58, 0.65)
+        assertTrue(ml[0] > 1e-4f, "左嘴角 offset=${ml[0]}")
+        assertTrue(mr[0] < -1e-4f, "右嘴角 offset=${mr[0]}")
+        val top = offset(g, lip, 0.50, 0.64)
+        val bot = offset(g, lip, 0.50, 0.66)
+        assertTrue(top[1] > 1e-4f, "上唇 offsetY=${top[1]}")
+        assertTrue(bot[1] < -1e-4f, "下唇 offsetY=${bot[1]}")
+
+        // 提眉：正向向上（dy<0）→ 反向 offset y>0
+        val brow = RetouchParams(browLift = 0.6f)
+        val bl = offset(g, brow, 0.40, 0.46)
+        val br = offset(g, brow, 0.60, 0.46)
+        assertTrue(bl[1] > 1e-4f, "左眉 offsetY=${bl[1]}")
+        assertTrue(br[1] > 1e-4f, "右眉 offsetY=${br[1]}")
+    }
+
+    @Test
+    fun displacement_field_grid_matches_sample_offset() {
+        val g = geo()
+        val p = RetouchParams.FINE
+        val cols = 8
+        val rows = 6
+        val f = RetouchGeo.displacementField(g, p, cols, rows)
+        assertEquals(cols * rows * 4, f.size)
+        val tmp = FloatArray(2)
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val u = (c + 0.5) / cols
+                val v = (r + 0.5) / rows
+                RetouchGeo.sampleOffset(g, p, u, v, tmp)
+                val o = (r * cols + c) * 4
+                assertEquals(tmp[0], f[o], 1e-6f)
+                assertEquals(tmp[1], f[o + 1], 1e-6f)
+                assertEquals(0f, f[o + 2])
+                assertEquals(1f, f[o + 3])
+            }
+        }
+        val zero = RetouchGeo.displacementField(g, RetouchParams.NONE, 4, 3)
+        assertTrue(zero.all { it == 0f || it == 1f })
+    }
+
+    @Test
+    fun doc_snapshot_restores_retouch_and_reset_clears_it() {
+        val doc = DecalDoc()
+        assertTrue(doc.retouch.isIdentity)
+        val snap = doc.snapshot()
+        doc.retouch = RetouchParams.FINE
+        assertFalse(doc.snapshot().retouch.isIdentity)
+        doc.restore(snap)
+        assertTrue(doc.retouch.isIdentity, "撤销应还原美颜参数")
+        doc.retouch = RetouchParams(whiten = 0.3f, eyeSize = 0.2f)
+        doc.resetAll()
+        assertTrue(doc.retouch.isIdentity, "重置全部应清空美颜")
+    }
+}

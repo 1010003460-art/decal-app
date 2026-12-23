@@ -18,10 +18,11 @@ androidApp/build/
 shared/build/
 
 # Android 模型不入库（`bash test/fetch_android_model.sh` 或 CI 现下，带 sha256 校验）：
-# 深度 27.7MB + DeepLab-V3 前景分割 2.78MB
+# 深度 27.7MB + DeepLab-V3 前景分割 2.78MB + 美颜皮肤分割 16.4MB
 androidApp/src/main/assets/depth_anything_v2_small_wi8_afp32.tflite
 androidApp/src/main/assets/deeplab_v3.tflite
 androidApp/src/main/assets/face_landmarker.task
+androidApp/src/main/assets/selfie_multiclass_256x256.tflite
 androidApp/src/main/assets/*.part
 
 # Android 模拟器探针素材与截图（本地验证用）
