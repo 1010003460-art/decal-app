@@ -96,6 +96,7 @@ test/line_gate/
 # .wbapp_*.genie        WorkBuddy 应用卡元数据（appId / 本地目录，仅用于本地预览）
 # .workbuddytmpbatch.jsonl  浏览器自动化临时事件脚本（验证 ui-redesign.html 原型时产生）
 # test/_rt*  本地预设色全量实测产物（各肤色/唇色预设样张、联系表、量化脚本），与 App 运行代码无关
+# test/_rt_angle* / test/_angle_* / searched-images/  侧脸与斜角实测样张、网格、检索素材，仅本地验证
 output/
 软著/
 dsh-multi-select/
@@ -108,3 +109,12 @@ test/_rt/
 test/_rt_v1/
 test/_rt_analyze.py
 test/_rt_*.png
+test/_rt_angle/
+test/_rt_angle_v1/
+test/_rt_angle_v2/
+test/_rt_angle_analyze.py
+test/_angle_*.png
+test/_front_v3.png
+test/_scan_faces.png
+test/_web_faces.png
+searched-images/

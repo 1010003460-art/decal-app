@@ -257,8 +257,10 @@ object RetouchEngine {
                         // 整体色度先按预设收敛（色卡颜色准确），再把被抹掉的局部血色与明暗起伏加回来
                         val yRoom = if (tonePreset.yShift >= 0f) 1f - Y / 255f else Y / 255f
                         val baseY = Y + tonePreset.yShift * k * yRoom.coerceIn(0f, 1f)
-                        val baseCb = Cb + (tonePreset.cb - Cb) * k
-                        val baseCr = Cr + (tonePreset.cr - Cr) * k
+                        val effCb = (refCb + tonePreset.dCb + tonePreset.cb) * 0.5f
+                        val effCr = (refCr + tonePreset.dCr + tonePreset.cr) * 0.5f
+                        val baseCb = Cb + (effCb - Cb) * k
+                        val baseCr = Cr + (effCr - Cr) * k
                         Y = baseY + (Y - refY) * k * 0.45f
                         Cb = baseCb + (Cb - refCb) * k * 0.55f
                         Cr = baseCr + (Cr - refCr) * k * 0.55f
