@@ -302,15 +302,19 @@ data class SkinTonePreset(
 )
 
 object SkinTones {
-    /** 0 = 原肤（不换色）；1..6 为可选肤色。swatch 为面板色卡 ARGB。 */
+    /**
+     * 0 = 原肤（不换色）；1..6 为可选肤色。
+     * cb/cr 由对应 swatch 色卡换算成 YCbCr 色度（深肤色略向原肤收敛以保留血色），
+     * yShift 只取色卡亮度差的温和比例，避免白皙过曝、古铜发黑。
+     */
     val ALL = listOf(
         SkinTonePreset(0, "原肤", 0f, 0f, 0f, 0xFFE3C4AE.toInt()),
-        SkinTonePreset(1, "白皙", 114f, 147f, 10f, 0xFFF3D9CB.toInt()),
-        SkinTonePreset(2, "粉嫩", 113f, 156f, 4f, 0xFFF0C9C6.toInt()),
-        SkinTonePreset(3, "暖黄", 102f, 145f, 2f, 0xFFE6C39A.toInt()),
-        SkinTonePreset(4, "蜜桃", 108f, 154f, 6f, 0xFFF0C4A8.toInt()),
-        SkinTonePreset(5, "小麦", 102f, 152f, -16f, 0xFFC68F69.toInt()),
-        SkinTonePreset(6, "古铜", 96f, 150f, -32f, 0xFF9E6645.toInt()),
+        SkinTonePreset(1, "白皙", 117f, 142f, 10f, 0xFFF3D9CB.toInt()),
+        SkinTonePreset(2, "粉嫩", 120f, 148f, 4f, 0xFFF0C9C6.toInt()),
+        SkinTonePreset(3, "暖黄", 102f, 149f, 2f, 0xFFE6C39A.toInt()),
+        SkinTonePreset(4, "蜜桃", 107f, 152f, 6f, 0xFFF0C4A8.toInt()),
+        SkinTonePreset(5, "小麦", 100f, 156f, -16f, 0xFFC68F69.toInt()),
+        SkinTonePreset(6, "古铜", 101f, 156f, -32f, 0xFF9E6645.toInt()),
     )
 
     fun of(id: Int): SkinTonePreset? = ALL.firstOrNull { it.id == id && it.id != 0 }
