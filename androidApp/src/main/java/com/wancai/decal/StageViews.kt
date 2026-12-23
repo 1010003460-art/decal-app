@@ -85,7 +85,7 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
     }
     private val path = Path()
 
-    private var mode = 0            // 0 无 / 1 移动本体 / 2 角点 / 3 旋转
+    private var mode = 0            // 0 无 / 1 移动本体 / 2 角点 / 3 旋转 / 4 画布捏合 / 5 元素捏合 / 6 单指平移画布
     private var corner = -1
     private var downX = 0f; private var downY = 0f
     private var moved = false
@@ -96,6 +96,14 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
     private var sign0 = 1
     private var downWasSelected = false
     private var downElementId: String? = null
+    // 多指手势
+    private var pinchDist0 = 1f
+    private var pinchMidX = 0f; private var pinchMidY = 0f
+    private var zoom0 = 1.0
+    private var hu0 = 0.30
+    private var scaleCenter = Pt(0.0, 0.0)
+    private var pinchCommit = false
+    private var lastPanX = 0f; private var lastPanY = 0f
 
     init {
         isClickable = true
@@ -118,6 +126,7 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
         return ctrl.quadToStage(l.quad)
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -144,13 +153,72 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
                     else if (!ctrl.doc.selected) ctrl.setSelected(true)
                     startMove(event)
                 } else {
-                    ctrl.setSelected(false)
-                    ctrl.onStageEmptyTap?.invoke()
+                    downWasSelected = false
+                    downElementId = null
+                    startCanvasPan(event)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (ctrl.comparing || event.pointerCount < 2) return true
+                if (mode != 0) { ctrl.endGesture(); mode = 0 }
+                val l = ctrl.activeElement()
+                val qs = activeHandleQuad()
+                val p0 = Pt(event.getX(0).toDouble(), event.getY(0).toDouble())
+                val p1 = Pt(event.getX(1).toDouble(), event.getY(1).toDouble())
+                val onElement = l != null && qs != null && DocGeo.inQuad(p0, qs) && DocGeo.inQuad(p1, qs)
+                pinchDist0 = twoFingerDist(event).coerceAtLeast(1f)
+                val mid = twoFingerMid(event)
+                pinchMidX = mid.x.toFloat(); pinchMidY = mid.y.toFloat()
+                zoom0 = ctrl.zoom
+                pinchCommit = false
+                if (onElement) {
+                    mode = 5
+                    q0 = l.quad.map { Pt(it.x, it.y) }
+                    hu0 = l.hu
+                    scaleCenter = DocGeo.centroid(q0)
+                    ctrl.beginGesture()
+                } else {
+                    mode = 4
                 }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (mode == 0) return true
+                if (mode == 4 || mode == 5) {
+                    if (event.pointerCount < 2) return true
+                    val dist = twoFingerDist(event).coerceAtLeast(1f)
+                    val mid = twoFingerMid(event)
+                    if (mode == 4) {
+                        ctrl.setZoom(zoom0 * (dist / pinchDist0))
+                        ctrl.panBy(mid.x - pinchMidX, mid.y - pinchMidY)
+                        pinchMidX = mid.x.toFloat(); pinchMidY = mid.y.toFloat()
+                    } else {
+                        val l = ctrl.activeElement() ?: return true
+                        val scale = (dist / pinchDist0).toDouble().coerceIn(0.06 / hu0, 1.50 / hu0)
+                        if (!pinchCommit && kotlin.math.abs(scale - 1.0) > 0.02) {
+                            pinchCommit = true
+                            ctrl.commitGesture("缩放「${l.name}」")
+                        }
+                        val nq = q0.map { p ->
+                            Pt(scaleCenter.x + (p.x - scaleCenter.x) * scale, scaleCenter.y + (p.y - scaleCenter.y) * scale)
+                        }
+                        val nhu = (hu0 * scale).coerceIn(0.06, 1.50)
+                        ctrl.liveEditActive { x -> x.copy(hu = nhu, quad = nq) }
+                    }
+                    invalidate()
+                    return true
+                }
+                if (mode == 6) {
+                    val dx = event.x - downX; val dy = event.y - downY
+                    if (!moved && hypot(dx, dy) > 4f * density) moved = true
+                    if (moved) {
+                        ctrl.panBy((event.x - lastPanX).toDouble(), (event.y - lastPanY).toDouble())
+                        lastPanX = event.x; lastPanY = event.y
+                    }
+                    invalidate()
+                    return true
+                }
                 val dx = event.x - downX; val dy = event.y - downY
                 if (!moved && hypot(dx, dy) > 3f * density) {
                     moved = true
@@ -204,20 +272,33 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
                 invalidate()
                 return true
             }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (mode == 4 || mode == 5) {
+                    finishPinch(mode)
+                    mode = 0
+                    invalidate()
+                }
+                return true
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val m = mode; mode = 0; corner = -1
-                if (m != 0) {
-                    val nm = ctrl.activeElement()?.name ?: "元素"
-                    if (moved) {
-                        ctrl.endGesture()
-                        when (m) {
-                            2 -> ctrl.toast?.invoke("已拖出透视 · 可继续微调角点")
-                            3 -> ctrl.toast?.invoke("旋转已更新 · ${ctrl.activeElement()?.rot?.roundToInt() ?: 0}°")
-                            else -> ctrl.toast?.invoke("「$nm」位置已更新")
+                when (m) {
+                    4 -> Unit
+                    5 -> finishPinch(m)
+                    6 -> if (!moved) { ctrl.setSelected(false); ctrl.onStageEmptyTap?.invoke() }
+                    else -> {
+                        val nm = ctrl.activeElement()?.name ?: "元素"
+                        if (moved) {
+                            ctrl.endGesture()
+                            when (m) {
+                                2 -> ctrl.toast?.invoke("已拖出透视 · 可继续微调角点")
+                                3 -> ctrl.toast?.invoke("旋转已更新 · ${ctrl.activeElement()?.rot?.roundToInt() ?: 0}°")
+                                else -> ctrl.toast?.invoke("「$nm」位置已更新")
+                            }
+                        } else {
+                            ctrl.endGesture()
+                            if (m == 1 && !downWasSelected && downElementId != null) ctrl.toast?.invoke("已选中「$nm」· 可拖四角变形，顶部圆点旋转")
                         }
-                    } else {
-                        ctrl.endGesture()
-                        if (m == 1 && !downWasSelected && downElementId != null) ctrl.toast?.invoke("已选中「$nm」· 可拖四角变形，顶部圆点旋转")
                     }
                 }
                 invalidate()
@@ -225,6 +306,26 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun twoFingerDist(e: MotionEvent): Float =
+        hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1))
+
+    private fun twoFingerMid(e: MotionEvent): Pt =
+        Pt(((e.getX(0) + e.getX(1)) / 2.0), ((e.getY(0) + e.getY(1)) / 2.0))
+
+    private fun finishPinch(m: Int) {
+        if (m != 5) return
+        ctrl.endGesture()
+        if (pinchCommit) {
+            val pct = ((ctrl.activeElement()?.hu ?: 0.30) / 0.30 * 100).roundToInt()
+            ctrl.toast?.invoke("元素大小 $pct%")
+        }
+    }
+
+    private fun startCanvasPan(e: MotionEvent) {
+        mode = 6
+        lastPanX = e.x; lastPanY = e.y
     }
 
     private fun roundToIntSafe(v: Double): Int = v.roundToInt()
