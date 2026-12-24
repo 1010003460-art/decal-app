@@ -635,8 +635,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     // ---- 人体含人脸/头部的曲面贴合：识别结果按图层 id 缓存，交给 DocRenderer 网格分片绘制 ----
     private data class HumanFit(
-        val quad: List<Pt>,
-        val lut: SurfaceLut,
+        val fit: DecalModel.SurfaceFit,
         val kind: String, // "face" / "clothes"
     )
     @Volatile private var autoFitBusy = false
@@ -645,9 +644,109 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private val surfaceLuts = HashMap<String, SurfaceLut>()
     /** 等比适配后 LUT 上的取样子矩形 [u0,v0,u1,v1]（按图层 id）。 */
     private val surfaceRects = HashMap<String, FloatArray>()
+    /** 高分辨率轮廓蒙版（alpha，目标空间）；只有衣物贴合层有。 */
+    private val surfaceOccs = HashMap<String, Bitmap>()
+    /** 目标空间明暗蒙版（暗、亮两张 alpha 图）。 */
+    private val surfaceShades = HashMap<String, Pair<Bitmap, Bitmap>>()
 
     override fun surfaceLut(layer: Layer): SurfaceLut? = surfaceLuts[layer.id]
     override fun surfaceRect(layer: Layer): FloatArray? = surfaceRects[layer.id]
+    override fun surfaceOcc(layer: Layer): Bitmap? = surfaceOccs[layer.id]
+    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = surfaceShades[layer.id]
+
+    // ---- A. 底图明暗 → 贴花光照融合 ----
+    private class ShadeSource(
+        val lum: FloatArray, val gw: Int, val gh: Int,
+        val integral: DoubleArray, val anchor: Float,
+    )
+
+    private fun buildShadeSource(base: Bitmap): ShadeSource? {
+        if (base.isRecycled || base.width <= 0) return null
+        val gw = 192
+        val gh = (gw.toDouble() * base.height / base.width).toInt().coerceIn(8, 512)
+        val small = try { Bitmap.createScaledBitmap(base, gw, gh, true) } catch (e: Exception) { null } ?: return null
+        val px = IntArray(gw * gh)
+        small.getPixels(px, 0, gw, 0, 0, gw, gh)
+        if (small !== base) small.recycle()
+        val lum = FloatArray(gw * gh)
+        for (i in px.indices) {
+            val c = px[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            lum[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+        }
+        val w1 = gw + 1
+        val integ = DoubleArray(w1 * (gh + 1))
+        for (y in 0 until gh) {
+            var row = 0.0
+            for (x in 0 until gw) {
+                row += lum[y * gw + x]
+                integ[(y + 1) * w1 + (x + 1)] = integ[y * w1 + (x + 1)] + row
+            }
+        }
+        val sorted = lum.copyOf().also { it.sort() }
+        val anchor = sorted[(sorted.size * 0.9).toInt().coerceIn(0, sorted.size - 1)].coerceAtLeast(0.05f)
+        return ShadeSource(lum, gw, gh, integ, anchor)
+    }
+
+    private fun sampleLum(src: ShadeSource, sx: Float, sy: Float): Float {
+        val fx = sx.coerceIn(0f, src.gw - 1.001f)
+        val fy = sy.coerceIn(0f, src.gh - 1.001f)
+        val x0 = fx.toInt(); val y0 = fy.toInt()
+        val tx = fx - x0; val ty = fy - y0
+        val x1 = (x0 + 1).coerceAtMost(src.gw - 1); val y1 = (y0 + 1).coerceAtMost(src.gh - 1)
+        val a = src.lum[y0 * src.gw + x0] * (1 - tx) + src.lum[y0 * src.gw + x1] * tx
+        val b = src.lum[y1 * src.gw + x0] * (1 - tx) + src.lum[y1 * src.gw + x1] * tx
+        return a * (1 - ty) + b * ty
+    }
+
+    private fun boxMean(src: ShadeSource, sx: Float, sy: Float, r: Int): Float {
+        val x0 = (sx - r).toInt().coerceIn(0, src.gw - 1)
+        val x1 = (sx + r).toInt().coerceIn(x0, src.gw - 1)
+        val y0 = (sy - r).toInt().coerceIn(0, src.gh - 1)
+        val y1 = (sy + r).toInt().coerceIn(y0, src.gh - 1)
+        val w = src.gw + 1
+        val sum = src.integral[(y1 + 1) * w + (x1 + 1)] - src.integral[y0 * w + (x1 + 1)] -
+            src.integral[(y1 + 1) * w + x0] + src.integral[y0 * w + x0]
+        return (sum / ((x1 - x0 + 1) * (y1 - y0 + 1))).toFloat()
+    }
+
+    /**
+     * 给贴合层生成目标空间明暗蒙版：
+     *  - 低频项：底图局部均值 / 全图 90 分位（沿用旧 shader 的 0.6 次幂、0.45..1.2 夹取）→ 大区域受光差异
+     *  - 高频项：像素亮度 / 局部均值 → 褶皱、凹凸、缝隙的明暗
+     * 两张蒙版按「全强度」存 alpha，绘制时再乘图层的「表面融合」强度。
+     */
+    private fun buildShadeMaps(src: ShadeSource, base: Bitmap, photoQuad: List<Pt>, rect: FloatArray): Pair<Bitmap, Bitmap>? {
+        val hbox = Homography.solve(photoQuad) ?: return null
+        val gs = 40
+        val dark = IntArray(gs * gs)
+        val light = IntArray(gs * gs)
+        val r = (src.gw / 24).coerceAtLeast(3)  // 局部均值窗口（约 8% 图宽）
+        for (j in 0 until gs) {
+            val t = rect[1] + (j + 0.5f) / gs * (rect[3] - rect[1])
+            for (i in 0 until gs) {
+                val u = rect[0] + (i + 0.5f) / gs * (rect[2] - rect[0])
+                val p = hbox.map(u.toDouble(), t.toDouble()) ?: continue
+                val sx = p.x.toFloat() * src.gw / base.width - 0.5f
+                val sy = p.y.toFloat() * src.gh / base.height - 0.5f
+                val lum = sampleLum(src, sx, sy)
+                val mean = boxMean(src, sx, sy, r).coerceAtLeast(0.03f)
+                val hf = (lum / mean).coerceIn(0.60f, 1.40f)
+                val low = Math.pow((mean / src.anchor).toDouble().coerceIn(0.15, 1.6), 0.6).toFloat().coerceIn(0.42f, 1.2f)
+                val factor = (low * hf).coerceIn(0.45f, 1.35f)
+                if (factor < 1f) {
+                    dark[j * gs + i] = Color.argb(((1f - factor) * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
+                } else {
+                    light[j * gs + i] = Color.argb(((factor - 1f) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                }
+            }
+        }
+        val d = Bitmap.createBitmap(gs, gs, Bitmap.Config.ARGB_8888).apply { setPixels(dark, 0, gs, 0, 0, gs, gs) }
+        val lt = Bitmap.createBitmap(gs, gs, Bitmap.Config.ARGB_8888).apply { setPixels(light, 0, gs, 0, 0, gs, gs) }
+        return d to lt
+    }
 
     private fun visibleImageLayers(): List<Layer> =
         doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
@@ -676,14 +775,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             val human = if (cached) humanCache!!.second else {
                 val found = ArrayList<HumanFit>()
                 try {
-                    model.detectFaceFit(baseBmp)?.let { (quad, lut) ->
-                        if (lut != null) found.add(HumanFit(quad, lut, "face"))
-                    }
+                    model.detectFaceFit(baseBmp)?.let { f -> found.add(HumanFit(f, "face")) }
                 } catch (e: Exception) { android.util.Log.w("Decal", "facefit failed", e) }
                 try {
-                    model.detectClothesFit(baseBmp)?.let { (quad, lut) ->
-                        if (lut != null) found.add(HumanFit(quad, lut, "clothes"))
-                    }
+                    model.detectClothesFit(baseBmp)?.let { f -> found.add(HumanFit(f, "clothes")) }
                 } catch (e: Exception) { android.util.Log.w("Decal", "clothesfit failed", e) }
                 humanCache = baseBmp to found
                 found
@@ -714,11 +809,15 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                 val before = doc.snapshot()
                 var ok = 0
                 val kinds = ArrayList<String>()
-                data class FitSlot(val layer: Layer, val quad: List<Pt>, val lut: SurfaceLut?, val rect: FloatArray?)
+                data class FitSlot(
+                    val layer: Layer, val quad: List<Pt>, val lut: SurfaceLut?, val rect: FloatArray?,
+                    val occ: Bitmap?, val shade: Pair<Bitmap, Bitmap>?,
+                )
+                val shadeSrc = if (human.isNotEmpty()) buildShadeSource(baseBmp) else null
                 val slots: List<FitSlot> = if (human.isNotEmpty()) {
                     targetLayers.take(2).mapIndexedNotNull { idx, t ->
                         val h = human.getOrNull(idx) ?: return@mapIndexedNotNull null
-                        val box = docQuad(h.quad) ?: return@mapIndexedNotNull null
+                        val box = docQuad(h.fit.quad) ?: return@mapIndexedNotNull null
                         // 等比内接：贴图按自身宽高比放进贴合框，居中并留 8% 边，避免宽贴图被拉成竖条
                         fun d(a: Pt, b: Pt) = hypot(b.x - a.x, b.y - a.y)
                         val wd = (d(box[0], box[1]) + d(box[3], box[2])) / 2.0
@@ -735,12 +834,26 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                             Pt(u0, v0), Pt(u0 + wf, v0), Pt(u0 + wf, v0 + hf), Pt(u0, v0 + hf),
                         ).mapNotNull { hbox.map(it.x, it.y) }
                         if (sub.size != 4) return@mapIndexedNotNull null
+                        val rect = floatArrayOf(u0.toFloat(), v0.toFloat(), (u0 + wf).toFloat(), (v0 + hf).toFloat())
+                        val shade = shadeSrc?.let { s ->
+                            try { buildShadeMaps(s, baseBmp, h.fit.quad, rect) } catch (e: Exception) {
+                                android.util.Log.w("Decal", "shade maps failed", e); null
+                            }
+                        }
+                        // 高分辨率轮廓蒙版原本铺满整框：按等比内接子矩形裁出对应一块再挂到图层上
+                        val occSub = h.fit.occ?.let { full ->
+                            val ox0 = (rect[0] * full.width).roundToInt().coerceIn(0, full.width - 1)
+                            val oy0 = (rect[1] * full.height).roundToInt().coerceIn(0, full.height - 1)
+                            val ox1 = (rect[2] * full.width).roundToInt().coerceIn(ox0 + 1, full.width)
+                            val oy1 = (rect[3] * full.height).roundToInt().coerceIn(oy0 + 1, full.height)
+                            try { Bitmap.createBitmap(full, ox0, oy0, ox1 - ox0, oy1 - oy0) } catch (e: Exception) { full }
+                        }
                         kinds.add(h.kind)
-                        FitSlot(t, sub, h.lut, floatArrayOf(u0.toFloat(), v0.toFloat(), (u0 + wf).toFloat(), (v0 + hf).toFloat()))
+                        FitSlot(t, sub, h.fit.lut, rect, occSub, shade)
                     }
                 } else {
                     val q = building?.let { docQuad(it.quad) } ?: emptyList()
-                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null) }
+                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null, null, null) }
                     else emptyList()
                 }
                 for (slot in slots) {
@@ -754,8 +867,11 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         if (lut != null) {
                             surfaceLuts[t.id] = lut
                             if (slot.rect != null) surfaceRects[t.id] = slot.rect else surfaceRects.remove(t.id)
+                            if (slot.occ != null) surfaceOccs[t.id] = slot.occ else surfaceOccs.remove(t.id)
+                            if (slot.shade != null) surfaceShades[t.id] = slot.shade else surfaceShades.remove(t.id)
                         } else {
                             surfaceLuts.remove(t.id); surfaceRects.remove(t.id)
+                            surfaceOccs.remove(t.id); surfaceShades.remove(t.id)
                         }
                         ok++
                     }
@@ -1062,6 +1178,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         }
         surfaceLuts.keys.removeAll { doc.byId(it) == null }
         surfaceRects.keys.removeAll { doc.byId(it) == null }
+        surfaceOccs.keys.removeAll { doc.byId(it) == null }
+        surfaceShades.keys.removeAll { doc.byId(it) == null }
         val layer = beautyLayer()
         if (layer != null) ensureLayerBeauty(layer)
         if (!doc.retouch.isIdentity) scheduleRetouch()
@@ -1560,6 +1678,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
                     override fun surfaceLut(layer: Layer): SurfaceLut? = this@EditorController.surfaceLut(layer)
                     override fun surfaceRect(layer: Layer): FloatArray? = this@EditorController.surfaceRect(layer)
+                    override fun surfaceOcc(layer: Layer): Bitmap? = this@EditorController.surfaceOcc(layer)
+                    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = this@EditorController.surfaceShade(layer)
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {

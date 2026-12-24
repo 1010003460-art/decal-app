@@ -128,8 +128,12 @@ object Warp {
         rot: Double,
         imgW: Double,
         imgH: Double,
+        // 网格密度可变：默认 33×16（旧口径）；衣物局部裁剪可传更密网格捕捉更多起伏
+        cols: Int = Warp.cols,
+        rows: Int = Warp.rows,
     ): Lut2D? {
-        val raw = sampleGrid(depth, hMat, center, halfW, halfH, rot, imgW, imgH) ?: return null
+        if (cols < 2 || rows < 2) return null
+        val raw = sampleGrid(depth, hMat, center, halfW, halfH, rot, imgW, imgH, cols, rows) ?: return null
         val n = rows * cols
         var rmn = Double.MAX_VALUE
         var rmx = -Double.MAX_VALUE
@@ -145,7 +149,7 @@ object Warp {
         for (r in 0 until rows) blur(sm, raw, r * cols, 1, cols, k)
         val tmp = sm.copyOf()
         for (c in 0 until cols) blur(sm, tmp, c, cols, rows, k)
-        val plane = fitPlane(sm) ?: return null
+        val plane = fitPlane(sm, cols, rows) ?: return null
 
         val res = DoubleArray(n)
         var sq = 0.0
@@ -217,9 +221,11 @@ object Warp {
         rot: Double,
         imgW: Double,
         imgH: Double,
+        cols: Int = Warp.cols,
+        rows: Int = Warp.rows,
     ): DoubleArray? {
         if (depth.width <= 1 || depth.height <= 1 || imgW <= 0 || imgH <= 0 ||
-            halfW <= 1e-6 || halfH <= 1e-6
+            halfW <= 1e-6 || halfH <= 1e-6 || cols < 2 || rows < 2
         ) return null
         if (depth.values.size < depth.width * depth.height) return null
         val rad = rot * PI / 180.0
@@ -289,7 +295,7 @@ object Warp {
     }
 
     /** d ≈ a·x + b·y + c 的最小二乘（正规方程 3×3，克拉默法则）。退化返回 null。 */
-    private fun fitPlane(v: DoubleArray): DoubleArray? {
+    private fun fitPlane(v: DoubleArray, cols: Int = Warp.cols, rows: Int = Warp.rows): DoubleArray? {
         var sxx = 0.0; var sxy = 0.0; var syy = 0.0
         var sx = 0.0; var sy = 0.0; var n = 0.0
         var sxd = 0.0; var syd = 0.0; var sd = 0.0

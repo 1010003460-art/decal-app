@@ -35,6 +35,10 @@ interface LayerAssets {
     fun surfaceLut(layer: Layer): SurfaceLut? = null
     /** LUT 上的取样子矩形 [u0,v0,u1,v1]（0..1）：等比适配后只取贴合框中间一块时用；null = 整张 LUT。 */
     fun surfaceRect(layer: Layer): FloatArray? = null
+    /** 高分辨率轮廓掩码（alpha 通道，目标空间铺满图层框）：衣物贴合时替代 LUT 网格的粗 occ；null = 用 LUT 自带 occ。 */
+    fun surfaceOcc(layer: Layer): Bitmap? = null
+    /** 目标空间明暗蒙版（暗压黑 alpha、亮提白 alpha，全强度）：绘制时按图层 surface 融合强度缩放；null = 不做。 */
+    fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = null
 }
 
 /**
@@ -318,8 +322,8 @@ object DocRenderer {
     // ---- 曲面贴合 LUT 网格分片（目标网格 → 查 LUT 得源四边形 → setPolyToPoly）----
     // 离线验证 test/mesh_tile_check.py：12×12 网格 MAE 2.24/255、p95 3.39/255（对 golden 人脸 LUT）。
     // occ / contact 用 LUT 原生分辨率的小位图在目标空间一次性合成，轮廓精度不受分片网格限制。
-    private const val MESH_PREVIEW = 12
-    private const val MESH_EXPORT = 16
+    private const val MESH_PREVIEW = 16
+    private const val MESH_EXPORT = 24
     private var lutBitmaps: Pair<SurfaceLut, Pair<Bitmap, Bitmap>>? = null
 
     private fun sampleLut(lut: SurfaceLut, s: Float, t: Float): FloatArray {
@@ -348,12 +352,23 @@ object DocRenderer {
         val sh = Bitmap.createBitmap(lut.cols, lut.rows, Bitmap.Config.ARGB_8888)
         val px = IntArray(lut.cols * lut.rows)
         val sx = IntArray(lut.cols * lut.rows)
+        val cols = lut.cols; val rows = lut.rows
         for (i in px.indices) {
-            val o = (lut.rgba[i * 4 + 2] * 255f).toInt().coerceIn(0, 255)
             val c = (lut.rgba[i * 4 + 3] * 255f).toInt().coerceIn(0, 255)
-            px[i] = Color.argb(o, 255, 255, 255)
             // 阴影强度 c → 贴花不透明度乘 (1-c)，等效在底图上压暗
             sx[i] = Color.argb((255 - c).coerceIn(0, 255), 0, 0, 0)
+            // occ 做一次 3×3 平滑，把轮廓边缘的方格台阶磨成抗锯齿过渡
+            val cx = i % cols; val cy = i / cols
+            var sum = 0f; var cnt = 0
+            for (dy in -1..1) {
+                val yy = (cy + dy).coerceIn(0, rows - 1)
+                for (dx in -1..1) {
+                    val xx = (cx + dx).coerceIn(0, cols - 1)
+                    sum += lut.rgba[(yy * cols + xx) * 4 + 2]; cnt++
+                }
+            }
+            val o = ((sum / cnt) * 255f).toInt().coerceIn(0, 255)
+            px[i] = Color.argb(o, 255, 255, 255)
         }
         occ.setPixels(px, 0, lut.cols, 0, 0, lut.cols, lut.rows)
         sh.setPixels(sx, 0, lut.cols, 0, 0, lut.cols, lut.rows)
@@ -411,7 +426,6 @@ object DocRenderer {
                     canvas.restore()
                 }
             }
-            // occ 蒙版：LUT 原生分辨率（取子矩形），一次性扣轮廓与朝向剔除
             val lcol = lut.cols - 1; val lrow = lut.rows - 1
             val srcRect = Rect(
                 (sr[0] * lcol).roundToInt().coerceIn(0, lcol),
@@ -420,7 +434,23 @@ object DocRenderer {
                 ((sr[3] * lrow).roundToInt() + 1).coerceIn(1, lut.rows),
             )
             val dstRect = RectF(0f, 0f, bw, bh)
-            canvas.drawBitmap(occMask, srcRect, dstRect, maskPaint)
+            // ---- A. 表面光照融合：把底图的高频明暗（褶皱/凹凸/阴影）映到贴花上 ----
+            // 蒙版按全强度存好（暗=黑 alpha，亮=白 alpha），按图层「表面融合」强度(0..1)整体缩放
+            val sh = assets.surfaceShade(l)
+            if (sh != null && l.shade > 0.001) {
+                val sa = (l.shade.coerceIn(0.0, 1.0) * 255).toInt()
+                val dp = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = sa }
+                canvas.drawBitmap(sh.first, null, dstRect, dp)
+                val lp = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = sa
+                    blendMode = BlendMode.SCREEN
+                }
+                canvas.drawBitmap(sh.second, null, dstRect, lp)
+            }
+            // ---- B. 轮廓：衣物用高分辨率蒙版（160×160，贴真实衣边）；否则用 LUT 自带 occ（已 3×3 平滑）----
+            val customOcc = assets.surfaceOcc(l)
+            if (customOcc != null) canvas.drawBitmap(customOcc, null, dstRect, maskPaint)
+            else canvas.drawBitmap(occMask, srcRect, dstRect, maskPaint)
             // 接触阴影（LUT A 通道）：在这些位置让贴花透出底图，等效压暗
             canvas.drawBitmap(shadowMask, srcRect, dstRect, maskPaint)
         } finally {

@@ -523,12 +523,15 @@ class DecalModel(
     private fun fmtQuad(q: List<Pt>): String =
         q.joinToString(";", prefix = "[", postfix = "]") { "%.1f,%.1f".format(it.x, it.y) }
 
+    /** 曲面贴合识别结果：quad 是底图照片像素坐标的框（TL,TR,BR,BL）；occ 为可选的更高分辨率衣物轮廓蒙版（目标空间）。 */
+    class SurfaceFit(val quad: List<Pt>, val lut: SurfaceLut, val occ: Bitmap? = null)
+
     /**
      * 人脸/头部 3D 曲面 LUT（复用 FaceSurface 披挂式）：478 点关键点 → 自适应网格 3D 弧长 LUT
      * （含轮廓 AA、五官起伏、下颌接深度、肤色判据挡衣服、接触阴影）。识别不到人脸返回 null。
      * 返回的 LUT 以「人脸框」为单位方，调用方按该框摆贴花图层。
      */
-    fun detectFaceFit(bmp: Bitmap): Pair<List<Pt>, SurfaceLut?>? {
+    fun detectFaceFit(bmp: Bitmap): SurfaceFit? {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
         val t0 = SystemClock.uptimeMillis()
         val faces = try {
@@ -563,83 +566,128 @@ class DecalModel(
         val lut = FaceSurface.lut(faces, hMat, Pt(0.5, 0.5), 0.5, 0.5, 0.0,
             bmp.width.toDouble(), bmp.height.toDouble(), depth, photo)
         android.util.Log.i("Decal", "facefit ${if (lut?.usable == true) "ok" else "reject"} ${SystemClock.uptimeMillis() - t0}ms grid=${lut?.cols}x${lut?.rows} cov=${lut?.coverage}")
-        return quad to (lut?.takeIf { it.usable })
+        val ok = lut?.takeIf { it.usable } ?: return null
+        return SurfaceFit(quad, ok)
     }
 
     /**
-     * 身体/衣物曲面 LUT：selfie_multiclass 的 clothes 类定位衣物主区 + 深度图走 Warp.lut2D 弧长扭曲，
-     * 再用衣物掩码作 occ 把贴花裁在衣服上。识别不到衣物返回 null。
+     * 身体/衣物曲面贴合（v2 细粒度）：
+     *  1) 整图 clothes 掩码只用于定位衣物外接框；
+     *  2) 裁出衣物区域后重新跑一次 clothes 掩码（256×256 只覆盖衣物 → 等效分辨率提升数倍）；
+     *  3) 深度也在裁剪图上重跑（同一 518×686 输入覆盖更小区域 → 像素密度更高），LUT 用 65×33 更密网格；
+     *  4) 另出 160×160 高分辨率衣物轮廓蒙版供渲染器逐像素裁剪（不再受 33×16 LUT 网格限制）。
      */
-    fun detectClothesFit(bmp: Bitmap): Pair<List<Pt>, SurfaceLut?>? {
+    fun detectClothesFit(bmp: Bitmap): SurfaceFit? {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
         val t0 = SystemClock.uptimeMillis()
-        val cloth = try {
+        val rough = try {
             skinSeg.clothes(bmp)
         } catch (e: Exception) {
             android.util.Log.w("Decal", "clothesfit seg failed", e)
             null
         }
-        if (cloth == null || cloth.alpha.isEmpty()) {
+        if (rough == null || rough.alpha.isEmpty()) {
             android.util.Log.i("Decal", "clothesfit none ${SystemClock.uptimeMillis() - t0}ms")
             return null
         }
-        // 找衣物主区外接框（阈值 0.5，按 1%/99% 分位抗噪点）
+        // 整图粗掩码上的衣物外接框（x/y 各自 2%/98% 分位）
         val xs = ArrayList<Int>(); val ys = ArrayList<Int>()
-        for (y in 0 until cloth.h) {
-            for (x in 0 until cloth.w) {
-                if ((cloth.alpha[y * cloth.w + x].toInt() and 0xFF) >= 128) {
-                    xs.add(x); ys.add(y)
-                }
+        for (y in 0 until rough.h) {
+            for (x in 0 until rough.w) {
+                if ((rough.alpha[y * rough.w + x].toInt() and 0xFF) >= 128) { xs.add(x); ys.add(y) }
             }
         }
-        if (xs.size < cloth.w * cloth.h * 0.02) {
+        if (xs.size < rough.w * rough.h * 0.02) {
             android.util.Log.i("Decal", "clothesfit too-few ${xs.size} ${SystemClock.uptimeMillis() - t0}ms")
             return null
         }
         xs.sort(); ys.sort()
-        val loX = xs[(xs.size * 0.02).toInt()].toDouble() / cloth.w
-        val hiX = xs[(xs.size * 0.98).toInt()].toDouble() / cloth.w
-        val loY = ys[(ys.size * 0.02).toInt()].toDouble() / cloth.h
-        val hiY = ys[(ys.size * 0.98).toInt()].toDouble() / cloth.h
-        val left = (loX * bmp.width).coerceIn(0.0, bmp.width.toDouble())
-        val top = (loY * bmp.height).coerceIn(0.0, bmp.height.toDouble())
-        val right = (hiX * bmp.width).coerceIn(left + 4.0, bmp.width.toDouble())
-        val bottom = (hiY * bmp.height).coerceIn(top + 4.0, bmp.height.toDouble())
-        val quad = listOf(Pt(left, top), Pt(right, top), Pt(right, bottom), Pt(left, bottom))
-        val hMat = Homography.solve(quad) ?: return null
-        val depth = try { depthModel.infer(bmp) } catch (e: Exception) { null }
+        val loX = xs[(xs.size * 0.02).toInt()].toDouble() / rough.w
+        val hiX = xs[(xs.size * 0.98).toInt()].toDouble() / rough.w
+        val loY = ys[(ys.size * 0.02).toInt()].toDouble() / rough.h
+        val hiY = ys[(ys.size * 0.98).toInt()].toDouble() / rough.h
+        val leftPx = loX * bmp.width; val topPx = loY * bmp.height
+        val rightPx = hiX * bmp.width; val bottomPx = hiY * bmp.height
+        // 外扩 12% 当裁剪区（给裁剪图里的掩码留边），并夹在画面内
+        val padX = (rightPx - leftPx) * 0.12; val padY = (bottomPx - topPx) * 0.12
+        val cx0 = (leftPx - padX).toInt().coerceIn(0, bmp.width - 1)
+        val cy0 = (topPx - padY).toInt().coerceIn(0, bmp.height - 1)
+        val cx1 = (rightPx + padX).toInt().coerceIn(cx0 + 1, bmp.width)
+        val cy1 = (bottomPx + padY).toInt().coerceIn(cy0 + 1, bmp.height)
+        val cw = cx1 - cx0; val ch = cy1 - cy0
+        if (cw < 24 || ch < 24) return null
+        val crop = try { Bitmap.createBitmap(bmp, cx0, cy0, cw, ch) } catch (e: Exception) { null } ?: return null
+        val cloth: SkinMask
+        val depth: DepthData?
+        try {
+            cloth = try { skinSeg.clothes(crop) } catch (e: Exception) {
+                android.util.Log.w("Decal", "clothesfit crop seg failed", e); null
+            } ?: run {
+                android.util.Log.i("Decal", "clothesfit crop-seg-none ${SystemClock.uptimeMillis() - t0}ms")
+                return null
+            }
+            depth = try { depthModel.infer(crop) } catch (e: Exception) {
+                android.util.Log.w("Decal", "clothesfit crop depth failed", e); null
+            }
+        } finally {
+            if (!crop.isRecycled) crop.recycle()
+        }
+        val cwD = cw.toDouble(); val chD = ch.toDouble()
+        val cropQuad = listOf(Pt(0.0, 0.0), Pt(cwD, 0.0), Pt(cwD, chD), Pt(0.0, chD))
+        val hMat = Homography.solve(cropQuad) ?: return null
         val w2d = depth?.let {
             try {
-                Warp.lut2D(it, hMat, Pt(0.5, 0.5), 0.5, 0.5, 0.0, bmp.width.toDouble(), bmp.height.toDouble())
+                // 局部裁剪 + 更密网格（65×33）：同样输入深度下能表达更多大褶皱/凸起
+                Warp.lut2D(it, hMat, Pt(0.5, 0.5), 0.5, 0.5, 0.0, cwD, chD, 65, 33)
             } catch (e: Exception) {
                 android.util.Log.w("Decal", "clothesfit warp failed", e)
                 null
             }
         }
-        val cols = w2d?.cols ?: 17
-        val rows = w2d?.rows ?: 17
+        val cols = w2d?.cols ?: 65
+        val rows = w2d?.rows ?: 33
         val rgba = FloatArray(cols * rows * 4)
         var occCount = 0
         for (r in 0 until rows) {
             val t = r.toDouble() / (rows - 1)
             for (c in 0 until cols) {
                 val s = c.toDouble() / (cols - 1)
-                val p = hMat.map(s, t) ?: quad[0]
-                val mx = (p.x / bmp.width * cloth.w).toInt().coerceIn(0, cloth.w - 1)
-                val my = (p.y / bmp.height * cloth.h).toInt().coerceIn(0, cloth.h - 1)
-                val occ = (cloth.alpha[my * cloth.w + mx].toInt() and 0xFF) / 255f
+                val occ = cloth.sample(s.toFloat(), t.toFloat())
                 if (occ > 0.5f) occCount++
-                val o = (r * cols + c) * 4
-                rgba[o] = w2d?.u?.get(r * cols + c) ?: s.toFloat()
-                rgba[o + 1] = w2d?.v?.get(r * cols + c) ?: t.toFloat()
-                rgba[o + 2] = occ
-                rgba[o + 3] = 0f
+                val i = r * cols + c
+                rgba[i * 4] = w2d?.u?.get(i) ?: s.toFloat()
+                rgba[i * 4 + 1] = w2d?.v?.get(i) ?: t.toFloat()
+                rgba[i * 4 + 2] = occ
+                rgba[i * 4 + 3] = 0f
             }
         }
         val cov = occCount.toDouble() / (cols * rows)
-        val lut = if (cov > 0.05) SurfaceLut(cols, rows, rgba, cov) else null
-        android.util.Log.i("Decal", "clothesfit ${if (lut != null) "ok" else "reject"} ${SystemClock.uptimeMillis() - t0}ms grid=${cols}x${rows} cov=${"%.3f".format(cov)} curved=${w2d != null}")
-        return quad to lut
+        if (cov <= 0.05) {
+            android.util.Log.i("Decal", "clothesfit reject cov=${"%.3f".format(cov)} ${SystemClock.uptimeMillis() - t0}ms")
+            return null
+        }
+        val lut = SurfaceLut(cols, rows, rgba, cov)
+        // 高分辨率衣物轮廓蒙版（160×160，只覆盖裁剪区），供渲染器 DST_IN 逐像素裁剪
+        val os = 160
+        val op = IntArray(os * os)
+        for (j in 0 until os) {
+            val t = (j + 0.5f) / os
+            for (i in 0 until os) {
+                val s = (i + 0.5f) / os
+                val a = (cloth.sample(s, t) * 255f).toInt().coerceIn(0, 255)
+                op[j * os + i] = Color.argb(a, 255, 255, 255)
+            }
+        }
+        val occBmp = Bitmap.createBitmap(os, os, Bitmap.Config.ARGB_8888)
+        occBmp.setPixels(op, 0, os, 0, 0, os, os)
+        val quad = listOf(Pt(cx0.toDouble(), cy0.toDouble()), Pt(cx1.toDouble(), cy0.toDouble()),
+            Pt(cx1.toDouble(), cy1.toDouble()), Pt(cx0.toDouble(), cy1.toDouble()))
+        android.util.Log.i(
+            "Decal",
+            "clothesfit ok ${SystemClock.uptimeMillis() - t0}ms grid=${cols}x${rows} cov=${"%.3f".format(cov)} " +
+                "curved=${w2d != null} crop=${cw}x${ch}@${cx0},${cy0} depth=${depth?.width}x${depth?.height} occ=$os"
+        )
+        return SurfaceFit(quad, lut, occBmp)
     }
 
     private fun loadPhoto(src: ImageDecoder.Source) {
