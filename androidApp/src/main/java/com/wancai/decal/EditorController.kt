@@ -26,6 +26,7 @@ import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
 import com.wancai.decal.shared.Pt
 import com.wancai.decal.shared.RetouchParams
+import com.wancai.decal.shared.SurfaceLut
 import com.wancai.decal.shared.TextSpec
 import java.io.File
 import kotlin.math.hypot
@@ -632,17 +633,26 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         toast?.invoke("「${it.name}」层级已调整" + (if (into) " · 已放入文件夹" else ""))
     }
 
-    /**
-     * 图层自动贴合（真识别）：最底层的可见图片图层当底图照片，对它跑旧版同款识别链
-     * （折角 → 单平面 → 地面），把识别出的平面四角换算到画布坐标，再让贴图图层贴合到这个四边形。
-     * 有选中某张贴图图层就只贴它，否则贴全部非底图的可见图片图层。识别在后台线程跑，结果缓存。
-     */
+    // ---- 人体含人脸/头部的曲面贴合：识别结果按图层 id 缓存，交给 DocRenderer 网格分片绘制 ----
+    private data class HumanFit(
+        val quad: List<Pt>,
+        val lut: SurfaceLut,
+        val kind: String, // "face" / "clothes"
+    )
     @Volatile private var autoFitBusy = false
+    private var humanCache: Pair<Bitmap, List<HumanFit>>? = null
     private var autoFitCache: Pair<Bitmap, DecalModel.AutoFit?>? = null
+    private val surfaceLuts = HashMap<String, SurfaceLut>()
+    /** 等比适配后 LUT 上的取样子矩形 [u0,v0,u1,v1]（按图层 id）。 */
+    private val surfaceRects = HashMap<String, FloatArray>()
+
+    override fun surfaceLut(layer: Layer): SurfaceLut? = surfaceLuts[layer.id]
+    override fun surfaceRect(layer: Layer): FloatArray? = surfaceRects[layer.id]
 
     private fun visibleImageLayers(): List<Layer> =
         doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
 
+    /** 人体（人脸/头部 + 衣物）优先 → 建筑平面兜底；最多 2 张贴图层，贴合后仍是活图层可编辑。 */
     fun autoFitLayers() {
         if (autoFitBusy) { toast?.invoke("正在识别贴合，请稍候…"); return }
         val images = visibleImageLayers()
@@ -651,34 +661,45 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         if (base == null) { toast?.invoke("先导入一张底图照片（图片图层）再自动贴合"); return }
         if (allStickers.isEmpty()) { toast?.invoke("自动贴合需要底图照片 + 至少一张贴图（图片图层）"); return }
         val sel = activeElement()
-        val targets = if (sel != null && allStickers.any { it.id == sel.id }) listOf(sel) else allStickers
+        // 选中贴图优先，其余按最上层补足，最多 2 张
+        val targets = LinkedHashSet<String>()
+        if (sel != null && allStickers.any { it.id == sel.id }) targets.add(sel.id)
+        for (t in allStickers) if (targets.size >= 2) break else targets.add(t.id)
+        val targetLayers = targets.mapNotNull { doc.byId(it) }
         val baseBmp = bitmaps[base.id] ?: return
-        // 缓存只保留仍在画布上的位图，避免持有已删图层的位图
+        humanCache?.let { c -> if (bitmaps.values.none { it === c.first }) humanCache = null }
         autoFitCache?.let { c -> if (bitmaps.values.none { it === c.first }) autoFitCache = null }
         autoFitBusy = true
-        toast?.invoke("正在识别底图平面… 首次约几秒")
+        toast?.invoke("正在识别人物/衣物… 首次约几秒")
         Thread {
-            var fit: DecalModel.AutoFit? = null
-            var cached = false
-            val hit = autoFitCache
-            if (hit != null && hit.first === baseBmp) {
-                fit = hit.second
-                cached = true
-            } else {
-                fit = try {
-                    model.detectAutoFit(baseBmp)
-                } catch (e: Exception) {
-                    android.util.Log.w("Decal", "autofit failed", e)
-                    null
+            val cached = humanCache?.first === baseBmp
+            val human = if (cached) humanCache!!.second else {
+                val found = ArrayList<HumanFit>()
+                try {
+                    model.detectFaceFit(baseBmp)?.let { (quad, lut) ->
+                        if (lut != null) found.add(HumanFit(quad, lut, "face"))
+                    }
+                } catch (e: Exception) { android.util.Log.w("Decal", "facefit failed", e) }
+                try {
+                    model.detectClothesFit(baseBmp)?.let { (quad, lut) ->
+                        if (lut != null) found.add(HumanFit(quad, lut, "clothes"))
+                    }
+                } catch (e: Exception) { android.util.Log.w("Decal", "clothesfit failed", e) }
+                humanCache = baseBmp to found
+                found
+            }
+            var building: DecalModel.AutoFit? = null
+            if (human.isEmpty()) {
+                building = if (autoFitCache?.first === baseBmp) autoFitCache!!.second else {
+                    val f = try { model.detectAutoFit(baseBmp) } catch (e: Exception) {
+                        android.util.Log.w("Decal", "autofit failed", e); null
+                    }
+                    autoFitCache = baseBmp to f
+                    f
                 }
-                autoFitCache = baseBmp to fit
             }
             main.post {
                 autoFitBusy = false
-                if (fit == null) {
-                    toast?.invoke("未识别到可贴合的平面 · 换一张带桌面/墙面/地面的照片试试")
-                    return@post
-                }
                 val baseNow = doc.byId(base.id)
                 val map = baseNow?.let { Homography.solve(it.quad) }
                 if (baseNow == null || map == null) {
@@ -687,30 +708,71 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                 }
                 val photoW = baseNow.bw.takeIf { it > 0.0 } ?: baseBmp.width.toDouble()
                 val photoH = baseNow.bh.takeIf { it > 0.0 } ?: baseBmp.height.toDouble()
-                val target = fit.quad.mapNotNull { map.map(it.x / photoW, it.y / photoH) }
-                if (target.size != 4) {
-                    toast?.invoke("自动贴合失败 · 目标区域无效")
-                    return@post
-                }
+                fun docQuad(q: List<Pt>): List<Pt>? =
+                    q.mapNotNull { map.map(it.x / photoW, it.y / photoH) }.takeIf { it.size == 4 }
+
                 val before = doc.snapshot()
                 var ok = 0
-                for (t in targets) {
-                    if (doc.byId(t.id) == null) continue
-                    val (hu, rot) = DocGeo.estHuRot(target, t.bw, t.bh, t.skew)
-                    val cen = DocGeo.centroid(target)
-                    val okEdit = doc.edit(t.id) { x ->
-                        x.copy(quad = target, hu = hu, rot = rot, cx = cen.x / projectW, cy = cen.y / projectH)
+                val kinds = ArrayList<String>()
+                data class FitSlot(val layer: Layer, val quad: List<Pt>, val lut: SurfaceLut?, val rect: FloatArray?)
+                val slots: List<FitSlot> = if (human.isNotEmpty()) {
+                    targetLayers.take(2).mapIndexedNotNull { idx, t ->
+                        val h = human.getOrNull(idx) ?: return@mapIndexedNotNull null
+                        val box = docQuad(h.quad) ?: return@mapIndexedNotNull null
+                        // 等比内接：贴图按自身宽高比放进贴合框，居中并留 8% 边，避免宽贴图被拉成竖条
+                        fun d(a: Pt, b: Pt) = hypot(b.x - a.x, b.y - a.y)
+                        val wd = (d(box[0], box[1]) + d(box[3], box[2])) / 2.0
+                        val hd = (d(box[0], box[3]) + d(box[1], box[2])) / 2.0
+                        if (wd <= 1e-6 || hd <= 1e-6) return@mapIndexedNotNull null
+                        val aspect = if (t.bh > 0) t.bw / t.bh else 1.0
+                        val margin = 0.92
+                        val wf: Double; val hf: Double
+                        if (aspect > wd / hd) { wf = margin; hf = margin * (wd / aspect) / hd }
+                        else { hf = margin; wf = margin * (aspect * hd) / wd }
+                        val u0 = (1 - wf) / 2; val v0 = (1 - hf) / 2
+                        val hbox = Homography.solve(box) ?: return@mapIndexedNotNull null
+                        val sub = listOf(
+                            Pt(u0, v0), Pt(u0 + wf, v0), Pt(u0 + wf, v0 + hf), Pt(u0, v0 + hf),
+                        ).mapNotNull { hbox.map(it.x, it.y) }
+                        if (sub.size != 4) return@mapIndexedNotNull null
+                        kinds.add(h.kind)
+                        FitSlot(t, sub, h.lut, floatArrayOf(u0.toFloat(), v0.toFloat(), (u0 + wf).toFloat(), (v0 + hf).toFloat()))
                     }
-                    if (okEdit) ok++
+                } else {
+                    val q = building?.let { docQuad(it.quad) } ?: emptyList()
+                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null) }
+                    else emptyList()
+                }
+                for (slot in slots) {
+                    val t = slot.layer; val q = slot.quad; val lut = slot.lut
+                    if (doc.byId(t.id) == null) continue
+                    val (hu, rot) = DocGeo.estHuRot(q, t.bw, t.bh, t.skew)
+                    val cen = DocGeo.centroid(q)
+                    if (doc.edit(t.id) { x ->
+                            x.copy(quad = q, hu = hu, rot = rot, cx = cen.x / projectW, cy = cen.y / projectH)
+                        }) {
+                        if (lut != null) {
+                            surfaceLuts[t.id] = lut
+                            if (slot.rect != null) surfaceRects[t.id] = slot.rect else surfaceRects.remove(t.id)
+                        } else {
+                            surfaceLuts.remove(t.id); surfaceRects.remove(t.id)
+                        }
+                        ok++
+                    }
                 }
                 if (ok > 0) {
                     pushBefore(before, "自动贴合 ${ok} 个图层")
                     notifyUi()
-                    val kindName = when (fit.type) { "fold" -> "折角"; "ground" -> "地面"; else -> "单平面" }
-                    android.util.Log.i("Decal", "autofit applied ok=$ok kind=${fit.type} targets=${targets.joinToString { it.name }}")
-                    toast?.invoke("已自动贴合 $ok 个图层（$kindName）" + if (cached) " · 复用识别缓存" else "")
+                    val kindName = when {
+                        kinds.contains("face") && kinds.contains("clothes") -> "人脸 + 衣物"
+                        kinds.contains("face") -> "人脸 3D"
+                        kinds.contains("clothes") -> "衣物曲面"
+                        else -> when (building?.type) { "fold" -> "折角"; "ground" -> "地面"; else -> "单平面" }
+                    }
+                    android.util.Log.i("Decal", "autofit applied ok=$ok kind=$kindName targets=${targetLayers.joinToString { it.name }}")
+                    toast?.invoke("已自动贴合 $ok 个图层（$kindName · 可继续拖动/缩放）" + if (cached) " · 复用缓存" else "")
                 } else {
-                    toast?.invoke("自动贴合失败 · 未改动图层")
+                    toast?.invoke("未识别到人物/衣物或可用平面 · 可手动摆好贴花再调四角")
                 }
             }
         }.start()
@@ -998,6 +1060,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             layerBeautyCache = null
             hasLayerBeauty = false
         }
+        surfaceLuts.keys.removeAll { doc.byId(it) == null }
+        surfaceRects.keys.removeAll { doc.byId(it) == null }
         val layer = beautyLayer()
         if (layer != null) ensureLayerBeauty(layer)
         if (!doc.retouch.isIdentity) scheduleRetouch()
@@ -1493,6 +1557,9 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         }
                         return this@EditorController.bitmapFor(layer)
                     }
+
+                    override fun surfaceLut(layer: Layer): SurfaceLut? = this@EditorController.surfaceLut(layer)
+                    override fun surfaceRect(layer: Layer): FloatArray? = this@EditorController.surfaceRect(layer)
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {

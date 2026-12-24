@@ -8,6 +8,8 @@ import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
@@ -18,15 +20,21 @@ import com.wancai.decal.shared.BgKind
 import com.wancai.decal.shared.DecalDoc
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
+import com.wancai.decal.shared.SurfaceLut
 import com.wancai.decal.shared.TextSpec
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
-/** 图片资源提供者：由控制器实现（按图层取位图 / 照片 / 去黑状态）。 */
+/** 图片资源提供者：由控制器实现（按图层取位图 / 照片 / 去黑状态 / 曲面贴合 LUT）。 */
 interface LayerAssets {
     fun photoBitmap(): Bitmap?
     fun bitmapFor(layer: Layer): Bitmap?
+    /** 曲面贴合 LUT（人体/人脸/衣物）：非空时走网格分片绘制，让贴花随表面卷曲。 */
+    fun surfaceLut(layer: Layer): SurfaceLut? = null
+    /** LUT 上的取样子矩形 [u0,v0,u1,v1]（0..1）：等比适配后只取贴合框中间一块时用；null = 整张 LUT。 */
+    fun surfaceRect(layer: Layer): FloatArray? = null
 }
 
 /**
@@ -238,9 +246,15 @@ object DocRenderer {
             )
             val m = Matrix()
             if (!m.setPolyToPoly(src, 0, dst, 0, 4)) continue
+            val lut = assets.surfaceLut(l)
             canvas.save()
-            canvas.concat(m)
-            drawLayerLocal(canvas, l, bw, bh, assets, preview)
+            if (lut != null && lut.usable && l.kind == LayerKind.IMAGE) {
+                canvas.concat(m)
+                drawSurfaceLutLayer(canvas, l, bw, bh, lut, assets, preview)
+            } else {
+                canvas.concat(m)
+                drawLayerLocal(canvas, l, bw, bh, assets, preview)
+            }
             canvas.restore()
         }
         canvas.restore()
@@ -298,6 +312,119 @@ object DocRenderer {
                 p.addRoundRect(RectF(0f, 0f, bw, bh), corner, corner, Path.Direction.CW)
                 canvas.drawPath(p, sh)
             }
+        }
+    }
+
+    // ---- 曲面贴合 LUT 网格分片（目标网格 → 查 LUT 得源四边形 → setPolyToPoly）----
+    // 离线验证 test/mesh_tile_check.py：12×12 网格 MAE 2.24/255、p95 3.39/255（对 golden 人脸 LUT）。
+    // occ / contact 用 LUT 原生分辨率的小位图在目标空间一次性合成，轮廓精度不受分片网格限制。
+    private const val MESH_PREVIEW = 12
+    private const val MESH_EXPORT = 16
+    private var lutBitmaps: Pair<SurfaceLut, Pair<Bitmap, Bitmap>>? = null
+
+    private fun sampleLut(lut: SurfaceLut, s: Float, t: Float): FloatArray {
+        val gx = (s.coerceIn(0f, 1f) * (lut.cols - 1)).toDouble()
+        val gy = (t.coerceIn(0f, 1f) * (lut.rows - 1)).toDouble()
+        val x0 = gx.toInt().coerceIn(0, lut.cols - 1)
+        val y0 = gy.toInt().coerceIn(0, lut.rows - 1)
+        val x1 = (x0 + 1).coerceAtMost(lut.cols - 1)
+        val y1 = (y0 + 1).coerceAtMost(lut.rows - 1)
+        val fx = (gx - x0).toFloat()
+        val fy = (gy - y0).toFloat()
+        val out = FloatArray(4)
+        for (ch in 0..3) {
+            val a = lut.rgba[(y0 * lut.cols + x0) * 4 + ch] * (1 - fx) +
+                lut.rgba[(y0 * lut.cols + x1) * 4 + ch] * fx
+            val b = lut.rgba[(y1 * lut.cols + x0) * 4 + ch] * (1 - fx) +
+                lut.rgba[(y1 * lut.cols + x1) * 4 + ch] * fx
+            out[ch] = a * (1 - fy) + b * fy
+        }
+        return out
+    }
+
+    private fun lutBitmaps(lut: SurfaceLut): Pair<Bitmap, Bitmap> {
+        lutBitmaps?.let { if (it.first === lut) return it.second }
+        val occ = Bitmap.createBitmap(lut.cols, lut.rows, Bitmap.Config.ARGB_8888)
+        val sh = Bitmap.createBitmap(lut.cols, lut.rows, Bitmap.Config.ARGB_8888)
+        val px = IntArray(lut.cols * lut.rows)
+        val sx = IntArray(lut.cols * lut.rows)
+        for (i in px.indices) {
+            val o = (lut.rgba[i * 4 + 2] * 255f).toInt().coerceIn(0, 255)
+            val c = (lut.rgba[i * 4 + 3] * 255f).toInt().coerceIn(0, 255)
+            px[i] = Color.argb(o, 255, 255, 255)
+            // 阴影强度 c → 贴花不透明度乘 (1-c)，等效在底图上压暗
+            sx[i] = Color.argb((255 - c).coerceIn(0, 255), 0, 0, 0)
+        }
+        occ.setPixels(px, 0, lut.cols, 0, 0, lut.cols, lut.rows)
+        sh.setPixels(sx, 0, lut.cols, 0, 0, lut.cols, lut.rows)
+        val pair = occ to sh
+        lutBitmaps = lut to pair
+        return pair
+    }
+
+    private fun drawSurfaceLutLayer(
+        canvas: Canvas, l: Layer, bw: Float, bh: Float,
+        lut: SurfaceLut, assets: LayerAssets, preview: Boolean,
+    ) {
+        val bmp = assets.bitmapFor(l) ?: return
+        val (occMask, shadowMask) = lutBitmaps(lut)
+        // 贴图按自身比例内接在贴合框里时，只取贴合框中间一块 LUT 子矩形
+        val sr = assets.surfaceRect(l) ?: floatArrayOf(0f, 0f, 1f, 1f)
+        val n = if (preview) MESH_PREVIEW else MESH_EXPORT
+        val src4 = FloatArray(8)
+        val dst4 = FloatArray(8)
+        val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val layerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { applyBlend(this, l) }
+        val maskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        val pad = 2f
+        val sc = canvas.saveLayer(RectF(-pad, -pad, bw + pad, bh + pad), layerPaint)
+        try {
+            for (j in 0 until n) {
+                val t0 = j.toFloat() / n; val t1 = (j + 1).toFloat() / n
+                for (i in 0 until n) {
+                    val s0 = i.toFloat() / n; val s1 = (i + 1).toFloat() / n
+                    // 局部 (s,t) → 框内坐标 → LUT 坐标
+                    fun lx(s: Float) = sr[0] + s * (sr[2] - sr[0])
+                    fun ly(t: Float) = sr[1] + t * (sr[3] - sr[1])
+                    val p00 = sampleLut(lut, lx(s0), ly(t0))
+                    val p10 = sampleLut(lut, lx(s1), ly(t0))
+                    val p11 = sampleLut(lut, lx(s1), ly(t1))
+                    val p01 = sampleLut(lut, lx(s0), ly(t1))
+                    if (p00[2] + p10[2] + p11[2] + p01[2] < 0.02f) continue
+                    src4[0] = p00[0] * bmp.width; src4[1] = p00[1] * bmp.height
+                    src4[2] = p10[0] * bmp.width; src4[3] = p10[1] * bmp.height
+                    src4[4] = p11[0] * bmp.width; src4[5] = p11[1] * bmp.height
+                    src4[6] = p01[0] * bmp.width; src4[7] = p01[1] * bmp.height
+                    dst4[0] = s0 * bw; dst4[1] = t0 * bh
+                    dst4[2] = s1 * bw; dst4[3] = t0 * bh
+                    dst4[4] = s1 * bw; dst4[5] = t1 * bh
+                    dst4[6] = s0 * bw; dst4[7] = t1 * bh
+                    val tileM = Matrix()
+                    if (!tileM.setPolyToPoly(src4, 0, dst4, 0, 4)) continue
+                    canvas.save()
+                    // 0.5px 外扩压掉相邻片抗锯齿细缝
+                    canvas.clipRect(s0 * bw - 0.5f, t0 * bh - 0.5f, s1 * bw + 0.5f, t1 * bh + 0.5f)
+                    canvas.concat(tileM)
+                    canvas.drawBitmap(bmp, 0f, 0f, cellPaint)
+                    canvas.restore()
+                }
+            }
+            // occ 蒙版：LUT 原生分辨率（取子矩形），一次性扣轮廓与朝向剔除
+            val lcol = lut.cols - 1; val lrow = lut.rows - 1
+            val srcRect = Rect(
+                (sr[0] * lcol).roundToInt().coerceIn(0, lcol),
+                (sr[1] * lrow).roundToInt().coerceIn(0, lrow),
+                ((sr[2] * lcol).roundToInt() + 1).coerceIn(1, lut.cols),
+                ((sr[3] * lrow).roundToInt() + 1).coerceIn(1, lut.rows),
+            )
+            val dstRect = RectF(0f, 0f, bw, bh)
+            canvas.drawBitmap(occMask, srcRect, dstRect, maskPaint)
+            // 接触阴影（LUT A 通道）：在这些位置让贴花透出底图，等效压暗
+            canvas.drawBitmap(shadowMask, srcRect, dstRect, maskPaint)
+        } finally {
+            canvas.restoreToCount(sc)
         }
     }
 

@@ -54,6 +54,7 @@ class SkinSegmenter(private val context: Context) {
     private var seg: ImageSegmenter? = null
     private var faceIdx = 3
     private var bodyIdx = 2
+    private var clothesIdx = 4
 
     var initError: String? = null
         private set
@@ -72,10 +73,12 @@ class SkinSegmenter(private val context: Context) {
             val labels = s.labels
             val face = labels.indexOfFirst { it.contains("face", ignoreCase = true) && it.contains("skin", ignoreCase = true) }
             val body = labels.indexOfFirst { it.contains("body", ignoreCase = true) && it.contains("skin", ignoreCase = true) }
+            val clothes = labels.indexOfFirst { it.contains("cloth", ignoreCase = true) }
             if (face >= 0) faceIdx = face
             if (body >= 0) bodyIdx = body
+            if (clothes >= 0) clothesIdx = clothes
             seg = s
-            Log.i("Decal", "skin model loaded: labels=$labels face=$faceIdx body=$bodyIdx")
+            Log.i("Decal", "skin model loaded: labels=$labels face=$faceIdx body=$bodyIdx clothes=$clothesIdx")
         } catch (e: Exception) {
             initError = e.message ?: "皮肤分割模型加载失败"
             seg = null
@@ -83,22 +86,29 @@ class SkinSegmenter(private val context: Context) {
         }
     }
 
+    /** Bitmap → 皮肤掩码（256×256）。无人像皮肤 / 失败返回 null。 */
+    fun skin(bmp: Bitmap): SkinMask? = skinAndClothes(bmp).first
+
+    /** Bitmap → 衣物掩码（256×256，selfie_multiclass 的 clothes 类）。无人穿衣服 / 失败返回 null。 */
+    fun clothes(bmp: Bitmap): SkinMask? = skinAndClothes(bmp).second
+
     /**
-     * Bitmap → 皮肤掩码（256×256）。无人像皮肤 / 失败返回 null。
+     * 一次推理同时取皮肤与衣物掩码（共用同一次 MediaPipe 会话，不重复加载模型）。
      * MediaPipe 关闭 MPImage 时会 recycle 传入 Bitmap，所以只喂缩好的副本。
      */
-    fun skin(bmp: Bitmap): SkinMask? {
-        val s = seg ?: return null
+    fun skinAndClothes(bmp: Bitmap): Pair<SkinMask?, SkinMask?> {
+        val s = seg ?: return null to null
         // 模型输入固定 256×256（等比压扁送入，输出与原图 uv 直接对齐）
         val scaled = Bitmap.createScaledBitmap(bmp, 256, 256, true)
         val own = if (scaled === bmp) bmp.copy(Bitmap.Config.ARGB_8888, false) else scaled
         val mp = BitmapImageBuilder(own).build()
         return try {
             val res = s.segment(mp)
-            val masks = res.confidenceMasks().orElse(null) ?: return null
+            val masks = res.confidenceMasks().orElse(null) ?: return null to null
             try {
-                val face = masks.getOrNull(faceIdx) ?: return null
+                val face = masks.getOrNull(faceIdx) ?: return null to null
                 val body = masks.getOrNull(bodyIdx)
+                val cloth = masks.getOrNull(clothesIdx)
                 // 非皮肤类（background / hair / clothes / others）：用来压低眉毛、胡须、眼白、牙齿处的皮肤概率
                 val others = masks.mapIndexedNotNull { idx, m ->
                     if (idx == faceIdx || idx == bodyIdx) null
@@ -109,12 +119,15 @@ class SkinSegmenter(private val context: Context) {
                 val n = w * h
                 val fb = ByteBufferExtractor.extract(face).order(ByteOrder.nativeOrder()).asFloatBuffer()
                 val bb = body?.let { ByteBufferExtractor.extract(it).order(ByteOrder.nativeOrder()).asFloatBuffer() }
+                val cb = cloth?.let { ByteBufferExtractor.extract(it).order(ByteOrder.nativeOrder()).asFloatBuffer() }
                 if (fb.remaining() < n) {
                     Log.w("Decal", "skin mask short: ${fb.remaining()} < $n")
-                    return null
+                    return null to null
                 }
                 val out = ByteArray(n)
+                val cout = ByteArray(n)
                 var maxV = 0f
+                var maxC = 0f
                 var cover = 0
                 for (i in 0 until n) {
                     val skinP = fb.get(i) + (if (bb != null && bb.remaining() > i) bb.get(i) else 0f)
@@ -126,15 +139,20 @@ class SkinSegmenter(private val context: Context) {
                     if (v > maxV) maxV = v
                     if (v >= 0.5f) cover++
                     out[i] = (v * 255f).roundToInt().coerceIn(0, 255).toByte()
+                    val c = cb?.let { if (it.remaining() > i) it.get(i) else 0f } ?: 0f
+                    val cv = ((c - 0.20f) / 0.65f).coerceIn(0f, 1f)
+                    if (cv > maxC) maxC = cv
+                    cout[i] = (cv * 255f).roundToInt().coerceIn(0, 255).toByte()
                 }
-                Log.i("Decal", "skin mask ${w}x$h max=%.3f cover=%.1f%% nonSkin=${others.size}".format(maxV, 100.0 * cover / n))
-                if (maxV < SKIN_MIN) null else SkinMask(w, h, out)
+                Log.i("Decal", "skin mask ${w}x$h max=%.3f cover=%.1f%% nonSkin=${others.size} clothesMax=%.3f".format(maxV, 100.0 * cover / n, maxC))
+                (if (maxV < SKIN_MIN) null else SkinMask(w, h, out)) to
+                    (if (maxC < 0.25f) null else SkinMask(w, h, cout))
             } finally {
                 masks.forEach { it.close() }
             }
         } catch (e: Exception) {
             Log.w("Decal", "skin infer failed", e)
-            null
+            null to null
         } finally {
             mp.close()
             if (!own.isRecycled) own.recycle()

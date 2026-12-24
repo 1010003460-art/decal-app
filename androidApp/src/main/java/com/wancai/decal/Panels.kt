@@ -428,7 +428,7 @@ class SheetHost(
             ctrl.autoFitLayers()
             cb.onRequestClose()
         }
-        body.addView(listRow("fit", "自动贴合", "底图平面识别（折角/单面/地面）· 选中贴图只贴它，否则全部", trailing = fitBtn))
+        body.addView(listRow("fit", "自动贴合", "人体（人脸 3D + 衣物曲面）优先，建筑平面兜底 · 最多 2 张贴图层", trailing = fitBtn))
         return root
     }
 
