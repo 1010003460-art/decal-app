@@ -199,7 +199,7 @@ object DocGeo {
 class DecalDoc {
     var layers: List<Layer> = emptyList()
         private set
-    var bg: Bg? = Bg(BgKind.SCENE, "场景照片")
+    var bg: Bg? = null
         private set
     var activeId: String? = null
     var selected: Boolean = false
@@ -282,7 +282,7 @@ class DecalDoc {
      */
     fun seedScene(imgW: Double = 1000.0, imgH: Double = 1000.0) {
         layers = emptyList()
-        bg = Bg(BgKind.SCENE, "场景照片")
+        bg = null
         val stickerId = newId()
         val badgeId = newId()
         val sticker = Layer(
@@ -300,12 +300,12 @@ class DecalDoc {
         selected = true
     }
 
-    /** 重置全部：清空为空画布 + 场景背景，清空撤销历史（新建项目走这条路，不带固定元素）。 */
+    /** 重置全部：清空为空画布 + 透明背景（棋盘格，和 PS 一样），清空撤销历史（新建项目走这条路，不带固定元素）。 */
     fun resetAll(imgW: Double = 1000.0, imgH: Double = 1000.0) {
         layers = emptyList()
         activeId = null
         selected = false
-        bg = Bg(BgKind.SCENE, "场景照片")
+        bg = null
         retouch = RetouchParams()
         history.clear()
     }
@@ -667,7 +667,7 @@ class DecalDoc {
         val logged: Boolean = false,
         val defaultCanvasW: Int = 1080,
         val defaultCanvasH: Int = 1920,
-        val defaultBg: String = "scene", // scene / solid / none
+        val defaultBg: String = "none", // none（透明，默认）/ solid / scene
         val grid: Boolean = false,
         val exportRes: Int = 4096,
         val exportPng: Boolean = false,

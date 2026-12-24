@@ -123,7 +123,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             logged = sp.getBoolean("logged", def.logged),
             defaultCanvasW = sp.getInt("defW", def.defaultCanvasW),
             defaultCanvasH = sp.getInt("defH", def.defaultCanvasH),
-            defaultBg = sp.getString("defBg", def.defaultBg) ?: def.defaultBg,
+            // 默认背景改为透明；旧版本存下的 "scene"（场景照片）视同透明，想用场景可在「背景」里重新选
+            defaultBg = (sp.getString("defBg", def.defaultBg) ?: def.defaultBg).let { if (it == "scene") "none" else it },
             grid = sp.getBoolean("grid", def.grid),
             exportRes = sp.getInt("exportRes", def.exportRes),
             exportPng = sp.getBoolean("exportPng", def.exportPng),
@@ -182,8 +183,9 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private fun applyDefaultBg(silent: Boolean = false) {
         when (prefs.defaultBg) {
             "solid" -> doc.setBg(Bg(BgKind.SOLID, "白色", 0xFFFFFFFFL))
-            "none" -> doc.setBg(null)
-            else -> doc.setBg(Bg(BgKind.SCENE, "场景照片"))
+            "scene" -> doc.setBg(Bg(BgKind.SCENE, "场景照片"))
+            // 默认透明通道（PS 风格棋盘格）；旧偏好里的 scene 也按透明处理，只有用户主动选照片才出场景
+            else -> doc.setBg(null)
         }
     }
 
@@ -852,16 +854,12 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         if (loaded.isEmpty()) return
         val before = doc.snapshot()
         val ids = ArrayList<String>()
-        // 3×3 错位排布：新图片落在空位，避免全部叠在画布中央
-        val cols = doubleArrayOf(0.32, 0.5, 0.68)
-        val rows = doubleArrayOf(0.38, 0.52, 0.66)
-        val existing = doc.imageCount()
+        // 全部居中画布（和 PS 一样贴在画布正中间，不再错位排布）
+        val cx = 0.5
+        val cy = 0.5
         // 逆序加入：每张都置顶 → 第一张最终在最上层
         for (i in loaded.indices.reversed()) {
             val it = loaded[i]
-            val n = existing + i
-            val cx = cols[n % 3]
-            val cy = rows[(n / 3) % 3]
             val id = doc.addElement(
                 LayerKind.IMAGE, uniqueName(it.name), imgW = it.w, imgH = it.h, src = "mem://${it.name}",
                 photoW = projectW.toDouble(), photoH = projectH.toDouble(), cx = cx, cy = cy, hu = 0.30, rot = 0.0,

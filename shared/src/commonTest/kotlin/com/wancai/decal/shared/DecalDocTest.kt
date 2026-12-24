@@ -23,7 +23,7 @@ class DecalDocTest {
         assertEquals(LayerKind.STICKER, d.layers[1].kind)
         assertEquals(d.layers[1].id, d.activeId)
         assertTrue(d.selected)
-        assertEquals(BgKind.SCENE, d.bg?.kind)
+        assertNull(d.bg, "默认背景应为透明（无背景）")
         assertEquals(listOf("徽标", "贴花"), d.visibleElements().map { it.name })
         assertEquals(listOf("贴花", "徽标"), d.renderOrder().map { it.name })
     }
@@ -35,7 +35,7 @@ class DecalDocTest {
         assertTrue(d.layers.isEmpty())
         assertNull(d.activeId)
         assertFalse(d.selected)
-        assertEquals(BgKind.SCENE, d.bg?.kind)
+        assertNull(d.bg, "重置后应为透明背景")
         assertTrue(d.retouch.isIdentity)
     }
 

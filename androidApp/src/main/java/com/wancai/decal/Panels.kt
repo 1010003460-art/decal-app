@@ -1455,8 +1455,20 @@ class SheetHost(
         val cs = dp(34f)
         when {
             bg == null -> {
-                chip.background = roundBg(0xFF161922.toInt(), 0x40FFFFFF, 1f, 9f, host)
-                chip.addView(host.tv("空", 10f, 0xFF6E7789.toInt()).apply { gravity = Gravity.CENTER }, flp(dp(34f), dp(34f)))
+                // 透明背景：用棋盘格小图标示意，和 PS 里的透明底一致
+                chip.background = roundBg(0xFFFFFFFF.toInt(), 0x40FFFFFF, 1f, 9f, host)
+                val cells = LinearLayout(host).apply { orientation = VERTICAL }
+                val n = 4; val cell = dp(34f) / n
+                for (r in 0 until n) {
+                    val row = LinearLayout(host).apply { orientation = HORIZONTAL }
+                    for (c in 0 until n) {
+                        row.addView(View(host).apply {
+                            setBackgroundColor(if ((r + c) % 2 == 0) 0xFF4A505E.toInt() else 0xFF2A2E38.toInt())
+                        }, LinearLayout.LayoutParams(cell, cell))
+                    }
+                    cells.addView(row)
+                }
+                chip.addView(cells, flp(dp(34f), dp(34f)))
             }
             bg.kind == BgKind.SCENE -> chip.background = gradientBg(intArrayOf(0xFF3C4250.toInt(), 0xFF272C38.toInt(), 0xFF151820.toInt()), 9f, host, 0x33FFFFFF)
             else -> chip.background = roundBg((0xFF000000L or (bg.color and 0xFFFFFF)).toInt(), 0x40FFFFFF, 1f, 9f, host)
