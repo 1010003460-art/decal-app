@@ -25,6 +25,7 @@ import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
 import com.wancai.decal.shared.Pt
+import com.wancai.decal.shared.CutStroke
 import com.wancai.decal.shared.RetouchParams
 import com.wancai.decal.shared.SurfaceLut
 import com.wancai.decal.shared.TextSpec
@@ -648,6 +649,9 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private val surfaceOccs = HashMap<String, Bitmap>()
     /** 目标空间明暗蒙版（暗、亮两张 alpha 图）。 */
     private val surfaceShades = HashMap<String, Pair<Bitmap, Bitmap>>()
+    /** 手动贴合吸附用：每层的底图亮度源与照片坐标系里的贴合框（适配器自动带出，不参与渲染）。 */
+    private val shadeSrcByLayer = HashMap<String, ShadeSource>()
+    private val photoQuads = HashMap<String, List<Pt>>()
 
     override fun surfaceLut(layer: Layer): SurfaceLut? = surfaceLuts[layer.id]
     override fun surfaceRect(layer: Layer): FloatArray? = surfaceRects[layer.id]
@@ -658,6 +662,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private class ShadeSource(
         val lum: FloatArray, val gw: Int, val gh: Int,
         val integral: DoubleArray, val anchor: Float,
+        val photoW: Int, val photoH: Int,
     )
 
     private fun buildShadeSource(base: Bitmap): ShadeSource? {
@@ -688,7 +693,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         }
         val sorted = lum.copyOf().also { it.sort() }
         val anchor = sorted[(sorted.size * 0.9).toInt().coerceIn(0, sorted.size - 1)].coerceAtLeast(0.05f)
-        return ShadeSource(lum, gw, gh, integ, anchor)
+        return ShadeSource(lum, gw, gh, integ, anchor, base.width, base.height)
     }
 
     private fun sampleLum(src: ShadeSource, sx: Float, sy: Float): Float {
@@ -818,7 +823,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                 val kinds = ArrayList<String>()
                 data class FitSlot(
                     val layer: Layer, val quad: List<Pt>, val lut: SurfaceLut?, val rect: FloatArray?,
-                    val occ: Bitmap?, val shade: Pair<Bitmap, Bitmap>?,
+                    val occ: Bitmap?, val shade: Pair<Bitmap, Bitmap>?, val photoQuad: List<Pt>?,
+                    val shadeSrc: ShadeSource?,
                 )
                 val shadeSrc = if (human.isNotEmpty()) buildShadeSource(baseBmp) else null
                 val slots: List<FitSlot> = if (human.isNotEmpty()) {
@@ -859,11 +865,11 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                             try { Bitmap.createBitmap(full, ox0, oy0, ox1 - ox0, oy1 - oy0) } catch (e: Exception) { full }
                         }
                         kinds.add(h.kind)
-                        FitSlot(t, sub, h.fit.lut, rect, occSub, shade)
+                        FitSlot(t, sub, h.fit.lut, rect, occSub, shade, h.fit.quad, shadeSrc)
                     }
                 } else {
                     val q = building?.let { docQuad(it.quad) } ?: emptyList()
-                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null, null, null) }
+                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null, null, null, null, null) }
                     else emptyList()
                 }
                 for (slot in slots) {
@@ -879,9 +885,12 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                             if (slot.rect != null) surfaceRects[t.id] = slot.rect else surfaceRects.remove(t.id)
                             if (slot.occ != null) surfaceOccs[t.id] = slot.occ else surfaceOccs.remove(t.id)
                             if (slot.shade != null) surfaceShades[t.id] = slot.shade else surfaceShades.remove(t.id)
+                            if (slot.photoQuad != null) photoQuads[t.id] = slot.photoQuad else photoQuads.remove(t.id)
+                            if (slot.shadeSrc != null) shadeSrcByLayer[t.id] = slot.shadeSrc else shadeSrcByLayer.remove(t.id)
                         } else {
                             surfaceLuts.remove(t.id); surfaceRects.remove(t.id)
                             surfaceOccs.remove(t.id); surfaceShades.remove(t.id)
+                            photoQuads.remove(t.id); shadeSrcByLayer.remove(t.id)
                         }
                         ok++
                     }
@@ -902,6 +911,100 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                 }
             }
         }.start()
+    }
+
+    // ---- 手动贴合（半手搓）：5×5 控制网格变形 + 手动画遮挡笔 ----
+    var cutBrushOn: Boolean = false
+        private set
+    var cutBrushRadius: Float = 0.035f
+    private val gridN = 5
+
+    fun isFittedLayer(l: Layer?): Boolean = l != null && surfaceLuts.containsKey(l.id)
+
+    fun setCutBrush(on: Boolean) {
+        cutBrushOn = on
+        onStageInvalidate?.invoke()
+    }
+
+    /** 5×5 控制点（局部框 0..1）：图层没有手动变形时为规则网格。 */
+    fun warpPointsOf(l: Layer): List<Pt> {
+        l.warp?.takeIf { it.size == gridN * gridN }?.let { return it }
+        val out = ArrayList<Pt>(gridN * gridN)
+        for (j in 0 until gridN) for (i in 0 until gridN) {
+            out.add(Pt(i.toDouble() / (gridN - 1), j.toDouble() / (gridN - 1)))
+        }
+        return out
+    }
+
+    /** 拖控制点：移动控制网格的某个顶点（局部框归一化坐标），贴花在这个点周围被「拽」过去。 */
+    fun moveWarpPoint(idx: Int, unit: Pt): Boolean {
+        val l = activeElement() ?: return false
+        if (!isFittedLayer(l) || idx !in 0 until gridN * gridN) return false
+        val pts = warpPointsOf(l).toMutableList()
+        pts[idx] = Pt(unit.x.coerceIn(-0.25, 1.25), unit.y.coerceIn(-0.25, 1.25))
+        if (!doc.edit(l.id) { it.copy(warp = pts) }) return false
+        onStageInvalidate?.invoke()
+        return true
+    }
+
+    /** 松手时把控制点吸附到 12px 内最近的一条强明暗边（褶皱脊线 / 衣领边）。 */
+    fun snapWarpPoint(idx: Int) {
+        val l = activeElement() ?: return
+        val src = shadeSrcByLayer[l.id] ?: return
+        val pq = photoQuads[l.id] ?: return
+        val rect = surfaceRects[l.id] ?: return
+        val pts = warpPointsOf(l).toMutableList()
+        if (idx !in pts.indices) return
+        val cur = pts[idx]
+        val hb = Homography.solve(pq) ?: return
+        val uBox = rect[0] + cur.x * (rect[2] - rect[0])
+        val vBox = rect[1] + cur.y * (rect[3] - rect[1])
+        val ph = hb.map(uBox.toDouble(), vBox.toDouble()) ?: return
+        val gx0 = ph.x.toFloat() * src.gw / src.photoW - 0.5f
+        val gy0 = ph.y.toFloat() * src.gh / src.photoH - 0.5f
+        val cx = (gx0 + 0.5f).roundToInt()
+        val cy = (gy0 + 0.5f).roundToInt()
+        val rad = (12f * src.gw / src.photoW).toInt().coerceAtLeast(2)
+        var bestX = -1; var bestY = -1; var best = 0f
+        for (dy in -rad..rad) for (dx in -rad..rad) {
+            val x = (cx + dx).coerceIn(1, src.gw - 2)
+            val y = (cy + dy).coerceIn(1, src.gh - 2)
+            val gx = src.lum[y * src.gw + x + 1] - src.lum[y * src.gw + x - 1]
+            val gy = src.lum[(y + 1) * src.gw + x] - src.lum[(y - 1) * src.gw + x]
+            val g = gx * gx + gy * gy
+            if (g > best) { best = g; bestX = x; bestY = y }
+        }
+        if (best < 0.0004f || bestX < 0) return
+        val edgePx = Pt((bestX + 0.5) * src.photoW / src.gw, (bestY + 0.5) * src.photoH / src.gh)
+        val inv = hb.inverse ?: return
+        val ub = inv.map(edgePx) ?: return
+        val u = ((ub.x - rect[0]) / (rect[2] - rect[0])).toFloat()
+        val v = ((ub.y - rect[1]) / (rect[3] - rect[1])).toFloat()
+        if (u !in -0.25f..1.25f || v !in -0.25f..1.25f) return
+        pts[idx] = Pt(u.toDouble(), v.toDouble())
+        if (doc.edit(l.id) { it.copy(warp = pts) }) onStageInvalidate?.invoke()
+    }
+
+    /** 手动遮挡笔：在贴花上涂抹（局部框 0..1 坐标），涂过的地方露出底图（衣领/褶皱在前）。 */
+    fun cutStroke(points: List<Pt>, newStroke: Boolean) {
+        val l = activeElement() ?: return
+        if (!isFittedLayer(l)) return
+        val pts = points.map { Pt(it.x.coerceIn(-0.05, 1.05), it.y.coerceIn(-0.05, 1.05)) }
+        val list = if (newStroke || l.cut.isEmpty()) l.cut + CutStroke(pts, cutBrushRadius)
+        else l.cut.dropLast(1) + CutStroke(pts, l.cut.last().r)
+        doc.edit(l.id) { it.copy(cut = list) }
+        onStageInvalidate?.invoke()
+    }
+
+    /** 清除当前图层的手动变形与遮挡（一步撤销）。 */
+    fun clearManualEdits() {
+        val l = activeElement() ?: return
+        if (l.warp == null && l.cut.isEmpty()) { toast?.invoke("当前图层没有手动贴合修改"); return }
+        val before = doc.snapshot()
+        doc.edit(l.id) { it.copy(warp = null, cut = emptyList()) }
+        pushBefore(before, "重置手动贴合「${l.name}」")
+        notifyUi()
+        toast?.invoke("已清除「${l.name}」的手动变形与遮挡")
     }
 
     // ---------------------------------------------------------------- 文字
@@ -1190,6 +1293,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         surfaceRects.keys.removeAll { doc.byId(it) == null }
         surfaceOccs.keys.removeAll { doc.byId(it) == null }
         surfaceShades.keys.removeAll { doc.byId(it) == null }
+        photoQuads.keys.removeAll { doc.byId(it) == null }
+        shadeSrcByLayer.keys.removeAll { doc.byId(it) == null }
         val layer = beautyLayer()
         if (layer != null) ensureLayerBeauty(layer)
         if (!doc.retouch.isIdentity) scheduleRetouch()

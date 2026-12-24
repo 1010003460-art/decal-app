@@ -79,6 +79,7 @@ class SheetHost(
     private lateinit var swOccl: SwitchView
     private lateinit var swDepth: SwitchView
     private lateinit var swBlack: SwitchView
+    private lateinit var swCut: SwitchView
 
     // ---------------- 混合 ----------------
     private lateinit var blendCurrentTv: TextView
@@ -429,6 +430,15 @@ class SheetHost(
             cb.onRequestClose()
         }
         body.addView(listRow("fit", "自动贴合", "人体（人脸 3D + 衣物曲面）优先，建筑平面兜底 · 最多 2 张贴图层", trailing = fitBtn))
+        body.addView(divider())
+        swCut = SwitchView(host, ctrl.cutBrushOn) { on ->
+            ctrl.setCutBrush(on)
+            refreshEffects()
+        }
+        body.addView(listRow("cut", "手动遮挡笔", "开启后在贴花上涂抹：衣领/褶皱压住贴花的地方露出底图", trailing = swCut))
+        body.addView(divider())
+        val resetManual = host.miniButton("清除") { ctrl.clearManualEdits(); refreshEffects() }
+        body.addView(listRow("manual", "手动贴合", "拖贴花上的金色控制点拽进褶皱，松手自动吸到最近的明暗边", trailing = resetManual))
         return root
     }
 
@@ -438,6 +448,7 @@ class SheetHost(
         val idx = (l?.blend ?: 0).coerceIn(0, BlendModes.COUNT - 1)
         fxBlendVal.text = BlendModes.NAMES[idx]
         swOccl.checked = ctrl.occlOn
+        if (::swCut.isInitialized) swCut.checked = ctrl.cutBrushOn
         swDepth.checked = ctrl.depthPreviewOn
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
     }

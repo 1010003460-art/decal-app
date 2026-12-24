@@ -17,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.wancai.decal.shared.DocGeo
+import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.Pt
 import kotlin.math.atan2
@@ -104,6 +105,9 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
     private var scaleCenter = Pt(0.0, 0.0)
     private var pinchCommit = false
     private var lastPanX = 0f; private var lastPanY = 0f
+    // 手动贴合（5×5 控制点拖拽 / 遮挡笔涂抹）
+    private var warpIdx = -1
+    private val cutPts = ArrayList<Pt>()
 
     init {
         isClickable = true
@@ -141,6 +145,35 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
                     for (i in 0 until 4) {
                         if (hypot(event.x - qs[i].x, event.y - qs[i].y) <= hitRadius()) {
                             startCorner(i, event); return true
+                        }
+                    }
+                }
+                // 手动贴合：已自动贴合的图层显示 5×5 控制点；开遮挡笔时拖动=涂抹
+                val al = ctrl.activeElement()
+                if (al != null && ctrl.doc.selected && ctrl.isFittedLayer(al) && al.quad.size == 4) {
+                    val hq = Homography.solve(al.quad)
+                    val inv = hq?.inverse
+                    if (hq != null && inv != null) {
+                        if (ctrl.cutBrushOn) {
+                            val dp = ctrl.stageToDoc(event.x.toDouble(), event.y.toDouble())
+                            val lp = inv.map(dp)
+                            if (lp != null && lp.x in -0.05..1.05 && lp.y in -0.05..1.05) {
+                                cutPts.clear(); cutPts.add(lp)
+                                ctrl.beginGesture(); mode = 8
+                                ctrl.cutStroke(cutPts.toList(), true)
+                                invalidate(); return true
+                            }
+                        } else {
+                            val pts = ctrl.warpPointsOf(al)
+                            for (i in pts.indices) {
+                                val doc = hq.map(pts[i].x, pts[i].y) ?: continue
+                                val sp = ctrl.docToStage(doc.x, doc.y)
+                                if (hypot(event.x - sp.x.toFloat(), event.y - sp.y.toFloat()) <= 22f * density) {
+                                    warpIdx = i; mode = 7
+                                    ctrl.beginGesture()
+                                    return true
+                                }
+                            }
                         }
                     }
                 }
@@ -219,6 +252,27 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
                     invalidate()
                     return true
                 }
+                if (mode == 7) {
+                    val al = ctrl.activeElement() ?: return true
+                    val inv = Homography.solve(al.quad)?.inverse ?: return true
+                    val dp = ctrl.stageToDoc(event.x.toDouble(), event.y.toDouble())
+                    val unit = inv.map(dp) ?: return true
+                    if (ctrl.moveWarpPoint(warpIdx, unit)) invalidate()
+                    return true
+                }
+                if (mode == 8) {
+                    val al = ctrl.activeElement() ?: return true
+                    val inv = Homography.solve(al.quad)?.inverse ?: return true
+                    val dp = ctrl.stageToDoc(event.x.toDouble(), event.y.toDouble())
+                    val unit = inv.map(dp) ?: return true
+                    val last = cutPts.lastOrNull()
+                    if (last == null || hypot(unit.x - last.x, unit.y - last.y) > 0.006) {
+                        cutPts.add(unit)
+                        ctrl.cutStroke(cutPts.toList(), false)
+                        invalidate()
+                    }
+                    return true
+                }
                 val dx = event.x - downX; val dy = event.y - downY
                 if (!moved && hypot(dx, dy) > 3f * density) {
                     moved = true
@@ -286,6 +340,8 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
                     4 -> Unit
                     5 -> finishPinch(m)
                     6 -> if (!moved) { ctrl.setSelected(false); ctrl.onStageEmptyTap?.invoke() }
+                    7 -> { ctrl.endGesture(); ctrl.snapWarpPoint(warpIdx); warpIdx = -1 }
+                    8 -> { ctrl.endGesture(); cutPts.clear() }
                     else -> {
                         val nm = ctrl.activeElement()?.name ?: "元素"
                         if (moved) {
@@ -409,6 +465,26 @@ class OverlayView(context: Context, private val ctrl: EditorController) : View(c
         path.lineTo(rx + rr * 0.95f, ry - rr * 0.2f)
         path.lineTo(rx - rr * 0.1f, ry - rr * 0.45f)
         canvas.drawPath(path, rotIcon)
+        // 手动贴合：5×5 控制点（金色小圆点），拖它把贴花拽进褶皱；开遮挡笔时半透明
+        if (ctrl.isFittedLayer(l) && l.quad.size == 4) {
+            val hm = Homography.solve(l.quad)
+            if (hm != null) {
+                val oldW = dotStroke.strokeWidth
+                val oldC = dotStroke.color
+                val rad = 4.6f * density
+                for (p in ctrl.warpPointsOf(l)) {
+                    val dp = hm.map(p.x, p.y) ?: continue
+                    val sp = ctrl.docToStage(dp.x, dp.y)
+                    dotFill.color = if (ctrl.cutBrushOn) 0x33FFD166 else 0xE60A0D13.toInt()
+                    canvas.drawCircle(sp.x.toFloat(), sp.y.toFloat(), rad, dotFill)
+                    dotStroke.strokeWidth = 1.4f * density
+                    dotStroke.color = 0xFFFFD166.toInt()
+                    canvas.drawCircle(sp.x.toFloat(), sp.y.toFloat(), rad, dotStroke)
+                }
+                dotStroke.strokeWidth = oldW
+                dotStroke.color = oldC
+            }
+        }
     }
 }
 

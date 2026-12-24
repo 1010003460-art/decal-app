@@ -35,6 +35,9 @@ data class TextSpec(
     val strokeWidth: Double = 6.0,
 )
 
+/** 手动贴合的一笔「遮挡」：在贴花上涂抹（露出底图）的折线点（局部框 0..1 坐标）+ 半径（按框短边比例）。 */
+data class CutStroke(val pts: List<Pt>, val r: Float = 0.03f)
+
 /** 一个图层（图片 / 文字 / 贴花 / 徽标 / 形状 / 文件夹）。 */
 data class Layer(
     val id: String,
@@ -59,6 +62,10 @@ data class Layer(
     val src: String? = null,
     val text: TextSpec? = null,
     val textApplied: Boolean = false,
+    /** 手动贴合：5×5 控制网格（行主序、局部框 0..1 坐标）；null = 规则网格（无手动形变）。 */
+    val warp: List<Pt>? = null,
+    /** 手动遮挡笔画（衣领/褶皱盖住贴花的地方涂抹露底）。 */
+    val cut: List<CutStroke> = emptyList(),
 ) {
     val isFolder: Boolean get() = kind == LayerKind.FOLDER
 
