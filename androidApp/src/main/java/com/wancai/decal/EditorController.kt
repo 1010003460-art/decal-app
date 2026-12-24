@@ -662,8 +662,9 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     private fun buildShadeSource(base: Bitmap): ShadeSource? {
         if (base.isRecycled || base.width <= 0) return null
-        val gw = 192
-        val gh = (gw.toDouble() * base.height / base.width).toInt().coerceIn(8, 512)
+        // 亮度采样网格 384 宽：保留褶皱边缘的高频明暗（192 宽只剩模糊的团块）
+        val gw = 384
+        val gh = (gw.toDouble() * base.height / base.width).toInt().coerceIn(8, 1024)
         val small = try { Bitmap.createScaledBitmap(base, gw, gh, true) } catch (e: Exception) { null } ?: return null
         val px = IntArray(gw * gh)
         small.getPixels(px, 0, gw, 0, 0, gw, gh)
@@ -718,33 +719,39 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
      *  - 高频项：像素亮度 / 局部均值 → 褶皱、凹凸、缝隙的明暗
      * 两张蒙版按「全强度」存 alpha，绘制时再乘图层的「表面融合」强度。
      */
-    private fun buildShadeMaps(src: ShadeSource, base: Bitmap, photoQuad: List<Pt>, rect: FloatArray): Pair<Bitmap, Bitmap>? {
+    private fun buildShadeMaps(src: ShadeSource, base: Bitmap, photoQuad: List<Pt>, rect: FloatArray, aspect: Float): Pair<Bitmap, Bitmap>? {
         val hbox = Homography.solve(photoQuad) ?: return null
-        val gs = 40
-        val dark = IntArray(gs * gs)
-        val light = IntArray(gs * gs)
-        val r = (src.gw / 24).coerceAtLeast(3)  // 局部均值窗口（约 8% 图宽）
-        for (j in 0 until gs) {
-            val t = rect[1] + (j + 0.5f) / gs * (rect[3] - rect[1])
-            for (i in 0 until gs) {
-                val u = rect[0] + (i + 0.5f) / gs * (rect[2] - rect[0])
+        // v3：按目标空间的真实比例出图（宽 384），保留褶皱级别的细节明暗；
+        // 之前 40×40 的低分辨率网格把褶皱糊成了大片光斑，看起来「脏」而不真实。
+        val mw = 384
+        val mh = (mw / aspect.coerceAtLeast(0.05f)).roundToInt().coerceIn(16, 1024)
+        val dark = IntArray(mw * mh)
+        val light = IntArray(mw * mh)
+        val r = (src.gw / 20).coerceAtLeast(4)  // 局部均值窗口（约 10% 图宽，仅作归一化，不抹掉细节）
+        for (j in 0 until mh) {
+            val t = rect[1] + (j + 0.5f) / mh * (rect[3] - rect[1])
+            for (i in 0 until mw) {
+                val u = rect[0] + (i + 0.5f) / mw * (rect[2] - rect[0])
                 val p = hbox.map(u.toDouble(), t.toDouble()) ?: continue
                 val sx = p.x.toFloat() * src.gw / base.width - 0.5f
                 val sy = p.y.toFloat() * src.gh / base.height - 0.5f
                 val lum = sampleLum(src, sx, sy)
                 val mean = boxMean(src, sx, sy, r).coerceAtLeast(0.03f)
-                val hf = (lum / mean).coerceIn(0.60f, 1.40f)
+                // 高频：褶皱/凹凸/接缝的明暗反差（保留锐度，不夹太死）
+                val hf = (lum / mean).coerceIn(0.42f, 1.55f)
+                // 低频：整体受光/阴影（沿用旧 shader 的 0.6 次幂与 0.45..1.2）
                 val low = Math.pow((mean / src.anchor).toDouble().coerceIn(0.15, 1.6), 0.6).toFloat().coerceIn(0.42f, 1.2f)
-                val factor = (low * hf).coerceIn(0.45f, 1.35f)
+                val factor = (low * hf).coerceIn(0.32f, 1.45f)
+                val o = j * mw + i
                 if (factor < 1f) {
-                    dark[j * gs + i] = Color.argb(((1f - factor) * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
+                    dark[o] = Color.argb(((1f - factor) * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
                 } else {
-                    light[j * gs + i] = Color.argb(((factor - 1f) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                    light[o] = Color.argb(((factor - 1f) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }
             }
         }
-        val d = Bitmap.createBitmap(gs, gs, Bitmap.Config.ARGB_8888).apply { setPixels(dark, 0, gs, 0, 0, gs, gs) }
-        val lt = Bitmap.createBitmap(gs, gs, Bitmap.Config.ARGB_8888).apply { setPixels(light, 0, gs, 0, 0, gs, gs) }
+        val d = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(dark, 0, mw, 0, 0, mw, mh) }
+        val lt = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(light, 0, mw, 0, 0, mw, mh) }
         return d to lt
     }
 
@@ -835,8 +842,11 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         ).mapNotNull { hbox.map(it.x, it.y) }
                         if (sub.size != 4) return@mapIndexedNotNull null
                         val rect = floatArrayOf(u0.toFloat(), v0.toFloat(), (u0 + wf).toFloat(), (v0 + hf).toFloat())
+                        val subW = (d(sub[0], sub[1]) + d(sub[3], sub[2])) / 2
+                        val subH = (d(sub[0], sub[3]) + d(sub[1], sub[2])) / 2
+                        val docAspect = if (subH > 1e-6) (subW / subH).toFloat() else 1f
                         val shade = shadeSrc?.let { s ->
-                            try { buildShadeMaps(s, baseBmp, h.fit.quad, rect) } catch (e: Exception) {
+                            try { buildShadeMaps(s, baseBmp, h.fit.quad, rect, docAspect) } catch (e: Exception) {
                                 android.util.Log.w("Decal", "shade maps failed", e); null
                             }
                         }

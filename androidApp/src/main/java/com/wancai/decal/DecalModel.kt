@@ -667,19 +667,12 @@ class DecalModel(
             return null
         }
         val lut = SurfaceLut(cols, rows, rgba, cov)
-        // 高分辨率衣物轮廓蒙版（160×160，只覆盖裁剪区），供渲染器 DST_IN 逐像素裁剪
-        val os = 160
-        val op = IntArray(os * os)
-        for (j in 0 until os) {
-            val t = (j + 0.5f) / os
-            for (i in 0 until os) {
-                val s = (i + 0.5f) / os
-                val a = (cloth.sample(s, t) * 255f).toInt().coerceIn(0, 255)
-                op[j * os + i] = Color.argb(a, 255, 255, 255)
-            }
-        }
-        val occBmp = Bitmap.createBitmap(os, os, Bitmap.Config.ARGB_8888)
-        occBmp.setPixels(op, 0, os, 0, 0, os, os)
+        // 高分辨率衣物轮廓蒙版：直接用裁剪区重分割的原生 256×256，不再二次重采样（保留最细的衣边）
+        val os = cloth.w
+        val op = IntArray(cloth.w * cloth.h)
+        for (i in op.indices) op[i] = Color.argb(cloth.alpha[i].toInt() and 0xFF, 255, 255, 255)
+        val occBmp = Bitmap.createBitmap(cloth.w, cloth.h, Bitmap.Config.ARGB_8888)
+        occBmp.setPixels(op, 0, cloth.w, 0, 0, cloth.w, cloth.h)
         val quad = listOf(Pt(cx0.toDouble(), cy0.toDouble()), Pt(cx1.toDouble(), cy0.toDouble()),
             Pt(cx1.toDouble(), cy1.toDouble()), Pt(cx0.toDouble(), cy1.toDouble()))
         android.util.Log.i(
