@@ -445,6 +445,83 @@ class DecalModel(
         loadPhoto(ImageDecoder.createSource(java.io.File(path)))
     }
 
+    /** 图层模式自动贴合识别结果：type 为 fold（折角）/ plane（单平面）/ ground（地面）；quad 为位图像素四角（TL,TR,BR,BL）。 */
+    class AutoFit(val type: String, val quad: List<Pt>)
+
+    /**
+     * 对任意位图跑一遍旧版同款的自动贴合识别链：深度 → 折角 → 单平面 → 地面。
+     * 不改任何状态、不碰背景照片；没有可用平面返回 null。耗时约 1~3 秒（真机），调用方放后台线程。
+     */
+    fun detectAutoFit(bmp: Bitmap): AutoFit? {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
+        val t0 = SystemClock.uptimeMillis()
+        val depth = try {
+            depthModel.infer(bmp)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "autofit depth failed", e)
+            null
+        } ?: return null
+        val gray = try {
+            buildGray(bmp)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "autofit gray failed", e)
+            null
+        } ?: return null
+        val aw = bmp.width.toDouble()
+        val ah = bmp.height.toDouble()
+        // 1) 折角：整图自动找真折角（与旧版同判据），成功就用折角框
+        val fa = try {
+            FoldDetect.auto(depth, gray, aw, ah)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "autofit fold failed", e)
+            null
+        }
+        val det = fa?.detection
+        if (det != null) {
+            val geom = try {
+                FoldGeom.split(det.quad, listOf(det.snapped.first, det.snapped.second), det.c1, det.c2, aw, ah, vp = det.vp)
+            } catch (e: Exception) {
+                null
+            }
+            if (geom != null) {
+                android.util.Log.i("Decal", "autofit fold ok ${fa.message} ${SystemClock.uptimeMillis() - t0}ms quad=${fmtQuad(det.quad)}")
+                return AutoFit("fold", det.quad)
+            }
+        }
+        // 2) 单平面透视贴合
+        val pa = try {
+            PlaneFit.detect(depth, aw, ah, defaultCorners(aw, ah))
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "autofit plane failed", e)
+            null
+        }
+        val pf = pa?.fit
+        if (pf != null) {
+            android.util.Log.i("Decal", "autofit plane ok ${pa.message} ${SystemClock.uptimeMillis() - t0}ms quad=${fmtQuad(pf.quad)}")
+            return AutoFit("plane", pf.quad)
+        }
+        // 3) 地面主平面（街景 / 桌面）
+        val ga = try {
+            PlaneFit.detectGround(depth, aw, ah)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "autofit ground failed", e)
+            null
+        }
+        val gf = ga?.fit
+        if (gf != null) {
+            android.util.Log.i("Decal", "autofit ground ok ${ga.message} ${SystemClock.uptimeMillis() - t0}ms quad=${fmtQuad(gf.quad)}")
+            return AutoFit("ground", gf.quad)
+        }
+        android.util.Log.i(
+            "Decal",
+            "autofit none ${SystemClock.uptimeMillis() - t0}ms fold=${fa?.message ?: "-"} plane=${pa?.message ?: "-"} ground=${ga?.message ?: "-"}"
+        )
+        return null
+    }
+
+    private fun fmtQuad(q: List<Pt>): String =
+        q.joinToString(";", prefix = "[", postfix = "]") { "%.1f,%.1f".format(it.x, it.y) }
+
     private fun loadPhoto(src: ImageDecoder.Source) {
         if (busy) {
             toast("上一张还在处理，稍等")

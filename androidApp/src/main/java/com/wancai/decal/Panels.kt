@@ -191,6 +191,8 @@ class SheetHost(
         if (t == null) { close(); return }
         if (!force && tab == t && visibility == VISIBLE) { close(); return }
         tab = t
+        // 文字面板：当前没有可承载文字的图层（空白画布 / 选中的是导入图片）时，自动新建独立文字图层
+        if (t == "text" && !ctrl.canEditTextOn(ctrl.activeElement())) ctrl.addTextLayer()
         val v = ensureView(t)
         for ((k, view) in views) view.visibility = if (k == t) VISIBLE else GONE
         refresh()
@@ -422,15 +424,11 @@ class SheetHost(
         body.addView(listRow("black", "贴图去黑", "均匀黑底商品图 · 手动处理，透明 PNG 不受影响", trailing = swBlack))
         body.addView(divider())
 
-        val refit = host.miniButton("重新识别") {
-            val l = ctrl.activeElement()
-            if (l == null) cb.onToast("画布为空 · 先添加元素再识别贴合")
-            else {
-                ctrl.refitActive()
-                cb.onRequestClose()
-            }
+        val fitBtn = host.miniButton("自动贴合") {
+            ctrl.autoFitLayers()
+            cb.onRequestClose()
         }
-        body.addView(listRow("fit", "自动贴合", "折角 / 单平面 / 地面 · 已识别折角", trailing = refit))
+        body.addView(listRow("fit", "自动贴合", "底图平面识别（折角/单面/地面）· 选中贴图只贴它，否则全部", trailing = fitBtn))
         return root
     }
 
@@ -819,10 +817,10 @@ class SheetHost(
 
     private fun buildText(): View {
         val root = LinearLayout(host).apply { orientation = VERTICAL }
-        root.addView(sheetHead("文字贴花", "修改即预览 · 应用后生成透明底文字贴花", action = "恢复默认", onAction = {
+        root.addView(sheetHead("文字", "独立文字图层 · 修改即预览", action = "恢复默认", onAction = {
             val l = ctrl.activeElement()
-            if (l == null) {
-                cb.onToast("画布为空 · 先添加元素再编辑文字")
+            if (l == null || !ctrl.canEditTextOn(l)) {
+                cb.onToast("先点「＋ 新建文字」创建文字图层")
             } else {
                 val fresh = freshTextSpec(l)
                 ctrl.resetText(fresh)
@@ -832,6 +830,16 @@ class SheetHost(
                 cb.onRequestClose()
             }
         }))
+        val newRow = LinearLayout(host).apply {
+            orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14f), 0, dp(14f), dp(4f))
+        }
+        newRow.addView(host.miniButton("＋ 新建文字") {
+            ctrl.addTextLayer()
+            refreshText()
+        }, lp(WC, WC))
+        newRow.addView(host.tv("像 PS 文字层一样可拖动 / 缩放 / 旋转 / 改层级", 10f, 0xFF6E7789.toInt()), lp(0, WC, 1f, l = dp(8f)))
+        root.addView(newRow, lp(MP, WC))
         val (scroll, body) = makeScroll()
         root.addView(scroll, LinearLayout.LayoutParams(MP, WC))
 
@@ -959,7 +967,7 @@ class SheetHost(
         }
         val cancel = host.ghostButton("取消") {
             val l = ctrl.activeElement()
-            if (l == null) { cb.onToast("画布为空 · 无可取消的文字修改"); return@ghostButton }
+            if (l == null || !ctrl.canEditTextOn(l)) { cb.onToast("先点「＋ 新建文字」创建文字图层"); return@ghostButton }
             textLoading = false
             val res = ctrl.cancelText()
             textLoadedFor = null
@@ -968,9 +976,9 @@ class SheetHost(
             cb.onRequestClose()
         }
         acts.addView(cancel, lp(0, WC, 1f, r = dp(4f)))
-        val apply = host.primaryButton("应用为贴花") {
+        val apply = host.primaryButton("应用文字") {
             val l = ctrl.activeElement()
-            if (l == null) { cb.onToast("画布为空 · 先添加元素再应用"); return@primaryButton }
+            if (l == null || !ctrl.canEditTextOn(l)) { cb.onToast("先点「＋ 新建文字」创建文字图层"); return@primaryButton }
             if (tstate.text.trim().isEmpty()) { cb.onToast("请输入文字"); return@primaryButton }
             ctrl.applyText(tstate)
             textLoadedFor = null
@@ -985,7 +993,7 @@ class SheetHost(
 
     private fun pushText(label: String, key: String) {
         if (textLoading) return
-        if (ctrl.activeElement() == null) return
+        if (!ctrl.canEditTextOn(ctrl.activeElement())) return
         ctrl.updateActiveText(tstate, label, key, live = true)
     }
 
@@ -1002,7 +1010,8 @@ class SheetHost(
     private fun refreshText() {
         if (!::txtInput.isInitialized) return
         val l = ctrl.activeElement()
-        if (l == null) return
+        // 当前图层不是文字载体（撤销后变回图片/空画布等）：不偷偷改写图片图层，等用户点「＋ 新建文字」
+        if (l == null || !ctrl.canEditTextOn(l)) { textLoadedFor = null; return }
         if (textLoadedFor != l.id) loadTextFor(l)
         else syncTextControls(keepInput = txtInput.hasFocus())
     }

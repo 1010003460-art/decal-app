@@ -285,9 +285,15 @@ class MainActivity : ComponentActivity() {
             intent?.getStringExtra("probe_photo")?.let { path ->
                 root.post { model.setPhotoFromFile(path) }
             }
-            // 导入图片图层探针（与「图层 → + 添加图片」同一入口）：content:// 或 file:// 均可
-            intent?.getStringExtra("probe_layer_image")?.let { uriStr ->
-                root.post { ctrl.addImagesAsync(listOf(Uri.parse(uriStr))) }
+            // 导入图片图层探针（与「图层 → + 添加图片」同一入口）：content:// 或 file:// 均可；
+            // probe_layer_image2 为第二张，按导入顺序（第一张在最上层）
+            val probeLayers = listOfNotNull(
+                intent?.getStringExtra("probe_layer_image"),
+                intent?.getStringExtra("probe_layer_image2"),
+                intent?.getStringExtra("probe_layer_image3"),
+            )
+            if (probeLayers.isNotEmpty()) {
+                root.post { ctrl.addImagesAsync(probeLayers.map { Uri.parse(it) }) }
             }
         }
         runCatching {
@@ -676,7 +682,7 @@ class MainActivity : ComponentActivity() {
     private fun buildDiscMenu(): LinearLayout {
         val m = popupShell()
         m.addView(popTitle("鼠标右键 · 快捷"))
-        m.addView(popItem("fit", "自动贴合") { ctrl.refitActive() })
+        m.addView(popItem("fit", "自动贴合") { ctrl.autoFitLayers() })
         m.addView(popItem("eye", "看原图") { toggleCompare() })
         m.addView(popItem("reset", "重置贴花") { ctrl.resetScene() })
         m.addView(popSep())

@@ -21,6 +21,7 @@ import com.wancai.decal.shared.DocSnap
 import com.wancai.decal.shared.CanvasLayout
 import com.wancai.decal.shared.CanvasPresets
 import com.wancai.decal.shared.DecalDoc
+import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
 import com.wancai.decal.shared.Pt
@@ -631,21 +632,113 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         toast?.invoke("「${it.name}」层级已调整" + (if (into) " · 已放入文件夹" else ""))
     }
 
-    /** 自动贴合（原型 refit）：重置活动元素的位置/大小/旋转为默认贴合值。 */
-    fun refitActive() {
-        val l = activeElement()
-        if (l == null) { toast?.invoke("画布为空 · 先添加元素再识别贴合"); return }
-        val before = doc.snapshot()
-        doc.edit(l.id) { x ->
-            x.copy(cx = 0.5, cy = 0.58, hu = 0.30, rot = 0.0,
-                quad = DocGeo.buildQuad(0.5, 0.58, 0.30, 0.0, x.bw, x.bh, projectW.toDouble(), projectH.toDouble(), x.skew))
-        }
-        pushBefore(before, "重新识别贴合")
-        notifyUi()
-        toast?.invoke("已重新识别 · 自动贴合")
+    /**
+     * 图层自动贴合（真识别）：最底层的可见图片图层当底图照片，对它跑旧版同款识别链
+     * （折角 → 单平面 → 地面），把识别出的平面四角换算到画布坐标，再让贴图图层贴合到这个四边形。
+     * 有选中某张贴图图层就只贴它，否则贴全部非底图的可见图片图层。识别在后台线程跑，结果缓存。
+     */
+    @Volatile private var autoFitBusy = false
+    private var autoFitCache: Pair<Bitmap, DecalModel.AutoFit?>? = null
+
+    private fun visibleImageLayers(): List<Layer> =
+        doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
+
+    fun autoFitLayers() {
+        if (autoFitBusy) { toast?.invoke("正在识别贴合，请稍候…"); return }
+        val images = visibleImageLayers()
+        val base = images.firstOrNull()
+        val allStickers = images.drop(1)
+        if (base == null) { toast?.invoke("先导入一张底图照片（图片图层）再自动贴合"); return }
+        if (allStickers.isEmpty()) { toast?.invoke("自动贴合需要底图照片 + 至少一张贴图（图片图层）"); return }
+        val sel = activeElement()
+        val targets = if (sel != null && allStickers.any { it.id == sel.id }) listOf(sel) else allStickers
+        val baseBmp = bitmaps[base.id] ?: return
+        // 缓存只保留仍在画布上的位图，避免持有已删图层的位图
+        autoFitCache?.let { c -> if (bitmaps.values.none { it === c.first }) autoFitCache = null }
+        autoFitBusy = true
+        toast?.invoke("正在识别底图平面… 首次约几秒")
+        Thread {
+            var fit: DecalModel.AutoFit? = null
+            var cached = false
+            val hit = autoFitCache
+            if (hit != null && hit.first === baseBmp) {
+                fit = hit.second
+                cached = true
+            } else {
+                fit = try {
+                    model.detectAutoFit(baseBmp)
+                } catch (e: Exception) {
+                    android.util.Log.w("Decal", "autofit failed", e)
+                    null
+                }
+                autoFitCache = baseBmp to fit
+            }
+            main.post {
+                autoFitBusy = false
+                if (fit == null) {
+                    toast?.invoke("未识别到可贴合的平面 · 换一张带桌面/墙面/地面的照片试试")
+                    return@post
+                }
+                val baseNow = doc.byId(base.id)
+                val map = baseNow?.let { Homography.solve(it.quad) }
+                if (baseNow == null || map == null) {
+                    toast?.invoke("底图几何异常 · 自动贴合失败")
+                    return@post
+                }
+                val photoW = baseNow.bw.takeIf { it > 0.0 } ?: baseBmp.width.toDouble()
+                val photoH = baseNow.bh.takeIf { it > 0.0 } ?: baseBmp.height.toDouble()
+                val target = fit.quad.mapNotNull { map.map(it.x / photoW, it.y / photoH) }
+                if (target.size != 4) {
+                    toast?.invoke("自动贴合失败 · 目标区域无效")
+                    return@post
+                }
+                val before = doc.snapshot()
+                var ok = 0
+                for (t in targets) {
+                    if (doc.byId(t.id) == null) continue
+                    val (hu, rot) = DocGeo.estHuRot(target, t.bw, t.bh, t.skew)
+                    val cen = DocGeo.centroid(target)
+                    val okEdit = doc.edit(t.id) { x ->
+                        x.copy(quad = target, hu = hu, rot = rot, cx = cen.x / projectW, cy = cen.y / projectH)
+                    }
+                    if (okEdit) ok++
+                }
+                if (ok > 0) {
+                    pushBefore(before, "自动贴合 ${ok} 个图层")
+                    notifyUi()
+                    val kindName = when (fit.type) { "fold" -> "折角"; "ground" -> "地面"; else -> "单平面" }
+                    android.util.Log.i("Decal", "autofit applied ok=$ok kind=${fit.type} targets=${targets.joinToString { it.name }}")
+                    toast?.invoke("已自动贴合 $ok 个图层（$kindName）" + if (cached) " · 复用识别缓存" else "")
+                } else {
+                    toast?.invoke("自动贴合失败 · 未改动图层")
+                }
+            }
+        }.start()
     }
 
     // ---------------------------------------------------------------- 文字
+
+    /** 当前图层能否直接承载文字：图片层 / 文件夹不行（图片层的文字字段不参与绘制），需要新建文字图层。 */
+    fun canEditTextOn(l: Layer?): Boolean = l != null && !l.isFolder && l.kind != LayerKind.IMAGE
+
+    /** 新建一个独立的文字图层（居中，白字+深色描边），设为当前选中并进入文字编辑。 */
+    fun addTextLayer(): String? {
+        val before = doc.snapshot()
+        val spec = defaultSpec(null).copy(text = "新文字", strokeMode = 1)
+        val id = doc.addElement(
+            LayerKind.TEXT, uniqueName("文字"),
+            text = spec,
+            photoW = projectW.toDouble(), photoH = projectH.toDouble(),
+            cx = 0.5, cy = 0.5, hu = 0.30, rot = 0.0,
+        )
+        pushBefore(before, "新建文字图层")
+        doc.selected = true
+        textEntrySnap = doc.snapshot()
+        onBeautyTargetChanged()
+        notifyUi()
+        toast?.invoke("已新建文字图层 · 在面板输入文字即可预览")
+        return id
+    }
 
     fun defaultSpec(l: Layer?): TextSpec {
         l?.text?.let { return it }
@@ -674,6 +767,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     /** 文字面板实时编辑（写入活动图层；900ms 内同 key 的连续输入/拖动合并为一步历史）。 */
     fun updateActiveText(spec: TextSpec, label: String, key: String, live: Boolean = true) {
         val l = activeElement() ?: return
+        if (!canEditTextOn(l)) return
         if (live) {
             val now = SystemClock.uptimeMillis()
             val coalesce = key == lastTextKey && now - lastTextAt < 900
@@ -689,17 +783,20 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     fun applyText(spec: TextSpec) {
         val l = activeElement() ?: return
+        if (!canEditTextOn(l)) { toast?.invoke("图片图层不能直接写字 · 请先新建文字图层"); return }
         if (spec.text.trim().isEmpty()) { toast?.invoke("请输入文字"); return }
         val clean = spec.copy(text = spec.text.trim())
         val before = doc.snapshot()
         doc.edit(l.id) { it.copy(text = clean, textApplied = true) }
-        pushBefore(before, "应用为文字贴花")
+        pushBefore(before, "应用文字")
         onStageInvalidate?.invoke()
         onDocChanged?.invoke()
-        toast?.invoke("文字贴花已应用 · 透明底")
+        toast?.invoke("文字已应用 · 可继续拖动/缩放/旋转")
     }
 
     fun resetText(spec: TextSpec) {
+        val l = activeElement() ?: return
+        if (!canEditTextOn(l)) return
         updateActiveText(spec, "恢复默认文字样式", "text:reset", live = true)
         onStageInvalidate?.invoke()
         toast?.invoke("文字样式已恢复默认")
