@@ -658,33 +658,54 @@ class DecalModel(
         synchronized(this) {
             if (beautyAssetsFor === bmp) return
             val b = photoBitmap ?: return
-            val tSkin = SystemClock.uptimeMillis()
-            val skin = try {
-                skinSeg.skin(b)
-            } catch (e: Exception) {
-                android.util.Log.w("Decal", "skin seg failed", e)
-                null
-            }
-            lastSkinMs = SystemClock.uptimeMillis() - tSkin
-            val tLip = SystemClock.uptimeMillis()
-            val lip = try {
-                lipSeg.lips(b, beautyFaceLandmarks.firstOrNull()?.pts)
-            } catch (e: Exception) {
-                android.util.Log.w("Decal", "lip seg failed", e)
-                null
-            }
-            lastLipMs = SystemClock.uptimeMillis() - tLip
-            android.util.Log.i(
-                "Decal",
-                "beauty assets skin=${skin != null} (${lastSkinMs}ms) lip=${lip != null} (${lastLipMs}ms) " +
-                    "skinAvail=${skinSeg.isAvailable} lipAvail=${lipSeg.isAvailable}"
-            )
-            if (photoBitmap === b) {
-                skinMask = skin
-                lipMask = lip
+            val a = analyzeBeautySync(b, beautyFaceLandmarks.firstOrNull()?.pts)
+            if (photoBitmap === b && a != null) {
+                skinMask = a.skin
+                lipMask = a.lip
                 beautyAssetsFor = b
             }
         }
+    }
+
+    /** 任意位图的人像分析结果（皮肤 / 唇部掩码 + 478 点人脸关键点）。 */
+    class BeautyAnalysis(val skin: SkinMask?, val lip: LipMask?, val facePts: FloatArray?)
+
+    /** 对任意位图同步跑一次皮肤/唇部分割 + 人脸关键点（导入图片图层走这条，不碰背景照片状态）。 */
+    fun analyzeBeautySync(bmp: Bitmap, facePts: FloatArray?): BeautyAnalysis? {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
+        val tSkin = SystemClock.uptimeMillis()
+        val skin = try {
+            skinSeg.skin(bmp)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "skin seg failed", e)
+            null
+        }
+        lastSkinMs = SystemClock.uptimeMillis() - tSkin
+        val tLip = SystemClock.uptimeMillis()
+        val lip = try {
+            lipSeg.lips(bmp, facePts)
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "lip seg failed", e)
+            null
+        }
+        lastLipMs = SystemClock.uptimeMillis() - tLip
+        android.util.Log.i(
+            "Decal",
+            "beauty analyze skin=${skin != null} (${lastSkinMs}ms) lip=${lip != null} (${lastLipMs}ms) " +
+                "skinAvail=${skinSeg.isAvailable} lipAvail=${lipSeg.isAvailable}"
+        )
+        return BeautyAnalysis(skin, lip, facePts)
+    }
+
+    /** 对一张图片图层位图做完整人像分析（人脸关键点 → 皮肤/唇部分割），失败返回 null。 */
+    fun analyzeLayerBeauty(bmp: Bitmap): BeautyAnalysis? {
+        val pts = try {
+            faceMesh.detect(bmp)?.firstOrNull()?.pts
+        } catch (e: Exception) {
+            android.util.Log.w("Decal", "layer face detect failed", e)
+            null
+        }
+        return analyzeBeautySync(bmp, pts)
     }
 
     /** 遮挡开关（对应 iOS Editor.toggleOcclusion）。没有分割结果时说清楚，否则像坏了。 */

@@ -285,6 +285,10 @@ class MainActivity : ComponentActivity() {
             intent?.getStringExtra("probe_photo")?.let { path ->
                 root.post { model.setPhotoFromFile(path) }
             }
+            // 导入图片图层探针（与「图层 → + 添加图片」同一入口）：content:// 或 file:// 均可
+            intent?.getStringExtra("probe_layer_image")?.let { uriStr ->
+                root.post { ctrl.addImagesAsync(listOf(Uri.parse(uriStr))) }
+            }
         }
         runCatching {
             val probeUrl = intent?.getStringExtra("probe_update_url")

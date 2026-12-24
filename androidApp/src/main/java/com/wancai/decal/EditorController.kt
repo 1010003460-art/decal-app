@@ -223,7 +223,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         contBefore = null; textEntrySnap = null
         onHistoryChanged?.invoke()
         notifyUi()
-        scheduleRetouch()
+        onBeautyTargetChanged()
         toast?.invoke("已撤销 · ${e.label}")
     }
 
@@ -234,7 +234,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         contBefore = null; textEntrySnap = null
         onHistoryChanged?.invoke()
         notifyUi()
-        scheduleRetouch()
+        onBeautyTargetChanged()
         toast?.invoke("已重做 · ${e.label}")
     }
 
@@ -298,8 +298,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     fun activate(id: String, select: Boolean = true) {
         val l = doc.byId(id) ?: return
+        val prevTarget = beautyLayer()?.id
         doc.activeId = id
         doc.selected = !l.isFolder && select && isVisibleEffective(l)
+        if (beautyLayer()?.id != prevTarget) onBeautyTargetChanged()
         onStageInvalidate?.invoke()
         onDocChanged?.invoke()
     }
@@ -432,6 +434,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val before = doc.snapshot()
         doc.deleteElement(it.id)
         pushBefore(before, "删除「${it.name}」")
+        onBeautyTargetChanged()
         notifyUi()
         toast?.invoke("已删除「${it.name}」" + if (doc.layers.none { l -> !l.isFolder }) " · 画布已空，可撤销恢复" else "")
     }
@@ -440,8 +443,10 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val f = doc.byId(id) ?: return
         if (!f.isFolder) return
         val before = doc.snapshot()
+        val prevTarget = beautyLayer()?.id
         if (doc.deleteFolder(id, withContents)) {
             pushBefore(before, if (withContents) "删除文件夹「${f.name}」及内容" else "仅删除文件夹「${f.name}」")
+            if (beautyLayer()?.id != prevTarget) onBeautyTargetChanged()
             val a = doc.activeElement()
             if (doc.activeId != null && !doc.selected && a != null && isVisibleEffective(a)) doc.selected = true
             notifyUi()
@@ -726,6 +731,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val base = model.photoBitmap ?: return null
         val p = doc.retouch
         if (p.isIdentity) return base
+        // 美颜目标是导入图片图层时，背景照片不动，美颜结果由 bitmapFor(该图层) 提供
+        if (beautyLayer() != null) return base
         val cached = retouchBmp
         if (cached != null && retouchFor == p) return cached
         return base
@@ -736,6 +743,11 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     override fun bitmapFor(layer: Layer): Bitmap? {
         val base = bitmaps[layer.id] ?: return null
+        val p = doc.retouch
+        if (!p.isIdentity && layer.kind == LayerKind.IMAGE && beautyLayer()?.id == layer.id) {
+            val cached = retouchBmp
+            if (cached != null && retouchFor == p) return cached
+        }
         if (layer.id in blackOn) {
             return blackCache.getOrPut(layer.id) { removeBlack(base) }
         }
@@ -872,7 +884,26 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             doc.selected = true
         }
         pushBefore(before, "添加 ${loaded.size} 张图片")
+        // 新导入的图片成为美颜目标：后台先做一次人像分析，打开美颜面板时即可用
+        ids.firstOrNull()?.let { id -> doc.byId(id)?.let { ensureLayerBeauty(it) } }
         notifyUi()
+    }
+
+    /** 美颜目标切换（选中了另一张图片图层 / 图层变化）：丢弃旧预览缓存，按需重算。 */
+    fun onBeautyTargetChanged() {
+        retouchToken++
+        retouchPending = false
+        retouchBmp = null
+        retouchFor = RetouchParams.NONE
+        // 被删图层的位图不再被引用时，清掉人像分析缓存释放内存
+        val c = layerBeautyCache
+        if (c != null && bitmaps.values.none { it === c.first }) {
+            layerBeautyCache = null
+            hasLayerBeauty = false
+        }
+        val layer = beautyLayer()
+        if (layer != null) ensureLayerBeauty(layer)
+        if (!doc.retouch.isIdentity) scheduleRetouch()
     }
 
     // ---------------------------------------------------------------- 画布布局 / 缩放 / 平移
@@ -1005,24 +1036,109 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private var retouchLabel = ""
     private var retouchKey: String? = null
 
-    /** 当前照片是否有可用的人像数据（皮肤掩码 / 唇掩码 / 五官点任一即可）。 */
-    fun hasFace(): Boolean = model.skinMask != null || model.lipMask != null || model.beautyFacePts() != null
+    // ---- 美颜目标：优先当前导入的图片图层，否则背景照片 ----
 
-    /** 打开美颜面板时补算皮肤/唇部分割：小脸漏检时也能靠皮肤掩码启用美颜。 */
+    /** 作为美颜目标的图片图层：当前选中的是图片图层就用它，否则用最顶层的第一个图片图层。 */
+    fun beautyLayer(): Layer? {
+        val l = activeElement()
+        if (l != null && l.kind == LayerKind.IMAGE && bitmaps.containsKey(l.id)) return l
+        return doc.visibleElements().firstOrNull { it.kind == LayerKind.IMAGE && bitmaps.containsKey(it.id) }
+    }
+
+    /** 美颜数据源：图层位图或背景照片（决定人脸/皮肤/唇部掩码取自哪张图）。 */
+    private fun beautySourceBitmap(): Bitmap? = beautyLayer()?.let { bitmaps[it.id] } ?: model.photoBitmap
+
+    /** 图层人像分析缓存（同一张位图实例只算一次；换图自动失效）。 */
+    @Volatile private var layerBeautyCache: Pair<Bitmap, DecalModel.BeautyAnalysis>? = null
+    @Volatile private var layerBeautyTarget: Bitmap? = null
+    @Volatile private var layerBeautyLoading = false
+    @Volatile private var hasLayerBeauty = false
+    @Volatile private var layerBeautyVersion = 0
+
+    /** 当前美颜目标是否已具备人像数据（皮肤掩码 / 唇掩码 / 五官点任一即可）。 */
+    fun hasFace(): Boolean {
+        val layer = beautyLayer()
+        if (layer != null) {
+            val c = layerBeautyCache
+            if (c != null && c.first === bitmaps[layer.id]) {
+                return c.second.skin != null || c.second.lip != null || c.second.facePts != null
+            }
+            // 缓存还没好：返回该位图最近一次的分析结果（避免每次都重新排后台任务）
+            return layerBeautyTarget === bitmaps[layer.id] && hasLayerBeauty
+        }
+        return model.skinMask != null || model.lipMask != null || model.beautyFacePts() != null
+    }
+
+    /** 判断能否用美颜；数据还在后台计算时提示稍候而不是直接拒绝。 */
+    private fun canRetouch(): Boolean {
+        if (hasFace()) return true
+        val layer = beautyLayer()
+        if (layer != null) {
+            if (layerBeautyLoading || layerBeautyTarget === bitmaps[layer.id]) {
+                ensureBeautyAssetsForUi()
+                toast?.invoke("正在识别人像，请稍候再试")
+            }
+        } else if (model.photoBitmap != null && !model.beautyAssetsReady) {
+            ensureBeautyAssetsForUi()
+            toast?.invoke("正在识别人像，请稍候再试")
+        }
+        return false
+    }
+
+    /** 打开美颜面板时：导入图片图层跑人像分析，否则补算背景照片掩码。 */
     fun ensureBeautyAssetsForUi() {
+        val layer = beautyLayer()
+        if (layer != null) {
+            ensureLayerBeauty(layer)
+            return
+        }
         if (model.photoBitmap != null && !model.beautyAssetsReady) {
             model.ensureBeautyAssets { notifyUi() }
         }
     }
 
-    /** 判断能否用美颜；掩码还在后台计算时提示稍候而不是直接拒绝。 */
-    private fun canRetouch(): Boolean {
-        if (hasFace()) return true
-        if (model.photoBitmap != null && !model.beautyAssetsReady) {
-            ensureBeautyAssetsForUi()
-            toast?.invoke("正在识别人像，请稍候再试")
+    /** 导入图片的人像分析（人脸关键点 → 皮肤/唇部掩码），后台跑一次并按位图缓存。 */
+    fun ensureLayerBeauty(layer: Layer) {
+        val bmp = bitmaps[layer.id] ?: return
+        if (layerBeautyCache?.first === bmp) return
+        synchronized(this) {
+            if (layerBeautyCache?.first === bmp) return
+            if (layerBeautyLoading && layerBeautyTarget === bmp) return
+            layerBeautyLoading = true
+            layerBeautyTarget = bmp
         }
-        return false
+        val version = ++layerBeautyVersion
+        Thread {
+            try {
+                val a = model.analyzeLayerBeauty(bmp)
+                synchronized(this) {
+                    if (layerBeautyTarget === bmp && version == layerBeautyVersion) {
+                        if (a != null) layerBeautyCache = bmp to a
+                        hasLayerBeauty = layerBeautyCache?.first === bmp &&
+                            (a?.skin != null || a?.lip != null || a?.facePts != null)
+                    }
+                }
+                android.util.Log.i("Decal", "layer beauty ready=${a != null} face=${a?.facePts != null} skin=${a?.skin != null} lip=${a?.lip != null}")
+            } catch (e: Exception) {
+                android.util.Log.w("Decal", "layer beauty analyze failed", e)
+            } finally {
+                synchronized(this) { if (layerBeautyTarget === bmp) layerBeautyLoading = false }
+                main.post { notifyUi() }
+            }
+        }.start()
+    }
+
+    /** 同步版（导出后台线程用）：保证目标图层的美颜掩码已算好。 */
+    private fun ensureLayerBeautySync(layer: Layer, bmp: Bitmap): DecalModel.BeautyAnalysis? {
+        layerBeautyCache?.let { if (it.first === bmp) return it.second }
+        synchronized(this) {
+            layerBeautyCache?.let { if (it.first === bmp) return it.second }
+            val a = model.analyzeLayerBeauty(bmp) ?: return null
+            layerBeautyTarget = bmp
+            layerBeautyCache = bmp to a
+            hasLayerBeauty = a.skin != null || a.lip != null || a.facePts != null
+            return a
+        }
     }
 
     private fun retouchName(which: String): String = when (which) {
@@ -1122,6 +1238,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         retouchBmp = null
         retouchFor = RetouchParams.NONE
         scheduleRetouch()
+        notifyUi()
     }
 
     /**
@@ -1138,10 +1255,19 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             refreshStage()
             return
         }
-        if (model.photoBitmap == null) return
-        if (!model.beautyAssetsReady) {
-            model.ensureBeautyAssets { scheduleRetouch() }
-            return
+        val layer = beautyLayer()
+        if (layer != null) {
+            val lbmp = bitmaps[layer.id] ?: return
+            if (layerBeautyCache?.first !== lbmp) {
+                ensureLayerBeauty(layer)
+                return
+            }
+        } else {
+            if (model.photoBitmap == null) return
+            if (!model.beautyAssetsReady) {
+                model.ensureBeautyAssets { scheduleRetouch() }
+                return
+            }
         }
         retouchToken++
         retouchPending = true
@@ -1153,11 +1279,24 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     retouchPending = false
                     val token = retouchToken
                     val params = doc.retouch
-                    val base = model.photoBitmap ?: break
                     if (params.isIdentity) { retouchBmp = null; retouchFor = RetouchParams.NONE; continue }
+                    // 美颜数据源：导入的图片图层优先，否则背景照片
+                    val lyr = beautyLayer()
+                    val lb = lyr?.let { bitmaps[it.id] }
+                    val base: Bitmap
+                    val skin: SkinMask?
+                    val lip: LipMask?
+                    val pts: FloatArray?
+                    if (lb != null) {
+                        val a = ensureLayerBeautySync(lyr!!, lb)
+                        base = lb; skin = a?.skin; lip = a?.lip; pts = a?.facePts
+                    } else {
+                        val pb = model.photoBitmap ?: break
+                        base = pb; skin = model.skinMask; lip = model.lipMask; pts = model.beautyFacePts()
+                    }
                     val t0 = SystemClock.uptimeMillis()
                     val out = try {
-                        RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), model.lipMask, params, RetouchEngine.PREVIEW_MAX_SIDE)
+                        RetouchEngine.apply(base, skin, pts, lip, params, RetouchEngine.PREVIEW_MAX_SIDE)
                     } catch (e: Exception) {
                         android.util.Log.w("Decal", "retouch failed", e)
                         null
@@ -1166,8 +1305,11 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         retouchBmp = out
                         retouchFor = params
                         retouchMs = SystemClock.uptimeMillis() - t0
-                        android.util.Log.i("Decal", "retouch ${retouchMs}ms face=${hasFace()} -> ${if (out == null) "null" else "${out.width}x${out.height}"}")
-                        main.post { refreshStage() }
+                        android.util.Log.i("Decal", "retouch ${retouchMs}ms target=${if (lyr != null) "layer:${lyr.name}" else "photo"} face=${hasFace()} -> ${if (out == null) "null" else "${out.width}x${out.height}"}")
+                        main.post {
+                            refreshStage()
+                            onDocChanged?.invoke()
+                        }
                     } else {
                         retouchPending = true
                     }
@@ -1218,10 +1360,14 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                 DocRenderer.drawExportBackdrop(c, w, h, bg, this, opaque = !png)
                 // 导出用全分辨率重算美颜（预览缓存只有 1280 长边，不能直接放大用）
                 val expAssets = object : LayerAssets {
+                    private var exportRetouch: Bitmap? = null
+                    private var exportRetouchFor: String? = null
+
                     override fun photoBitmap(): Bitmap? {
                         val base = model.photoBitmap ?: return null
                         val p = doc.retouch
                         if (p.isIdentity) return base
+                        if (beautyLayer() != null) return base
                         model.ensureBeautyAssetsSync()
                         return try {
                             RetouchEngine.apply(base, model.skinMask, model.beautyFacePts(), model.lipMask, p, maxOf(w, h))
@@ -1231,7 +1377,25 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                         }
                     }
 
-                    override fun bitmapFor(layer: Layer): Bitmap? = this@EditorController.bitmapFor(layer)
+                    override fun bitmapFor(layer: Layer): Bitmap? {
+                        val base = bitmaps[layer.id] ?: return null
+                        val p = doc.retouch
+                        // 美颜目标落在导入图片图层上：导出用全分辨率重算，与预览同参数
+                        if (!p.isIdentity && layer.kind == LayerKind.IMAGE && beautyLayer()?.id == layer.id) {
+                            exportRetouch?.let { if (exportRetouchFor == layer.id) return it }
+                            val a = ensureLayerBeautySync(layer, base)
+                            val out = try {
+                                RetouchEngine.apply(base, a?.skin, a?.facePts, a?.lip, p, maxOf(w, h))
+                            } catch (e: Exception) {
+                                android.util.Log.w("Decal", "export layer retouch failed", e)
+                                base
+                            }
+                            exportRetouch = out
+                            exportRetouchFor = layer.id
+                            return out
+                        }
+                        return this@EditorController.bitmapFor(layer)
+                    }
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {

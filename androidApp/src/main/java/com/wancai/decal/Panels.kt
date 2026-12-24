@@ -712,7 +712,12 @@ class SheetHost(
             }
         }
         val hasFace = ctrl.hasFace()
-        brNote.text = if (hasFace) "已识别人像 · 换肤/磨皮只作用于皮肤，唇色只作用于嘴唇" else "未识别到人像 · 美颜需要含人物的照片"
+        val layer = ctrl.beautyLayer()
+        brNote.text = when {
+            hasFace && layer != null -> "已识别人像 · 美颜作用在「${layer.name}」图层（导入的图片）"
+            hasFace -> "已识别人像 · 换肤/磨皮只作用于皮肤，唇色只作用于嘴唇"
+            else -> "未识别到人像 · 美颜需要含人物的照片"
+        }
         brNote.setTextColor((if (hasFace) 0xFF7E8899 else 0xFFFFB27A).toInt())
     }
 
