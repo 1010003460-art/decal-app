@@ -86,13 +86,12 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     var onDiscPan: ((Boolean) -> Unit)? = null
     /** 深度预览开（由「效果」/「我的」开关同步；仅影响预览灰度）。 */
     var depthPreviewOn: Boolean = false
-    /** 遮挡蒙版开关（「效果」/「我的」同步）。 */
-    var occlOn: Boolean = false
 
     // 位图资产（图层 id → 位图；撤销恢复仍保留本次会话位图）
     private val bitmaps = HashMap<String, Bitmap>()
     private val blackCache = HashMap<String, Bitmap>()
     private val blackOn = HashSet<String>()
+    private val grayCache = HashMap<Bitmap, Bitmap>()
 
     // 历史辅助
     private var contBefore: DocSnap? = null
@@ -168,7 +167,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         if (err != null) { toast?.invoke(err); return }
         projectW = w; projectH = h; projectCreated = true
         zoom = 1.0; panX = 0.0; panY = 0.0; comparing = false
-        depthPreviewOn = false; occlOn = false
+        depthPreviewOn = false
+        grayCache.clear()
         blackOn.clear(); blackCache.clear()
         doc.resetAll(w.toDouble(), h.toDouble())
         applyDefaultBg(silent = true)
@@ -197,7 +197,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         doc.resetAll(projectW.toDouble(), projectH.toDouble())
         doc.historyRef.push(before, "重置全部", null, System.currentTimeMillis())
         comparing = false
-        depthPreviewOn = false; occlOn = false
+        depthPreviewOn = false
+        grayCache.clear()
         zoom = 1.0; panX = 0.0; panY = 0.0
         blackOn.clear()
         onHistoryChanged?.invoke()
@@ -578,7 +579,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     }
 
     fun setActiveBlend(i: Int) {
-        val l = activeElement() ?: return
+        val l = activeElement()
+        if (l == null) { toast?.invoke("先选中一个图层，再设置混合模式"); return }
         val idx = i.coerceIn(0, BlendModes.COUNT - 1)
         if (l.blend == idx) return
         changeActive("设置混合模式", "blend:${l.id}") { it.copy(blend = idx) }
@@ -665,6 +667,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         occClipOn = on
         synchronized(sceneFitCache) { sceneFitCache.clear() }
         onStageInvalidate?.invoke()
+        toast?.invoke(if (on) "遮挡已开 · 贴花按衣物/皮肤轮廓与折边裁切" else "遮挡已关 · 贴花完整盖过衣领")
     }
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
@@ -921,28 +924,38 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             val cached = retouchBmp
             if (cached != null && retouchFor == p) return cached
         }
-        if (layer.id in blackOn) {
-            return blackCache.getOrPut(layer.id) { removeBlack(base) }
-        }
-        return base
+        val src = if (layer.id in blackOn) blackCache.getOrPut(layer.id) { removeBlack(base) } else base
+        return if (depthPreviewOn) grayPreview(src) else src
+    }
+
+    /** 深度预览灰度：与背景预览同一套去饱和，仅用于预览缓存；导出走独立 assets 不受影响。 */
+    private fun grayPreview(src: Bitmap): Bitmap {
+        grayCache[src]?.let { return it }
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val cm = android.graphics.ColorMatrix().apply { setSaturation(0.12f) }
+        cm.postConcat(android.graphics.ColorMatrix().apply { setScale(1.06f, 1.06f, 1.06f, 1f) })
+        val c = Canvas(out)
+        c.drawBitmap(src, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+        })
+        grayCache[src] = out
+        return out
     }
 
     fun hasBitmap(l: Layer?): Boolean = l != null && bitmaps.containsKey(l.id)
 
     fun isBlackOn(id: String): Boolean = id in blackOn
 
-    /** 效果 / 我的：遮挡蒙版开关（画布合成演示状态）。 */
+    /** 效果 / 我的：遮挡蒙版开关，接到场景贴合的真实轮廓/折边裁切上。 */
     fun setOcclusion(on: Boolean) {
-        if (occlOn == on) return
-        occlOn = on
-        onStageInvalidate?.invoke()
-        toast?.invoke(if (on) "遮挡已开启 · 被前景挡住的贴花不画" else "遮挡已关闭")
+        setOccClip(on)
     }
 
     /** 效果 / 我的：深度预览开关（仅影响预览灰度，导出仍为正常照片）。 */
     fun setDepthPreview(on: Boolean) {
         if (depthPreviewOn == on) return
         depthPreviewOn = on
+        if (!on) grayCache.clear()
         onStageInvalidate?.invoke()
         toast?.invoke(if (on) "深度预览已开启 · 仅预览，导出仍为正常照片" else "深度预览已关闭")
     }

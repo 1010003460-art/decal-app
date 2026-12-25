@@ -76,7 +76,6 @@ class SheetHost(
 
     // ---------------- 效果 ----------------
     private lateinit var fxBlendVal: TextView
-    private lateinit var swOccl: SwitchView
     private lateinit var swDepth: SwitchView
     private lateinit var swBlack: SwitchView
     private lateinit var swOutline: SwitchView
@@ -408,17 +407,15 @@ class SheetHost(
         root.addView(scroll, LinearLayout.LayoutParams(MP, WC))
 
         fxBlendVal = host.valueChip("正常")
+        fxBlendVal.isClickable = true
+        fxBlendVal.setOnClickListener { show("blend", true) }
         body.addView(listRow("blend", "图层混合", "贴花与照片的叠加方式 · 27 种", trailing = fxBlendVal, chev = true) {
             show("blend", true)
         })
         body.addView(divider())
 
-        swOccl = SwitchView(host, ctrl.occlOn) { on -> ctrl.setOcclusion(on) }
-        body.addView(listRow("occl", "遮挡", "前景物挡住贴花 · 默认关，主体被挡时退回", trailing = swOccl))
-        body.addView(divider())
-
         swDepth = SwitchView(host, ctrl.depthPreviewOn) { on -> ctrl.setDepthPreview(on) }
-        body.addView(listRow("depth", "深度预览", "查看深度模型输出 · 首次推理约 1~3 秒，仅预览", trailing = swDepth))
+        body.addView(listRow("depth", "深度预览", "画布图片转灰度预览立体贴合 · 仅预览，导出仍为正常照片", trailing = swDepth))
         body.addView(divider())
 
         swBlack = SwitchView(host, false) { on ->
@@ -439,7 +436,7 @@ class SheetHost(
             ctrl.setOccClip(on)
             refreshEffects()
         }
-        body.addView(listRow("occclip", "遮挡裁切", "按衣物/皮肤轮廓与折边裁掉贴花溢出 · 关掉则完整盖过衣领，仍保留光影/褶皱贴合", trailing = swOccClip))
+        body.addView(listRow("occclip", "遮挡", "按衣物/皮肤轮廓与折边裁掉贴花溢出 · 关掉则完整盖过衣领，仍保留光影/褶皱贴合", trailing = swOccClip))
         body.addView(divider())
 
         val fitBtn = host.miniButton("识别场景") {
@@ -469,8 +466,7 @@ class SheetHost(
         if (!::fxBlendVal.isInitialized) return
         val l = ctrl.activeElement()
         val idx = (l?.blend ?: 0).coerceIn(0, BlendModes.COUNT - 1)
-        fxBlendVal.text = BlendModes.NAMES[idx]
-        swOccl.checked = ctrl.occlOn
+        fxBlendVal.text = if (l == null) "—" else BlendModes.NAMES[idx]
         swDepth.checked = ctrl.depthPreviewOn
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
         if (::swOutline.isInitialized) swOutline.checked = ctrl.softOutlineOn
@@ -767,6 +763,7 @@ class SheetHost(
     )
 
     private fun buildBlend(): View {
+        blendBtns.clear()
         val root = LinearLayout(host).apply { orientation = VERTICAL }
         val head = sheetHead("图层混合", "按 Photoshop 默认列表分组", onBack = { show("effects", true) })
         blendCurrentTv = host.tv("当前：正常", 10.5f, 0xFF6E7789.toInt())
