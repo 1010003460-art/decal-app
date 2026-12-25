@@ -250,12 +250,13 @@ class SceneField(
         }
         val cov = (occSum / (cols * rows)).toDouble()
 
-        // ---- 凹凸位移场：把底图高频明暗当「高低图」，沿坡度把网格朝暗沟轻推 ----
-        // 暗沟里纹路被拉进去、亮脊处被挤开 → 贴花笔画会弯进褶皱（强度在绘制时乘「表面融合」滑杆）。
+        // ---- 褶皱折线畸变：强褶皱带内沿法向把网格朝暗沟压 4~5% ----
+        // 旧版全局软推 1.6% 肉眼几乎看不出；现在只对强褶皱带（梯度够大）生效，
+        // 让 MAX 的直笔画穿过门襟/斜褶时真的被折弯、收窄，像画在折起的布上。
         val shift = hfSmooth?.let { _ ->
             val grid = shade ?: return@let null
             val out = FloatArray(cols * rows * 2)
-            val eps = 0.012f
+            val eps = 0.010f
             fun hAt(ss: Float, tt: Float): Float {
                 val q = h.map(ss.toDouble(), tt.toDouble()) ?: return 1f
                 return sampleHf(q.x.toFloat() * grid.gw / photoW - 0.5f, q.y.toFloat() * grid.gh / photoH - 0.5f)
@@ -266,27 +267,34 @@ class SceneField(
                     val s = c.toFloat() / (cols - 1)
                     val gs = (hAt(s + eps, t) - hAt(s - eps, t)) / (2 * eps)
                     val gt = (hAt(s, t + eps) - hAt(s, t - eps)) / (2 * eps)
+                    val gl = kotlin.math.sqrt(gs * gs + gt * gt)
+                    // 只压「强褶皱带」：坡度弱的平面不动
+                    val band = ((gl - 0.30f) / 0.80f).coerceIn(0f, 1f)
                     // 边界渐隐为 0，防止位移把贴花拖出框/出现接缝
                     val fade = (minOf(s, 1 - s, t, 1 - t, 0.10f) / 0.10f).coerceIn(0f, 1f)
+                    val amp = 0.026f * band * fade
                     val i = (r * cols + c) * 2
-                    // 只取平滑后的大褶皱坡度；幅度上限 1.6%（比上一版更明显，但仍是平滑弯曲不是撕裂）
-                    out[i] = (-0.016f * kotlin.math.tanh(gs * 0.13f) * fade)
-                    out[i + 1] = (-0.016f * kotlin.math.tanh(gt * 0.13f) * fade)
+                    out[i] = (-amp * gs / (gl + 0.001f))
+                    out[i + 1] = (-amp * gt / (gl + 0.001f))
                 }
             }
-            // 3×3 加权平滑，去掉相邻顶点间的毛刺，笔画弯曲才顺
-            val sm = FloatArray(out.size)
-            for (r in 0 until rows) for (c in 0 until cols) {
-                var ax = 0f; var ay = 0f; var n = 0f
-                for (dr in -1..1) for (dc in -1..1) {
-                    val rr = (r + dr).coerceIn(0, rows - 1); val cc = (c + dc).coerceIn(0, cols - 1)
-                    val k = (r * cols + c) * 2; val j = (rr * cols + cc) * 2
-                    ax += out[j]; ay += out[j + 1]; n += 1f
+            // 两次 3×3 平滑：相邻顶点位移差必须平缓，否则分片四边形翻转会撕裂成锯齿
+            var cur = out
+            repeat(2) {
+                val sm = FloatArray(cur.size)
+                for (r in 0 until rows) for (c in 0 until cols) {
+                    var ax = 0f; var ay = 0f; var n = 0f
+                    for (dr in -1..1) for (dc in -1..1) {
+                        val rr = (r + dr).coerceIn(0, rows - 1); val cc = (c + dc).coerceIn(0, cols - 1)
+                        val j = (rr * cols + cc) * 2
+                        ax += cur[j]; ay += cur[j + 1]; n += 1f
+                    }
+                    sm[(r * cols + c) * 2] = ax / n
+                    sm[(r * cols + c) * 2 + 1] = ay / n
                 }
-                sm[(r * cols + c) * 2] = ax / n
-                sm[(r * cols + c) * 2 + 1] = ay / n
+                cur = sm
             }
-            sm
+            cur
         }
         val lut = SurfaceLut(cols, rows, rgba, cov.coerceAtLeast(0.01), shift)
 
@@ -299,8 +307,11 @@ class SceneField(
         val modPx = IntArray(mw * mh) { Color.WHITE }
         val lightPx = IntArray(mw * mh)
         if (sh != null) {
-            val rad = (sh.gw / 20).coerceAtLeast(4)
+            // 光泽对齐：局部均值窗口缩小到 ~3% 图宽，保住丝缎亮条/暗沟的锐度；
+            // 直接以底图真实亮度相对 anchor 算光照，亮条穿过 MAX 时和穿过黄布一样锐。
+            val rad = (sh.gw / 36).coerceAtLeast(3)
             val radFine = 2
+            val fc = foldCut
             for (j in 0 until mh) {
                 val t = (j + 0.5) / mh
                 for (i in 0 until mw) {
@@ -310,11 +321,13 @@ class SceneField(
                     val sy = p.y.toFloat() * sh.gh / photoH - 0.5f
                     val lum = sampleLum(sh, sx, sy)
                     val mean = boxMean(sh, sx, sy, rad).coerceAtLeast(0.03f)
-                    val hf = (lum / mean).coerceIn(0.42f, 1.55f)
-                    val low = (mean / sh.anchor).toDouble().coerceIn(0.15, 1.6).pow(0.6).toFloat().coerceIn(0.42f, 1.2f)
-                    val f0 = (1f + (low * hf - 1f) * 1.85f).coerceIn(0.16f, 1.75f)
+                    val hf = (lum / mean).coerceIn(0.30f, 1.85f)
+                    val low = (mean / sh.anchor).toDouble().coerceIn(0.12, 1.8).pow(0.7).toFloat().coerceIn(0.35f, 1.35f)
+                    val f0 = (1f + (low * hf - 1f) * 2.45f).coerceIn(0.10f, 1.95f)
                     // 表面融合滑杆：0 → 1.0（纯贴花），1 → 全强度
-                    val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.10f, 1.75f)
+                    val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.08f, 1.95f)
+                    // 折边投影：前层布压在图案上的那条边下面投一道贴边暗影（不只是把 alpha 削掉）
+                    val foldShadow = if (fc != null) 1f - sampleField(fc, sx, sy) * 0.62f * shadeStrength else 1f
                     // 布纹/细褶皱高频残差（2px 局部均值）
                     val fine = boxMean(sh, sx, sy, radFine).coerceAtLeast(0.03f)
                     val grain = (1f + ((lum / fine - 1f) * 0.55f).coerceIn(-0.30f, 0.30f) * shadeStrength)
@@ -332,9 +345,10 @@ class SceneField(
                         )
                     }
                     val tw = (maxOf(factor - 1f, 0f) * 0.55f).coerceIn(0f, 0.25f)
-                    val br = (factor * grain * (1f + (cr / cm - 1f) * tw)).coerceIn(0.08f, 1f)
-                    val bg = (factor * grain * (1f + (cg / cm - 1f) * tw)).coerceIn(0.08f, 1f)
-                    val bb = (factor * grain * (1f + (cb / cm - 1f) * tw)).coerceIn(0.08f, 1f)
+                    val m0 = factor * grain * foldShadow
+                    val br = (m0 * (1f + (cr / cm - 1f) * tw)).coerceIn(0.06f, 1f)
+                    val bg = (m0 * (1f + (cg / cm - 1f) * tw)).coerceIn(0.06f, 1f)
+                    val bb = (m0 * (1f + (cb / cm - 1f) * tw)).coerceIn(0.06f, 1f)
                     modPx[j * mw + i] = Color.rgb((br * 255f).toInt(), (bg * 255f).toInt(), (bb * 255f).toInt())
                 }
             }
@@ -357,8 +371,9 @@ class SceneField(
                     if (fc != null && shd != null) {
                         val sx = p.x.toFloat() * shd.gw / photoW - 0.5f
                         val sy = p.y.toFloat() * shd.gh / photoH - 0.5f
-                        val cut = sampleField(fc, sx, sy) * 0.95f * shadeStrength
-                        occ *= (1f - cut.coerceIn(0f, 0.90f))
+                        // 投影已压暗，这里只做轻微削 alpha 露底（避免把图案抠出大洞）
+                        val cut = sampleField(fc, sx, sy) * 0.35f * shadeStrength
+                        occ *= (1f - cut.coerceIn(0f, 0.35f))
                     }
                     occPx[j * os + i] = Color.argb((occ * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }

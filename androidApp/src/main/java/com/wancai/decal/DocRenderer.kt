@@ -324,8 +324,8 @@ object DocRenderer {
     // ---- 曲面贴合 LUT 网格分片（目标网格 → 查 LUT 得源四边形 → setPolyToPoly）----
     // 离线验证 test/mesh_tile_check.py：12×12 网格 MAE 2.24/255、p95 3.39/255（对 golden 人脸 LUT）。
     // occ / contact 用 LUT 原生分辨率的小位图在目标空间一次性合成，轮廓精度不受分片网格限制。
-    private const val MESH_PREVIEW = 16
-    private const val MESH_EXPORT = 24
+    private const val MESH_PREVIEW = 24
+    private const val MESH_EXPORT = 32
     private var lutBitmaps: Pair<SurfaceLut, Pair<Bitmap, Bitmap>>? = null
 
     private fun sampleLut(lut: SurfaceLut, s: Float, t: Float): FloatArray {
@@ -437,12 +437,25 @@ object DocRenderer {
                     val tileM = Matrix()
                     if (!tileM.setPolyToPoly(src4, 0, dst4, 0, 4)) continue
                     canvas.save()
-                    // clip 取位移后四角的外接框（+0.75px 外扩压掉相邻片细缝）
-                    val cx0 = minOf(dst4[0], dst4[2], dst4[4], dst4[6]) - 0.75f
-                    val cy0 = minOf(dst4[1], dst4[3], dst4[5], dst4[7]) - 0.75f
-                    val cx1 = maxOf(dst4[0], dst4[2], dst4[4], dst4[6]) + 0.75f
-                    val cy1 = maxOf(dst4[1], dst4[3], dst4[5], dst4[7]) + 0.75f
-                    canvas.clipRect(cx0, cy0, cx1, cy1)
+                    // 位移后 tile 是任意四边形：按四边形裁剪并向外扩 0.8px，
+                    // 让相邻片轻微重叠、压掉抗锯齿细缝，且不会像外接矩形那样盖掉邻片
+                    val mx = (dst4[0] + dst4[2] + dst4[4] + dst4[6]) / 4f
+                    val my = (dst4[1] + dst4[3] + dst4[5] + dst4[7]) / 4f
+                    fun expX(x: Float, y: Float): Float {
+                        val d = kotlin.math.hypot(x - mx, y - my)
+                        return x + (x - mx) / (d + 0.001f) * 0.8f
+                    }
+                    fun expY(x: Float, y: Float): Float {
+                        val d = kotlin.math.hypot(x - mx, y - my)
+                        return y + (y - my) / (d + 0.001f) * 0.8f
+                    }
+                    val tilePath = Path()
+                    tilePath.moveTo(expX(dst4[0], dst4[1]), expY(dst4[0], dst4[1]))
+                    tilePath.lineTo(expX(dst4[2], dst4[3]), expY(dst4[2], dst4[3]))
+                    tilePath.lineTo(expX(dst4[4], dst4[5]), expY(dst4[4], dst4[5]))
+                    tilePath.lineTo(expX(dst4[6], dst4[7]), expY(dst4[6], dst4[7]))
+                    tilePath.close()
+                    canvas.clipPath(tilePath)
                     canvas.concat(tileM)
                     canvas.drawBitmap(bmp, 0f, 0f, cellPaint)
                     canvas.restore()
