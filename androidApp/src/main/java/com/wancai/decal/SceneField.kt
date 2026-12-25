@@ -104,25 +104,12 @@ class SceneField(
     /** 一次贴合的实时结果（按当前 quad 派生，不随元素位置锁死）。 */
     class Fit(
         val lut: SurfaceLut,
-        val dark: Bitmap,
+        /** 乘性光照图（RGB：光照 × 布纹 × 布色温，白=1 不变）：MODULATE 叠到贴花，alpha 不受影响。 */
+        val mod: Bitmap,
+        /** 高光图（底布色温 alpha）：亮脊处补回超过 1 的高光，MODULATE 只能压暗不能提亮。 */
         val light: Bitmap,
         val occ: Bitmap,
-        /** 低分辨率底布色彩，绘制时用柔光薄叠在贴花上（吃到底布颜色）。 */
-        val tint: Bitmap,
     )
-
-    private fun sampleHf(sx: Float, sy: Float): Float {
-        val a = hfSmooth ?: return 1f
-        val s = shade ?: return 1f
-        val fx = sx.coerceIn(0f, s.gw - 1.001f)
-        val fy = sy.coerceIn(0f, s.gh - 1.001f)
-        val x0 = fx.toInt(); val y0 = fy.toInt()
-        val tx = fx - x0; val ty = fy - y0
-        val x1 = (x0 + 1).coerceAtMost(s.gw - 1); val y1 = (y0 + 1).coerceAtMost(s.gh - 1)
-        val v = a[y0 * s.gw + x0] * (1 - tx) + a[y0 * s.gw + x1] * tx
-        val w = a[y1 * s.gw + x0] * (1 - tx) + a[y1 * s.gw + x1] * tx
-        return v * (1 - ty) + w * ty
-    }
 
     private fun buildShade(bmp: Bitmap): Shade? {
         if (bmp.isRecycled || bmp.width <= 0) return null
@@ -174,11 +161,24 @@ class SceneField(
         return (sum / ((x1 - x0 + 1) * (y1 - y0 + 1))).toFloat()
     }
 
+    private fun sampleHf(sx: Float, sy: Float): Float {
+        val a = hfSmooth ?: return 1f
+        val s = shade ?: return 1f
+        val fx = sx.coerceIn(0f, s.gw - 1.001f)
+        val fy = sy.coerceIn(0f, s.gh - 1.001f)
+        val x0 = fx.toInt(); val y0 = fy.toInt()
+        val tx = fx - x0; val ty = fy - y0
+        val x1 = (x0 + 1).coerceAtMost(s.gw - 1); val y1 = (y0 + 1).coerceAtMost(s.gh - 1)
+        val v = a[y0 * s.gw + x0] * (1 - tx) + a[y0 * s.gw + x1] * tx
+        val w = a[y1 * s.gw + x0] * (1 - tx) + a[y1 * s.gw + x1] * tx
+        return v * (1 - ty) + w * ty
+    }
+
     /**
      * 按元素当前在**底图像素坐标系**里的四角 photoQuad（TL,TR,BR,BL）实时重算贴合。
      * @param fast 拖动中=true（低密度保证跟手），松手/导出=false（精算）
      */
-    fun fit(photoQuad: List<Pt>, fast: Boolean): Fit? {
+    fun fit(photoQuad: List<Pt>, fast: Boolean, shadeStrength: Float): Fit? {
         if (photoQuad.size != 4) return null
         val h = Homography.solve(photoQuad) ?: return null
         val cols = if (fast) 17 else 65
@@ -258,14 +258,17 @@ class SceneField(
         }
         val lut = SurfaceLut(cols, rows, rgba, cov.coerceAtLeast(0.01), shift)
 
-        // 光影蒙版：按当前 quad 映射到底图亮度场，保留高频褶皱/缝隙明暗
+        // 乘性光照图：墨色 × 底图光照 × 布纹 × 布色温（一次性合成，用 MODULATE 叠到贴花）
+        // 关键：MODULATE 的 alpha = src_a × dst_a，不会在贴花透明处留下矩形/横缝；
+        // 暗沟里青色仍是青色只是按比例变暗，同时带到底布织纹与暖色高光。
         val sh = shade
         val mw = if (fast) 128 else 384
         val mh = (mw.toDouble() * photoH / photoW).roundToInt().coerceIn(16, 1024)
-        val dark = IntArray(mw * mh)
-        val light = IntArray(mw * mh)
+        val modPx = IntArray(mw * mh) { Color.WHITE }
+        val lightPx = IntArray(mw * mh)
         if (sh != null) {
             val rad = (sh.gw / 20).coerceAtLeast(4)
+            val radFine = 2
             for (j in 0 until mh) {
                 val t = (j + 0.5) / mh
                 for (i in 0 until mw) {
@@ -277,33 +280,39 @@ class SceneField(
                     val mean = boxMean(sh, sx, sy, rad).coerceAtLeast(0.03f)
                     val hf = (lum / mean).coerceIn(0.42f, 1.55f)
                     val low = (mean / sh.anchor).toDouble().coerceIn(0.15, 1.6).pow(0.6).toFloat().coerceIn(0.42f, 1.2f)
-                    val factor = (low * hf).coerceIn(0.32f, 1.45f)
-                    if (factor < 1f) {
-                        // 阴影对比 ×1.65：之前的暗沟压得不够，褶皱看起来「若有若无」
-                        dark[j * mw + i] = Color.argb(((1f - factor) * 1.65f * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
-                    } else {
-                        // 高光用底布颜色（按通道最大值归一成「色温」）：暖黄衬衫的反光会给贴花带暖高光，不再是纯白提亮
-                        val bc = base.getPixel(
-                            p.x.toInt().coerceIn(0, photoW - 1), p.y.toInt().coerceIn(0, photoH - 1),
-                        )
-                        val cr = ((bc ushr 16) and 0xFF).toFloat(); val cg = ((bc ushr 8) and 0xFF).toFloat(); val cb = (bc and 0xFF).toFloat()
-                        val cm = maxOf(cr, cg, cb, 30f)
-                        light[j * mw + i] = Color.argb(
-                            ((factor - 1f) * 1.55f * 255f).toInt().coerceIn(0, 255),
+                    val f0 = (1f + (low * hf - 1f) * 1.85f).coerceIn(0.16f, 1.75f)
+                    // 表面融合滑杆：0 → 1.0（纯贴花），1 → 全强度
+                    val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.10f, 1.75f)
+                    // 布纹/细褶皱高频残差（2px 局部均值）
+                    val fine = boxMean(sh, sx, sy, radFine).coerceAtLeast(0.03f)
+                    val grain = (1f + ((lum / fine - 1f) * 0.55f).coerceIn(-0.30f, 0.30f) * shadeStrength)
+                    // 布色温：亮处微微带底布颜色，暗处保持墨色本相
+                    val bc = base.getPixel(p.x.toInt().coerceIn(0, photoW - 1), p.y.toInt().coerceIn(0, photoH - 1))
+                    val cr = ((bc ushr 16) and 0xFF).toFloat(); val cg = ((bc ushr 8) and 0xFF).toFloat(); val cb = (bc and 0xFF).toFloat()
+                    val cm = maxOf(cr, cg, cb, 30f)
+                    // 超过 1 的高光单独进 SCREEN（底布色温），MODULATE 只负责压暗
+                    if (factor > 1f) {
+                        lightPx[j * mw + i] = Color.argb(
+                            ((factor - 1f) * 1.5f * 255f).toInt().coerceIn(0, 255),
                             (cr / cm * 255f).toInt().coerceIn(0, 255),
                             (cg / cm * 255f).toInt().coerceIn(0, 255),
                             (cb / cm * 255f).toInt().coerceIn(0, 255),
                         )
                     }
+                    val tw = (maxOf(factor - 1f, 0f) * 0.55f).coerceIn(0f, 0.25f)
+                    val br = (factor * grain * (1f + (cr / cm - 1f) * tw)).coerceIn(0.08f, 1f)
+                    val bg = (factor * grain * (1f + (cg / cm - 1f) * tw)).coerceIn(0.08f, 1f)
+                    val bb = (factor * grain * (1f + (cb / cm - 1f) * tw)).coerceIn(0.08f, 1f)
+                    modPx[j * mw + i] = Color.rgb((br * 255f).toInt(), (bg * 255f).toInt(), (bb * 255f).toInt())
                 }
             }
         }
-        val darkB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(dark, 0, mw, 0, 0, mw, mh) }
-        val lightB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(light, 0, mw, 0, 0, mw, mh) }
+        val modB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(modPx, 0, mw, 0, 0, mw, mh) }
+        val lightB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(lightPx, 0, mw, 0, 0, mw, mh) }
 
         // 高分辨率轮廓蒙版：按当前 quad 反查底图语义掩码
         val os = if (fast) 96 else 256
-        val occPx = IntArray(os * os)
+        val occPx = IntArray(os * os) { Color.WHITE }
         if (hasSem) {
             for (j in 0 until os) {
                 val t = (j + 0.5) / os
@@ -313,27 +322,9 @@ class SceneField(
                     occPx[j * os + i] = Color.argb((occAt(p.x, p.y) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }
             }
-        } else {
-            for (i in occPx.indices) occPx[i] = Color.WHITE
         }
         val occB = Bitmap.createBitmap(os, os, Bitmap.Config.ARGB_8888).apply { setPixels(occPx, 0, os, 0, 0, os, os) }
-
-        // 低分辨率底布色彩图：绘制时用柔光薄叠（底布颜色渗进贴花）
-        val tw = 64
-        val th = (tw.toDouble() * photoH / photoW).roundToInt().coerceIn(8, 128)
-        val tintPx = IntArray(tw * th)
-        for (j in 0 until th) {
-            val t = (j + 0.5) / th
-            for (i in 0 until tw) {
-                val s = (i + 0.5) / tw
-                val p = h.map(s, t) ?: continue
-                tintPx[j * tw + i] = base.getPixel(
-                    p.x.toInt().coerceIn(0, photoW - 1), p.y.toInt().coerceIn(0, photoH - 1),
-                ) or 0xFF000000.toInt()
-            }
-        }
-        val tintB = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888).apply { setPixels(tintPx, 0, tw, 0, 0, tw, th) }
-        return Fit(lut, darkB, lightB, occB, tintB)
+        return Fit(lut, modB, lightB, occB)
     }
 
     companion object {

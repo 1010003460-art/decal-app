@@ -647,8 +647,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     override fun surfaceLut(layer: Layer): SurfaceLut? = sceneFitFor(layer)?.lut
     override fun surfaceRect(layer: Layer): FloatArray? = null
     override fun surfaceOcc(layer: Layer): Bitmap? = sceneFitFor(layer)?.occ
-    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = sceneFitFor(layer)?.let { it.dark to it.light }
-    override fun surfaceTint(layer: Layer): Bitmap? = sceneFitFor(layer)?.tint
+    override fun surfaceModulate(layer: Layer): Bitmap? = sceneFitFor(layer)?.mod
+    override fun surfaceHighlight(layer: Layer): Bitmap? = sceneFitFor(layer)?.light
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
     fun ensureSceneField(force: Boolean = false) {
@@ -692,7 +692,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             Pt(uv.x * sf.photoW, uv.y * sf.photoH)
         }
         if (photoQuad.size != 4) return null
-        val fit = sf.fit(photoQuad, gestureActive) ?: return null
+        val fit = sf.fit(photoQuad, gestureActive, l.shade.coerceIn(0.0, 1.0).toFloat()) ?: return null
         synchronized(sceneFitCache) {
             if (sceneFitCache.size > 6) sceneFitCache.clear()
             sceneFitCache[key] = fit
@@ -1498,8 +1498,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     override fun surfaceLut(layer: Layer): SurfaceLut? = this@EditorController.surfaceLut(layer)
                     override fun surfaceRect(layer: Layer): FloatArray? = this@EditorController.surfaceRect(layer)
                     override fun surfaceOcc(layer: Layer): Bitmap? = this@EditorController.surfaceOcc(layer)
-                    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = this@EditorController.surfaceShade(layer)
-                    override fun surfaceTint(layer: Layer): Bitmap? = this@EditorController.surfaceTint(layer)
+                    override fun surfaceModulate(layer: Layer): Bitmap? = this@EditorController.surfaceModulate(layer)
+                    override fun surfaceHighlight(layer: Layer): Bitmap? = this@EditorController.surfaceHighlight(layer)
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {

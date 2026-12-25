@@ -37,10 +37,10 @@ interface LayerAssets {
     fun surfaceRect(layer: Layer): FloatArray? = null
     /** 高分辨率轮廓掩码（alpha 通道，目标空间铺满图层框）：衣物贴合时替代 LUT 网格的粗 occ；null = 用 LUT 自带 occ。 */
     fun surfaceOcc(layer: Layer): Bitmap? = null
-    /** 目标空间明暗蒙版（暗压黑 alpha、亮提白 alpha，全强度）：绘制时按图层 surface 融合强度缩放；null = 不做。 */
-    fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = null
-    /** 低分辨率底布色彩（目标空间）：柔光薄叠，让贴花吃到底布颜色；null = 不做。 */
-    fun surfaceTint(layer: Layer): Bitmap? = null
+    /** 乘性光照图（光照 × 布纹 × 布色温，白=1 不变）：用 MODULATE 叠到贴花，alpha 不受影响。 */
+    fun surfaceModulate(layer: Layer): Bitmap? = null
+    /** 高光图（底布色温 alpha，SCREEN）；null = 不做。 */
+    fun surfaceHighlight(layer: Layer): Bitmap? = null
 }
 
 /**
@@ -456,21 +456,15 @@ object DocRenderer {
                 ((sr[3] * lrow).roundToInt() + 1).coerceIn(1, lut.rows),
             )
             val dstRect = RectF(0f, 0f, bw, bh)
-            // 表面光照融合：底图高频明暗（褶皱/缝隙/凹凸）映到贴花，强度由「表面融合」滑杆控制
-            val sh = assets.surfaceShade(l)
-            if (sh != null && l.shade > 0.001) {
-                val sa = (l.shade.coerceIn(0.0, 1.0) * 255).toInt()
-                canvas.drawBitmap(sh.first, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = sa })
-                canvas.drawBitmap(sh.second, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                    alpha = sa; blendMode = BlendMode.SCREEN
+            // 乘性光照：墨色 × 底图光照 × 布纹 × 布色温（MODULATE 保住贴花自身的透明边界，无矩形光斑）
+            assets.surfaceModulate(l)?.let { m ->
+                canvas.drawBitmap(m, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    blendMode = BlendMode.MODULATE
                 })
             }
-            // 底布色彩渗透：低分辨率布色柔光薄叠（弱，只取色温；强度同「表面融合」）
-            val tint = assets.surfaceTint(l)
-            if (tint != null && l.shade > 0.001) {
-                canvas.drawBitmap(tint, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                    alpha = (l.shade.coerceIn(0.0, 1.0) * 0.55f * 255).toInt()
-                    blendMode = BlendMode.SOFT_LIGHT
+            assets.surfaceHighlight(l)?.let { hi ->
+                canvas.drawBitmap(hi, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    blendMode = BlendMode.SCREEN
                 })
             }
             // 轮廓/物体遮挡：按当前位置从场景场重算的高分辨率蒙版
