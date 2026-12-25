@@ -686,9 +686,14 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         }.start()
     }
 
-    /** 当前图层是否参与实时贴合（有场景场、且不是底图本身）。 */
+    /** 文字编辑中（输入框开着）：这层文字暂按普通平面显示，避免边打字边扭曲。 */
+    override fun isTextEditing(layer: Layer): Boolean = textEntrySnap != null && doc.activeId == layer.id
+
+    /** 当前图层是否参与实时贴合（有场景场、且不是底图本身；图片和文字都可以）。 */
     fun isFittedLayer(l: Layer?): Boolean =
-        l != null && sceneField != null && l.kind == LayerKind.IMAGE && l.id != visibleImageLayers().firstOrNull()?.id
+        l != null && sceneField != null &&
+            (l.kind == LayerKind.IMAGE || l.kind == LayerKind.TEXT) &&
+            l.id != visibleImageLayers().firstOrNull()?.id
 
     /**
      * 元素当前在画布里的四角 → 映射回底图像素四角 → 从场景场实时重算贴合。

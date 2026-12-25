@@ -41,6 +41,8 @@ interface LayerAssets {
     fun surfaceModulate(layer: Layer): Bitmap? = null
     /** 是否柔化贴花自带的深色描边（不改原文件，只在贴合渲染时用处理过的副本）。 */
     fun softOutline(layer: Layer): Boolean = false
+    /** 文字是否正在输入中（输入时按普通平面显示，避免边打字边扭曲；导出恒为 false）。 */
+    fun isTextEditing(layer: Layer): Boolean = false
     /** 高光图（底布色温 alpha，SCREEN）；null = 不做。 */
     fun surfaceHighlight(layer: Layer): Bitmap? = null
 }
@@ -256,7 +258,9 @@ object DocRenderer {
             if (!m.setPolyToPoly(src, 0, dst, 0, 4)) continue
             val lut = assets.surfaceLut(l)
             canvas.save()
-            if (lut != null && l.kind == LayerKind.IMAGE) {
+            if (lut != null && (l.kind == LayerKind.IMAGE ||
+                        (l.kind == LayerKind.TEXT && !assets.isTextEditing(l)))
+            ) {
                 canvas.concat(m)
                 drawSurfaceLutLayer(canvas, l, bw, bh, lut, assets, preview)
             } else {
@@ -381,6 +385,25 @@ object DocRenderer {
         return pair
     }
 
+    // 文字层贴合用的透明位图缓存（按图层 id + 文字规格 + 框尺寸；文字内容是活数据，改字即失效重渲）
+    private class TextBmpEntry(val spec: TextSpec?, val w: Float, val h: Float, val bmp: Bitmap)
+    private val textBmps = HashMap<String, TextBmpEntry>()
+
+    private fun textBitmap(l: Layer, bw: Float, bh: Float): Bitmap? {
+        val key = l.id
+        val hit = textBmps[key]
+        if (hit != null && hit.spec == l.text && hit.w == bw && hit.h == bh) return hit.bmp
+        val tw = bw.roundToInt().coerceIn(16, 1600)
+        val th = bh.roundToInt().coerceIn(16, 1600)
+        val b = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        drawTextLayer(c, l, tw.toFloat(), th.toFloat(), p)
+        if (textBmps.size > 6) textBmps.clear()
+        textBmps[key] = TextBmpEntry(l.text, bw, bh, b)
+        return b
+    }
+
     // 描边弱化副本缓存（按源位图身份；只改副本，不碰用户原图）
     private var softSrc: Bitmap? = null
     private var softOut: Bitmap? = null
@@ -430,7 +453,7 @@ object DocRenderer {
         canvas: Canvas, l: Layer, bw: Float, bh: Float,
         lut: SurfaceLut, assets: LayerAssets, preview: Boolean,
     ) {
-        val raw = assets.bitmapFor(l) ?: return
+        val raw = (if (l.kind == LayerKind.TEXT) textBitmap(l, bw, bh) else assets.bitmapFor(l)) ?: return
         val bmp = if (assets.softOutline(l)) softenedOutline(raw) else raw
         val (occMask, shadowMask) = lutBitmaps(lut)
         val sr = assets.surfaceRect(l) ?: floatArrayOf(0f, 0f, 1f, 1f)
