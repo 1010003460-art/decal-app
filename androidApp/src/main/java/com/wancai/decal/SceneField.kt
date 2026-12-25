@@ -48,6 +48,38 @@ class SceneField(
         val s = shade ?: return@let a
         boxBlurF(a, s.gw, s.gh, 5)
     }
+    /**
+     * 折边/翻折的「前景遮挡带」：底图里强明暗边 + 暗侧（领口翻折、门襟、深褶压痕），
+     * 在这些位置把贴花 alpha 削掉一部分，露出底图，形成「前层布压在图案前面」的层次。
+     * 只由底图真实明暗算，不生成像素；强度随表面融合滑杆。
+     */
+    private val foldCut: FloatArray? = shade?.let { s ->
+        val lumS = boxBlurF(s.lum, s.gw, s.gh, 1)
+        val a = FloatArray(s.gw * s.gh)
+        val hf = hfField
+        for (y in 1 until s.gh - 1) for (x in 1 until s.gw - 1) {
+            val gx = lumS[y * s.gw + x + 1] - lumS[y * s.gw + x - 1]
+            val gy = lumS[(y + 1) * s.gw + x] - lumS[(y - 1) * s.gw + x]
+            val g = kotlin.math.sqrt(gx * gx + gy * gy)
+            val dark = hf?.get(y * s.gw + x) ?: 1f
+            val edge = ((g - 0.022f) / 0.075f).coerceIn(0f, 1f)
+            val shadeSide = ((0.98f - dark) / 0.30f).coerceIn(0f, 1f)
+            a[y * s.gw + x] = edge * shadeSide
+        }
+        boxBlurF(a, s.gw, s.gh, 2)
+    }
+
+    private fun sampleField(a: FloatArray, sx: Float, sy: Float): Float {
+        val s = shade ?: return 0f
+        val fx = sx.coerceIn(0f, s.gw - 1.001f)
+        val fy = sy.coerceIn(0f, s.gh - 1.001f)
+        val x0 = fx.toInt(); val y0 = fy.toInt()
+        val tx = fx - x0; val ty = fy - y0
+        val x1 = (x0 + 1).coerceAtMost(s.gw - 1); val y1 = (y0 + 1).coerceAtMost(s.gh - 1)
+        val v = a[y0 * s.gw + x0] * (1 - tx) + a[y0 * s.gw + x1] * tx
+        val w = a[y1 * s.gw + x0] * (1 - tx) + a[y1 * s.gw + x1] * tx
+        return v * (1 - ty) + w * ty
+    }
 
     /** 可分离盒式模糊（浮点数组版，边界夹取）。 */
     private fun boxBlurF(src: FloatArray, gw: Int, gh: Int, r: Int): FloatArray {
@@ -310,16 +342,25 @@ class SceneField(
         val modB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(modPx, 0, mw, 0, 0, mw, mh) }
         val lightB = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(lightPx, 0, mw, 0, 0, mw, mh) }
 
-        // 高分辨率轮廓蒙版：按当前 quad 反查底图语义掩码
+        // 高分辨率轮廓蒙版：语义掩码 × 折边前景遮挡（领口/门襟/深褶压在图案前）
         val os = if (fast) 96 else 256
         val occPx = IntArray(os * os) { Color.WHITE }
-        if (hasSem) {
+        val fc = foldCut
+        val shd = shade
+        if (hasSem || (fc != null && shd != null)) {
             for (j in 0 until os) {
                 val t = (j + 0.5) / os
                 for (i in 0 until os) {
                     val s = (i + 0.5) / os
                     val p = h.map(s, t) ?: continue
-                    occPx[j * os + i] = Color.argb((occAt(p.x, p.y) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
+                    var occ = occAt(p.x, p.y)
+                    if (fc != null && shd != null) {
+                        val sx = p.x.toFloat() * shd.gw / photoW - 0.5f
+                        val sy = p.y.toFloat() * shd.gh / photoH - 0.5f
+                        val cut = sampleField(fc, sx, sy) * 0.95f * shadeStrength
+                        occ *= (1f - cut.coerceIn(0f, 0.90f))
+                    }
+                    occPx[j * os + i] = Color.argb((occ * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
                 }
             }
         }
