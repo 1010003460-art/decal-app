@@ -39,6 +39,8 @@ interface LayerAssets {
     fun surfaceOcc(layer: Layer): Bitmap? = null
     /** 乘性光照图（光照 × 布纹 × 布色温，白=1 不变）：用 MODULATE 叠到贴花，alpha 不受影响。 */
     fun surfaceModulate(layer: Layer): Bitmap? = null
+    /** 是否柔化贴花自带的深色描边（不改原文件，只在贴合渲染时用处理过的副本）。 */
+    fun softOutline(layer: Layer): Boolean = false
     /** 高光图（底布色温 alpha，SCREEN）；null = 不做。 */
     fun surfaceHighlight(layer: Layer): Bitmap? = null
 }
@@ -379,11 +381,57 @@ object DocRenderer {
         return pair
     }
 
+    // 描边弱化副本缓存（按源位图身份；只改副本，不碰用户原图）
+    private var softSrc: Bitmap? = null
+    private var softOut: Bitmap? = null
+
+    /** 把贴花自带的深色外描边向主体色靠拢并降 alpha，去掉「贴纸描边」感；不改原位图。 */
+    private fun softenedOutline(src: Bitmap): Bitmap {
+        if (softSrc === src && softOut != null) return softOut!!
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        // 主体色 = 非透明像素里亮度最高的那批（描边比主体暗）
+        var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var mainN = 0
+        for (c in px) {
+            val a = (c ushr 24) and 0xFF
+            if (a < 128) continue
+            val lum = 0.2126 * ((c ushr 16) and 0xFF) + 0.7152 * ((c ushr 8) and 0xFF) + 0.0722 * (c and 0xFF)
+            if (lum > 150) {
+                sumR += (c ushr 16) and 0xFF; sumG += (c ushr 8) and 0xFF; sumB += c and 0xFF; mainN++
+            }
+        }
+        if (mainN == 0) { softSrc = src; softOut = src; return src }
+        val mr = (sumR / mainN).toFloat(); val mg = (sumG / mainN).toFloat(); val mb = (sumB / mainN).toFloat()
+        val mainLum = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb
+        for (i in px.indices) {
+            val c = px[i]
+            val a = (c ushr 24) and 0xFF
+            if (a < 128) continue
+            val r = ((c ushr 16) and 0xFF).toFloat()
+            val g = ((c ushr 8) and 0xFF).toFloat()
+            val b = (c and 0xFF).toFloat()
+            val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            // 比主体暗 25% 以上视为描边：色向主体靠 80%，alpha 降到 45%，像印上去的深墨边而非贴纸边
+            val t = ((mainLum * 0.75f - lum) / (mainLum * 0.55f)).coerceIn(0f, 1f)
+            if (t <= 0f) continue
+            val nr = r + (mr - r) * 0.80f * t
+            val ng = g + (mg - g) * 0.80f * t
+            val nb = b + (mb - b) * 0.80f * t
+            val na = (a * (1f - 0.55f * t)).toInt().coerceIn(0, 255)
+            px[i] = (na shl 24) or ((nr.toInt().coerceIn(0, 255)) shl 16) or ((ng.toInt().coerceIn(0, 255)) shl 8) or nb.toInt().coerceIn(0, 255)
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(px, 0, w, 0, 0, w, h) }
+        softSrc = src; softOut = out
+        return out
+    }
+
     private fun drawSurfaceLutLayer(
         canvas: Canvas, l: Layer, bw: Float, bh: Float,
         lut: SurfaceLut, assets: LayerAssets, preview: Boolean,
     ) {
-        val bmp = assets.bitmapFor(l) ?: return
+        val raw = assets.bitmapFor(l) ?: return
+        val bmp = if (assets.softOutline(l)) softenedOutline(raw) else raw
         val (occMask, shadowMask) = lutBitmaps(lut)
         val sr = assets.surfaceRect(l) ?: floatArrayOf(0f, 0f, 1f, 1f)
         val n = if (preview) MESH_PREVIEW else MESH_EXPORT

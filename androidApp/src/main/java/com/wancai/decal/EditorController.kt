@@ -648,6 +648,14 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     override fun surfaceRect(layer: Layer): FloatArray? = null
     override fun surfaceOcc(layer: Layer): Bitmap? = sceneFitFor(layer)?.occ
     override fun surfaceModulate(layer: Layer): Bitmap? = sceneFitFor(layer)?.mod
+    /** 柔化贴花深色描边：默认开，效果面板「柔化描边」可关。 */
+    var softOutlineOn: Boolean = true
+        private set
+    override fun softOutline(layer: Layer): Boolean = softOutlineOn
+    fun setSoftOutline(on: Boolean) {
+        softOutlineOn = on
+        onStageInvalidate?.invoke()
+    }
     override fun surfaceHighlight(layer: Layer): Bitmap? = sceneFitFor(layer)?.light
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
@@ -1500,6 +1508,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     override fun surfaceOcc(layer: Layer): Bitmap? = this@EditorController.surfaceOcc(layer)
                     override fun surfaceModulate(layer: Layer): Bitmap? = this@EditorController.surfaceModulate(layer)
                     override fun surfaceHighlight(layer: Layer): Bitmap? = this@EditorController.surfaceHighlight(layer)
+                    override fun softOutline(layer: Layer): Boolean = this@EditorController.softOutline(layer)
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {

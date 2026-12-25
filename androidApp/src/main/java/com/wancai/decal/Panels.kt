@@ -79,6 +79,7 @@ class SheetHost(
     private lateinit var swOccl: SwitchView
     private lateinit var swDepth: SwitchView
     private lateinit var swBlack: SwitchView
+    private lateinit var swOutline: SwitchView
 
     // ---------------- 混合 ----------------
     private lateinit var blendCurrentTv: TextView
@@ -424,6 +425,13 @@ class SheetHost(
         body.addView(listRow("black", "贴图去黑", "均匀黑底商品图 · 手动处理，透明 PNG 不受影响", trailing = swBlack))
         body.addView(divider())
 
+        swOutline = SwitchView(host, ctrl.softOutlineOn) { on ->
+            ctrl.setSoftOutline(on)
+            refreshEffects()
+        }
+        body.addView(listRow("outline", "柔化描边", "把贴花自带深色外描边融入图案 · 不改原图，可随时关回", trailing = swOutline))
+        body.addView(divider())
+
         val fitBtn = host.miniButton("识别场景") {
             ctrl.autoFitLayers()
             cb.onRequestClose()
@@ -440,6 +448,7 @@ class SheetHost(
         swOccl.checked = ctrl.occlOn
         swDepth.checked = ctrl.depthPreviewOn
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
+        if (::swOutline.isInitialized) swOutline.checked = ctrl.softOutlineOn
     }
 
     // ================================================================ 美颜与五官
