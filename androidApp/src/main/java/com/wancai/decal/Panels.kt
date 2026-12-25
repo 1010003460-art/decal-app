@@ -81,6 +81,7 @@ class SheetHost(
     private lateinit var swBlack: SwitchView
     private lateinit var swOutline: SwitchView
     private lateinit var swOccClip: SwitchView
+    private lateinit var fitSubTv: TextView
 
     // ---------------- 混合 ----------------
     private lateinit var blendCurrentTv: TextView
@@ -299,6 +300,7 @@ class SheetHost(
         trailing: View? = null, value: String? = null, chev: Boolean = false,
         iconTint: Int = 0xFF9BD8FF.toInt(),
         onClick: (() -> Unit)? = null,
+        subOut: ((TextView) -> Unit)? = null,
     ): LinearLayout {
         val row = LinearLayout(host).apply {
             orientation = HORIZONTAL
@@ -316,7 +318,7 @@ class SheetHost(
         tb.addView(host.tv(sub, 10.5f, 0xFF6E7789.toInt()).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-        }, lp(WC, WC, t = dp(2f)))
+        }.also { subOut?.invoke(it) }, lp(WC, WC, t = dp(2f)))
         row.addView(tb, lp(0, WC, 1f, l = dp(9f), r = dp(6f)))
         if (value != null) row.addView(host.valueChip(value))
         if (trailing != null) row.addView(trailing, lp(WC, WC, l = dp(4f)))
@@ -444,8 +446,23 @@ class SheetHost(
             ctrl.autoFitLayers()
             cb.onRequestClose()
         }
-        body.addView(listRow("fit", "场景贴合", "识别底图光影/凹凸/缝隙/褶皱/转角/物体一次 · 之后任意元素自由拖动实时贴合", trailing = fitBtn))
+        body.addView(listRow("fit", "场景贴合", fitSubText(), trailing = fitBtn, subOut = { fitSubTv = it }))
+        body.addView(LinearLayout(host).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14f), dp(2f), dp(14f), dp(8f))
+            addView(host.tv("选中图片后可手动指定底图", 10f, 0xFF6E7789.toInt()), lp(0, WC, 1f, r = dp(6f)))
+            addView(host.miniButton("设为底图") { ctrl.setBaseImage(ctrl.activeElement()?.id) }, lp(WC, WC))
+        })
         return root
+    }
+
+    private fun fitSubText(): String {
+        val base = ctrl.baseImageLayer()
+        return if (base == null)
+            "底图 = 最底层图片图层 · 导入底图照片后，再放贴图或文字"
+        else
+            "当前底图「${base.name}」· 上方贴图/文字实时贴合，可点「设为底图」更换"
     }
 
     private fun refreshEffects() {
@@ -458,6 +475,7 @@ class SheetHost(
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
         if (::swOutline.isInitialized) swOutline.checked = ctrl.softOutlineOn
         if (::swOccClip.isInitialized) swOccClip.checked = ctrl.occClipOn
+        if (::fitSubTv.isInitialized) fitSubTv.text = fitSubText()
     }
 
     // ================================================================ 美颜与五官

@@ -669,11 +669,12 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
     fun ensureSceneField(force: Boolean = false) {
-        val base = visibleImageLayers().firstOrNull() ?: return
+        val base = baseImageLayer() ?: return
         val bmp = bitmaps[base.id] ?: return
+        if (sceneLoading) return
         if (!force && sceneFor === bmp) return
-        if (sceneLoading && sceneFor === bmp) return
         sceneLoading = true
+        sceneField = null
         Thread {
             val sf = try { model.analyzeScene(bmp) } catch (e: Exception) {
                 android.util.Log.w("Decal", "scene analyze failed", e); null
@@ -682,7 +683,14 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             sceneFor = bmp
             sceneLoading = false
             synchronized(sceneFitCache) { sceneFitCache.clear() }
-            if (sf != null) main.post { onStageInvalidate?.invoke(); notifyUi() }
+            if (sf != null) main.post {
+                onStageInvalidate?.invoke()
+                notifyUi()
+                toast?.invoke(
+                    if (hasFittableElement()) "场景已识别 · 直接拖动元素即可实时贴合"
+                    else "底图「${base.name}」已识别 · 再导入一张贴图或新建文字即可贴合"
+                )
+            }
         }.start()
     }
 
@@ -693,7 +701,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     fun isFittedLayer(l: Layer?): Boolean =
         l != null && sceneField != null &&
             (l.kind == LayerKind.IMAGE || l.kind == LayerKind.TEXT) &&
-            l.id != visibleImageLayers().firstOrNull()?.id
+            l.id != baseImageLayer()?.id
 
     /**
      * 元素当前在画布里的四角 → 映射回底图像素四角 → 从场景场实时重算贴合。
@@ -701,7 +709,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
      */
     private fun sceneFitFor(l: Layer): SceneField.Fit? {
         val sf = sceneField ?: return null
-        val base = visibleImageLayers().firstOrNull() ?: return null
+        val base = baseImageLayer() ?: return null
         if (l.id == base.id || l.quad.size != 4 || base.quad.size != 4) return null
         val key = l.quad.joinToString("|") { "${it.x.roundToInt()},${it.y.roundToInt()}" } +
             "|" + gestureActive + "|" + l.shade + "|" + occClipOn
@@ -726,15 +734,53 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private fun visibleImageLayers(): List<Layer> =
         doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
 
+    /** 底图 = 最底层可见图片图层；可用「图层 → 置底」切换。 */
+    fun baseImageLayer(): Layer? = visibleImageLayers().firstOrNull()
+
+    /** 底图之上是否已有可贴合的元素（图片或文字）。 */
+    private fun hasFittableElement(): Boolean {
+        val baseId = baseImageLayer()?.id
+        return doc.renderOrder().any {
+            it.id != baseId && isVisibleEffective(it) &&
+                (it.kind == LayerKind.IMAGE || it.kind == LayerKind.TEXT)
+        }
+    }
+
     /** 识别底图场景（深度/光影/衣物/缝隙/转角），完成后任意元素自由拖动即实时贴合。 */
     fun autoFitLayers() {
-        if (visibleImageLayers().size < 2) {
-            toast?.invoke("先导入底图照片 + 至少一张贴图，再识别场景")
+        val base = baseImageLayer()
+        if (base == null) {
+            toast?.invoke("先导入一张底图照片（最底层图片图层），再放贴图或文字")
             return
         }
-        toast?.invoke("正在识别底图光影与凹凸… 首次约几秒")
-        ensureSceneField(force = sceneField == null)
-        if (sceneField != null) toast?.invoke("场景已识别 · 直接拖动元素即可实时贴合")
+        toast?.invoke("正在识别底图「${base.name}」的光影与凹凸… 首次约几秒")
+        ensureSceneField(force = true)
+    }
+
+    /** 手动指定底图：把选中的图片图层移到最底层并重跑场景识别。 */
+    fun setBaseImage(id: String?) {
+        val l = id?.let { doc.byId(it) }
+        if (l == null || l.kind != LayerKind.IMAGE || !bitmaps.containsKey(l.id)) {
+            toast?.invoke("先选中一张图片图层，再设为底图")
+            return
+        }
+        if (!isVisibleEffective(l)) {
+            toast?.invoke("「${l.name}」被隐藏了 · 先显示它再设为底图")
+            return
+        }
+        if (baseImageLayer()?.id == l.id) {
+            toast?.invoke("「${l.name}」已是底图 · 重新识别中")
+            ensureSceneField(force = true)
+            return
+        }
+        val before = doc.snapshot()
+        doc.dragMove(l.id, null, into = false)
+        doc.activeId = l.id
+        doc.selected = true
+        pushBefore(before, "设「${l.name}」为底图")
+        notifyUi()
+        toast?.invoke("已把「${l.name}」设为底图 · 正在识别场景")
+        ensureSceneField(force = true)
     }
 
     // ---------------------------------------------------------------- 文字
@@ -1013,8 +1059,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         pushBefore(before, "添加 ${loaded.size} 张图片")
         // 新导入的图片成为美颜目标：后台先做一次人像分析，打开美颜面板时即可用
         ids.firstOrNull()?.let { id -> doc.byId(id)?.let { ensureLayerBeauty(it) } }
-        // 有底图 + 贴图时，后台识别一次底图场景场；之后拖动元素实时贴合
-        if (visibleImageLayers().size >= 2) ensureSceneField()
+        // 有底图图层就后台识别场景场，避免只导入一张时点「识别场景」反复提示补图
+        if (visibleImageLayers().isNotEmpty()) ensureSceneField()
         notifyUi()
     }
 
