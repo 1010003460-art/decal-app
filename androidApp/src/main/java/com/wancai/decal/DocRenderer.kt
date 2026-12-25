@@ -39,6 +39,8 @@ interface LayerAssets {
     fun surfaceOcc(layer: Layer): Bitmap? = null
     /** 目标空间明暗蒙版（暗压黑 alpha、亮提白 alpha，全强度）：绘制时按图层 surface 融合强度缩放；null = 不做。 */
     fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = null
+    /** 低分辨率底布色彩（目标空间）：柔光薄叠，让贴花吃到底布颜色；null = 不做。 */
+    fun surfaceTint(layer: Layer): Bitmap? = null
 }
 
 /**
@@ -392,8 +394,24 @@ object DocRenderer {
         val maskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
         }
+        // ---- 凹凸位移：LUT 带的位移场按双线性插值，把目标网格点沿褶皱坡度推出去 ----
+        val shf = lut.shift
+        val shiftK = l.shade.coerceIn(0.0, 1.0).toFloat()
+        fun shifted(s: Float, t: Float): Pair<Float, Float> {
+            if (shf == null || shiftK <= 0.001f) return s to t
+            val fx = s.coerceIn(0f, 1f) * (lut.cols - 1)
+            val fy = t.coerceIn(0f, 1f) * (lut.rows - 1)
+            val x0 = fx.toInt().coerceIn(0, lut.cols - 2); val y0 = fy.toInt().coerceIn(0, lut.rows - 2)
+            val tx = fx - x0; val ty = fy - y0
+            val i00 = (y0 * lut.cols + x0) * 2; val i10 = i00 + 2
+            val i01 = ((y0 + 1) * lut.cols + x0) * 2; val i11 = i01 + 2
+            val dx = (shf[i00] * (1 - tx) + shf[i10] * tx) * (1 - ty) + (shf[i01] * (1 - tx) + shf[i11] * tx) * ty
+            val dy = (shf[i00 + 1] * (1 - tx) + shf[i10 + 1] * tx) * (1 - ty) + (shf[i01 + 1] * (1 - tx) + shf[i11 + 1] * tx) * ty
+            return (s + dx * shiftK) to (t + dy * shiftK)
+        }
         val pad = 2f
-        val sc = canvas.saveLayer(RectF(-pad, -pad, bw + pad, bh + pad), layerPaint)
+        val ex = 0.03f * bw; val ey = 0.03f * bh
+        val sc = canvas.saveLayer(RectF(-pad - ex, -pad - ey, bw + pad + ex, bh + pad + ey), layerPaint)
         try {
             for (j in 0 until n) {
                 val t0 = j.toFloat() / n; val t1 = (j + 1).toFloat() / n
@@ -410,14 +428,21 @@ object DocRenderer {
                     src4[2] = p10[0] * bmp.width; src4[3] = p10[1] * bmp.height
                     src4[4] = p11[0] * bmp.width; src4[5] = p11[1] * bmp.height
                     src4[6] = p01[0] * bmp.width; src4[7] = p01[1] * bmp.height
-                    dst4[0] = s0 * bw; dst4[1] = t0 * bh
-                    dst4[2] = s1 * bw; dst4[3] = t0 * bh
-                    dst4[4] = s1 * bw; dst4[5] = t1 * bh
-                    dst4[6] = s0 * bw; dst4[7] = t1 * bh
+                    val d00 = shifted(s0, t0); val d10 = shifted(s1, t0)
+                    val d11 = shifted(s1, t1); val d01 = shifted(s0, t1)
+                    dst4[0] = d00.first * bw; dst4[1] = d00.second * bh
+                    dst4[2] = d10.first * bw; dst4[3] = d10.second * bh
+                    dst4[4] = d11.first * bw; dst4[5] = d11.second * bh
+                    dst4[6] = d01.first * bw; dst4[7] = d01.second * bh
                     val tileM = Matrix()
                     if (!tileM.setPolyToPoly(src4, 0, dst4, 0, 4)) continue
                     canvas.save()
-                    canvas.clipRect(s0 * bw - 0.75f, t0 * bh - 0.75f, s1 * bw + 0.75f, t1 * bh + 0.75f)
+                    // clip 取位移后四角的外接框（+0.75px 外扩压掉相邻片细缝）
+                    val cx0 = minOf(dst4[0], dst4[2], dst4[4], dst4[6]) - 0.75f
+                    val cy0 = minOf(dst4[1], dst4[3], dst4[5], dst4[7]) - 0.75f
+                    val cx1 = maxOf(dst4[0], dst4[2], dst4[4], dst4[6]) + 0.75f
+                    val cy1 = maxOf(dst4[1], dst4[3], dst4[5], dst4[7]) + 0.75f
+                    canvas.clipRect(cx0, cy0, cx1, cy1)
                     canvas.concat(tileM)
                     canvas.drawBitmap(bmp, 0f, 0f, cellPaint)
                     canvas.restore()
@@ -438,6 +463,14 @@ object DocRenderer {
                 canvas.drawBitmap(sh.first, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = sa })
                 canvas.drawBitmap(sh.second, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
                     alpha = sa; blendMode = BlendMode.SCREEN
+                })
+            }
+            // 底布色彩渗透：低分辨率布色柔光薄叠（弱，只取色温；强度同「表面融合」）
+            val tint = assets.surfaceTint(l)
+            if (tint != null && l.shade > 0.001) {
+                canvas.drawBitmap(tint, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = (l.shade.coerceIn(0.0, 1.0) * 0.45f * 255).toInt()
+                    blendMode = BlendMode.SOFT_LIGHT
                 })
             }
             // 轮廓/物体遮挡：按当前位置从场景场重算的高分辨率蒙版

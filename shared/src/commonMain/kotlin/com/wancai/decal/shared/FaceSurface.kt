@@ -35,6 +35,12 @@ class SurfaceLut(
     val rgba: FloatArray,
     /** 三角网格落在贴花框内的采样点比例（0..1） */
     val coverage: Double,
+    /**
+     * 可选的「凹凸位移场」：每个网格顶点在贴花框归一化坐标里的偏移 (dx, dy)，
+     * 长度 cols*rows*2。绘制时把目标顶点沿它平移，让纹路被褶皱「拉/挤」出弯曲；
+     * null = 不做位移（旧的人脸 / 平面 LUT 不受影响）。
+     */
+    val shift: FloatArray? = null,
 ) {
     /** 覆盖率够不够当主来源（不足则上层回退深度 B）。 */
     val usable: Boolean get() = coverage >= FaceSurface.minCoverage

@@ -648,6 +648,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     override fun surfaceRect(layer: Layer): FloatArray? = null
     override fun surfaceOcc(layer: Layer): Bitmap? = sceneFitFor(layer)?.occ
     override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = sceneFitFor(layer)?.let { it.dark to it.light }
+    override fun surfaceTint(layer: Layer): Bitmap? = sceneFitFor(layer)?.tint
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
     fun ensureSceneField(force: Boolean = false) {
@@ -693,7 +694,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         if (photoQuad.size != 4) return null
         val fit = sf.fit(photoQuad, gestureActive) ?: return null
         synchronized(sceneFitCache) {
-            if (sceneFitCache.size > 12) sceneFitCache.clear()
+            if (sceneFitCache.size > 6) sceneFitCache.clear()
             sceneFitCache[key] = fit
         }
         return fit
@@ -1498,6 +1499,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
                     override fun surfaceRect(layer: Layer): FloatArray? = this@EditorController.surfaceRect(layer)
                     override fun surfaceOcc(layer: Layer): Bitmap? = this@EditorController.surfaceOcc(layer)
                     override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = this@EditorController.surfaceShade(layer)
+                    override fun surfaceTint(layer: Layer): Bitmap? = this@EditorController.surfaceTint(layer)
                 }
                 DocRenderer.drawDoc(c, doc, projectW, projectH, RectF(0f, 0f, w.toFloat(), h.toFloat()), expAssets, preview = false)
                 val saved = try {
