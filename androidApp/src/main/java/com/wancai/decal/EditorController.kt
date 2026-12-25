@@ -25,7 +25,6 @@ import com.wancai.decal.shared.Homography
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
 import com.wancai.decal.shared.Pt
-import com.wancai.decal.shared.CutStroke
 import com.wancai.decal.shared.RetouchParams
 import com.wancai.decal.shared.SurfaceLut
 import com.wancai.decal.shared.TextSpec
@@ -592,6 +591,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     fun beginGesture() {
         gestureBefore = doc.snapshot()
         gesturePushed = false
+        gestureActive = true
+        synchronized(sceneFitCache) { sceneFitCache.clear() }
     }
 
     fun commitGesture(label: String) {
@@ -612,6 +613,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     fun endGesture() {
         gestureBefore = null
         gesturePushed = false
+        gestureActive = false
+        synchronized(sceneFitCache) { sceneFitCache.clear() }
         onHistoryChanged?.invoke()
         onStageInvalidate?.invoke()
     }
@@ -634,377 +637,80 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         toast?.invoke("「${it.name}」层级已调整" + (if (into) " · 已放入文件夹" else ""))
     }
 
-    // ---- 人体含人脸/头部的曲面贴合：识别结果按图层 id 缓存，交给 DocRenderer 网格分片绘制 ----
-    private data class HumanFit(
-        val fit: DecalModel.SurfaceFit,
-        val kind: String, // "face" / "clothes"
-    )
-    @Volatile private var autoFitBusy = false
-    private var humanCache: Pair<Bitmap, List<HumanFit>>? = null
-    private var autoFitCache: Pair<Bitmap, DecalModel.AutoFit?>? = null
-    private val surfaceLuts = HashMap<String, SurfaceLut>()
-    /** 等比适配后 LUT 上的取样子矩形 [u0,v0,u1,v1]（按图层 id）。 */
-    private val surfaceRects = HashMap<String, FloatArray>()
-    /** 高分辨率轮廓蒙版（alpha，目标空间）；只有衣物贴合层有。 */
-    private val surfaceOccs = HashMap<String, Bitmap>()
-    /** 目标空间明暗蒙版（暗、亮两张 alpha 图）。 */
-    private val surfaceShades = HashMap<String, Pair<Bitmap, Bitmap>>()
-    /** 手动贴合吸附用：每层的底图亮度源与照片坐标系里的贴合框（适配器自动带出，不参与渲染）。 */
-    private val shadeSrcByLayer = HashMap<String, ShadeSource>()
-    private val photoQuads = HashMap<String, List<Pt>>()
+    // ---- 场景场：底图识别一次，任何元素自由拖动时按当前 quad 实时重算贴合 ----
+    @Volatile private var sceneField: SceneField? = null
+    @Volatile private var sceneFor: Bitmap? = null
+    @Volatile private var sceneLoading = false
+    @Volatile private var gestureActive = false
+    private val sceneFitCache = HashMap<String, SceneField.Fit>()
 
-    override fun surfaceLut(layer: Layer): SurfaceLut? = surfaceLuts[layer.id]
-    override fun surfaceRect(layer: Layer): FloatArray? = surfaceRects[layer.id]
-    override fun surfaceOcc(layer: Layer): Bitmap? = surfaceOccs[layer.id]
-    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = surfaceShades[layer.id]
+    override fun surfaceLut(layer: Layer): SurfaceLut? = sceneFitFor(layer)?.lut
+    override fun surfaceRect(layer: Layer): FloatArray? = null
+    override fun surfaceOcc(layer: Layer): Bitmap? = sceneFitFor(layer)?.occ
+    override fun surfaceShade(layer: Layer): Pair<Bitmap, Bitmap>? = sceneFitFor(layer)?.let { it.dark to it.light }
 
-    // ---- A. 底图明暗 → 贴花光照融合 ----
-    private class ShadeSource(
-        val lum: FloatArray, val gw: Int, val gh: Int,
-        val integral: DoubleArray, val anchor: Float,
-        val photoW: Int, val photoH: Int,
-    )
-
-    private fun buildShadeSource(base: Bitmap): ShadeSource? {
-        if (base.isRecycled || base.width <= 0) return null
-        // 亮度采样网格 384 宽：保留褶皱边缘的高频明暗（192 宽只剩模糊的团块）
-        val gw = 384
-        val gh = (gw.toDouble() * base.height / base.width).toInt().coerceIn(8, 1024)
-        val small = try { Bitmap.createScaledBitmap(base, gw, gh, true) } catch (e: Exception) { null } ?: return null
-        val px = IntArray(gw * gh)
-        small.getPixels(px, 0, gw, 0, 0, gw, gh)
-        if (small !== base) small.recycle()
-        val lum = FloatArray(gw * gh)
-        for (i in px.indices) {
-            val c = px[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
-            lum[i] = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-        }
-        val w1 = gw + 1
-        val integ = DoubleArray(w1 * (gh + 1))
-        for (y in 0 until gh) {
-            var row = 0.0
-            for (x in 0 until gw) {
-                row += lum[y * gw + x]
-                integ[(y + 1) * w1 + (x + 1)] = integ[y * w1 + (x + 1)] + row
+    /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
+    fun ensureSceneField(force: Boolean = false) {
+        val base = visibleImageLayers().firstOrNull() ?: return
+        val bmp = bitmaps[base.id] ?: return
+        if (!force && sceneFor === bmp) return
+        if (sceneLoading && sceneFor === bmp) return
+        sceneLoading = true
+        Thread {
+            val sf = try { model.analyzeScene(bmp) } catch (e: Exception) {
+                android.util.Log.w("Decal", "scene analyze failed", e); null
             }
-        }
-        val sorted = lum.copyOf().also { it.sort() }
-        val anchor = sorted[(sorted.size * 0.9).toInt().coerceIn(0, sorted.size - 1)].coerceAtLeast(0.05f)
-        return ShadeSource(lum, gw, gh, integ, anchor, base.width, base.height)
+            sceneField = sf
+            sceneFor = bmp
+            sceneLoading = false
+            synchronized(sceneFitCache) { sceneFitCache.clear() }
+            if (sf != null) main.post { onStageInvalidate?.invoke(); notifyUi() }
+        }.start()
     }
 
-    private fun sampleLum(src: ShadeSource, sx: Float, sy: Float): Float {
-        val fx = sx.coerceIn(0f, src.gw - 1.001f)
-        val fy = sy.coerceIn(0f, src.gh - 1.001f)
-        val x0 = fx.toInt(); val y0 = fy.toInt()
-        val tx = fx - x0; val ty = fy - y0
-        val x1 = (x0 + 1).coerceAtMost(src.gw - 1); val y1 = (y0 + 1).coerceAtMost(src.gh - 1)
-        val a = src.lum[y0 * src.gw + x0] * (1 - tx) + src.lum[y0 * src.gw + x1] * tx
-        val b = src.lum[y1 * src.gw + x0] * (1 - tx) + src.lum[y1 * src.gw + x1] * tx
-        return a * (1 - ty) + b * ty
-    }
-
-    private fun boxMean(src: ShadeSource, sx: Float, sy: Float, r: Int): Float {
-        val x0 = (sx - r).toInt().coerceIn(0, src.gw - 1)
-        val x1 = (sx + r).toInt().coerceIn(x0, src.gw - 1)
-        val y0 = (sy - r).toInt().coerceIn(0, src.gh - 1)
-        val y1 = (sy + r).toInt().coerceIn(y0, src.gh - 1)
-        val w = src.gw + 1
-        val sum = src.integral[(y1 + 1) * w + (x1 + 1)] - src.integral[y0 * w + (x1 + 1)] -
-            src.integral[(y1 + 1) * w + x0] + src.integral[y0 * w + x0]
-        return (sum / ((x1 - x0 + 1) * (y1 - y0 + 1))).toFloat()
-    }
+    /** 当前图层是否参与实时贴合（有场景场、且不是底图本身）。 */
+    fun isFittedLayer(l: Layer?): Boolean =
+        l != null && sceneField != null && l.kind == LayerKind.IMAGE && l.id != visibleImageLayers().firstOrNull()?.id
 
     /**
-     * 给贴合层生成目标空间明暗蒙版：
-     *  - 低频项：底图局部均值 / 全图 90 分位（沿用旧 shader 的 0.6 次幂、0.45..1.2 夹取）→ 大区域受光差异
-     *  - 高频项：像素亮度 / 局部均值 → 褶皱、凹凸、缝隙的明暗
-     * 两张蒙版按「全强度」存 alpha，绘制时再乘图层的「表面融合」强度。
+     * 元素当前在画布里的四角 → 映射回底图像素四角 → 从场景场实时重算贴合。
+     * 缓存按「当前 quad + 手势态」作键，拖动时 quad 一变就重算，绝不锁死在旧位置。
      */
-    private fun buildShadeMaps(src: ShadeSource, base: Bitmap, photoQuad: List<Pt>, rect: FloatArray, aspect: Float): Pair<Bitmap, Bitmap>? {
-        val hbox = Homography.solve(photoQuad) ?: return null
-        // v3：按目标空间的真实比例出图（宽 384），保留褶皱级别的细节明暗；
-        // 之前 40×40 的低分辨率网格把褶皱糊成了大片光斑，看起来「脏」而不真实。
-        val mw = 384
-        val mh = (mw / aspect.coerceAtLeast(0.05f)).roundToInt().coerceIn(16, 1024)
-        val dark = IntArray(mw * mh)
-        val light = IntArray(mw * mh)
-        val r = (src.gw / 20).coerceAtLeast(4)  // 局部均值窗口（约 10% 图宽，仅作归一化，不抹掉细节）
-        for (j in 0 until mh) {
-            val t = rect[1] + (j + 0.5f) / mh * (rect[3] - rect[1])
-            for (i in 0 until mw) {
-                val u = rect[0] + (i + 0.5f) / mw * (rect[2] - rect[0])
-                val p = hbox.map(u.toDouble(), t.toDouble()) ?: continue
-                val sx = p.x.toFloat() * src.gw / base.width - 0.5f
-                val sy = p.y.toFloat() * src.gh / base.height - 0.5f
-                val lum = sampleLum(src, sx, sy)
-                val mean = boxMean(src, sx, sy, r).coerceAtLeast(0.03f)
-                // 高频：褶皱/凹凸/接缝的明暗反差（保留锐度，不夹太死）
-                val hf = (lum / mean).coerceIn(0.42f, 1.55f)
-                // 低频：整体受光/阴影（沿用旧 shader 的 0.6 次幂与 0.45..1.2）
-                val low = Math.pow((mean / src.anchor).toDouble().coerceIn(0.15, 1.6), 0.6).toFloat().coerceIn(0.42f, 1.2f)
-                val factor = (low * hf).coerceIn(0.32f, 1.45f)
-                val o = j * mw + i
-                if (factor < 1f) {
-                    dark[o] = Color.argb(((1f - factor) * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
-                } else {
-                    light[o] = Color.argb(((factor - 1f) * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
-                }
-            }
+    private fun sceneFitFor(l: Layer): SceneField.Fit? {
+        val sf = sceneField ?: return null
+        val base = visibleImageLayers().firstOrNull() ?: return null
+        if (l.id == base.id || l.quad.size != 4 || base.quad.size != 4) return null
+        val key = l.quad.joinToString("|") { "${it.x.roundToInt()},${it.y.roundToInt()}" } + "|" + gestureActive
+        synchronized(sceneFitCache) {
+            sceneFitCache[key]?.let { return it }
         }
-        val d = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(dark, 0, mw, 0, 0, mw, mh) }
-        val lt = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888).apply { setPixels(light, 0, mw, 0, 0, mw, mh) }
-        return d to lt
+        val baseH = Homography.solve(base.quad) ?: return null
+        val inv = baseH.inverse ?: return null
+        val photoQuad = l.quad.mapNotNull { p ->
+            val uv = inv.map(p.x, p.y) ?: return@mapNotNull null
+            Pt(uv.x * sf.photoW, uv.y * sf.photoH)
+        }
+        if (photoQuad.size != 4) return null
+        val fit = sf.fit(photoQuad, gestureActive) ?: return null
+        synchronized(sceneFitCache) {
+            if (sceneFitCache.size > 12) sceneFitCache.clear()
+            sceneFitCache[key] = fit
+        }
+        return fit
     }
 
     private fun visibleImageLayers(): List<Layer> =
         doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
 
-    /** 人体（人脸/头部 + 衣物）优先 → 建筑平面兜底；最多 2 张贴图层，贴合后仍是活图层可编辑。 */
+    /** 识别底图场景（深度/光影/衣物/缝隙/转角），完成后任意元素自由拖动即实时贴合。 */
     fun autoFitLayers() {
-        if (autoFitBusy) { toast?.invoke("正在识别贴合，请稍候…"); return }
-        val images = visibleImageLayers()
-        val base = images.firstOrNull()
-        val allStickers = images.drop(1)
-        if (base == null) { toast?.invoke("先导入一张底图照片（图片图层）再自动贴合"); return }
-        if (allStickers.isEmpty()) { toast?.invoke("自动贴合需要底图照片 + 至少一张贴图（图片图层）"); return }
-        val sel = activeElement()
-        // 选中贴图优先，其余按最上层补足，最多 2 张
-        val targets = LinkedHashSet<String>()
-        if (sel != null && allStickers.any { it.id == sel.id }) targets.add(sel.id)
-        for (t in allStickers) if (targets.size >= 2) break else targets.add(t.id)
-        val targetLayers = targets.mapNotNull { doc.byId(it) }
-        val baseBmp = bitmaps[base.id] ?: return
-        humanCache?.let { c -> if (bitmaps.values.none { it === c.first }) humanCache = null }
-        autoFitCache?.let { c -> if (bitmaps.values.none { it === c.first }) autoFitCache = null }
-        autoFitBusy = true
-        toast?.invoke("正在识别人物/衣物… 首次约几秒")
-        Thread {
-            val cached = humanCache?.first === baseBmp
-            val human = if (cached) humanCache!!.second else {
-                val found = ArrayList<HumanFit>()
-                try {
-                    model.detectFaceFit(baseBmp)?.let { f -> found.add(HumanFit(f, "face")) }
-                } catch (e: Exception) { android.util.Log.w("Decal", "facefit failed", e) }
-                try {
-                    model.detectClothesFit(baseBmp)?.let { f -> found.add(HumanFit(f, "clothes")) }
-                } catch (e: Exception) { android.util.Log.w("Decal", "clothesfit failed", e) }
-                humanCache = baseBmp to found
-                found
-            }
-            var building: DecalModel.AutoFit? = null
-            if (human.isEmpty()) {
-                building = if (autoFitCache?.first === baseBmp) autoFitCache!!.second else {
-                    val f = try { model.detectAutoFit(baseBmp) } catch (e: Exception) {
-                        android.util.Log.w("Decal", "autofit failed", e); null
-                    }
-                    autoFitCache = baseBmp to f
-                    f
-                }
-            }
-            main.post {
-                autoFitBusy = false
-                val baseNow = doc.byId(base.id)
-                val map = baseNow?.let { Homography.solve(it.quad) }
-                if (baseNow == null || map == null) {
-                    toast?.invoke("底图几何异常 · 自动贴合失败")
-                    return@post
-                }
-                val photoW = baseNow.bw.takeIf { it > 0.0 } ?: baseBmp.width.toDouble()
-                val photoH = baseNow.bh.takeIf { it > 0.0 } ?: baseBmp.height.toDouble()
-                fun docQuad(q: List<Pt>): List<Pt>? =
-                    q.mapNotNull { map.map(it.x / photoW, it.y / photoH) }.takeIf { it.size == 4 }
-
-                val before = doc.snapshot()
-                var ok = 0
-                val kinds = ArrayList<String>()
-                data class FitSlot(
-                    val layer: Layer, val quad: List<Pt>, val lut: SurfaceLut?, val rect: FloatArray?,
-                    val occ: Bitmap?, val shade: Pair<Bitmap, Bitmap>?, val photoQuad: List<Pt>?,
-                    val shadeSrc: ShadeSource?,
-                )
-                val shadeSrc = if (human.isNotEmpty()) buildShadeSource(baseBmp) else null
-                val slots: List<FitSlot> = if (human.isNotEmpty()) {
-                    targetLayers.take(2).mapIndexedNotNull { idx, t ->
-                        val h = human.getOrNull(idx) ?: return@mapIndexedNotNull null
-                        val box = docQuad(h.fit.quad) ?: return@mapIndexedNotNull null
-                        // 等比内接：贴图按自身宽高比放进贴合框，居中并留 8% 边，避免宽贴图被拉成竖条
-                        fun d(a: Pt, b: Pt) = hypot(b.x - a.x, b.y - a.y)
-                        val wd = (d(box[0], box[1]) + d(box[3], box[2])) / 2.0
-                        val hd = (d(box[0], box[3]) + d(box[1], box[2])) / 2.0
-                        if (wd <= 1e-6 || hd <= 1e-6) return@mapIndexedNotNull null
-                        val aspect = if (t.bh > 0) t.bw / t.bh else 1.0
-                        val margin = 0.92
-                        val wf: Double; val hf: Double
-                        if (aspect > wd / hd) { wf = margin; hf = margin * (wd / aspect) / hd }
-                        else { hf = margin; wf = margin * (aspect * hd) / wd }
-                        val u0 = (1 - wf) / 2; val v0 = (1 - hf) / 2
-                        val hbox = Homography.solve(box) ?: return@mapIndexedNotNull null
-                        val sub = listOf(
-                            Pt(u0, v0), Pt(u0 + wf, v0), Pt(u0 + wf, v0 + hf), Pt(u0, v0 + hf),
-                        ).mapNotNull { hbox.map(it.x, it.y) }
-                        if (sub.size != 4) return@mapIndexedNotNull null
-                        val rect = floatArrayOf(u0.toFloat(), v0.toFloat(), (u0 + wf).toFloat(), (v0 + hf).toFloat())
-                        val subW = (d(sub[0], sub[1]) + d(sub[3], sub[2])) / 2
-                        val subH = (d(sub[0], sub[3]) + d(sub[1], sub[2])) / 2
-                        val docAspect = if (subH > 1e-6) (subW / subH).toFloat() else 1f
-                        val shade = shadeSrc?.let { s ->
-                            try { buildShadeMaps(s, baseBmp, h.fit.quad, rect, docAspect) } catch (e: Exception) {
-                                android.util.Log.w("Decal", "shade maps failed", e); null
-                            }
-                        }
-                        // 高分辨率轮廓蒙版原本铺满整框：按等比内接子矩形裁出对应一块再挂到图层上
-                        val occSub = h.fit.occ?.let { full ->
-                            val ox0 = (rect[0] * full.width).roundToInt().coerceIn(0, full.width - 1)
-                            val oy0 = (rect[1] * full.height).roundToInt().coerceIn(0, full.height - 1)
-                            val ox1 = (rect[2] * full.width).roundToInt().coerceIn(ox0 + 1, full.width)
-                            val oy1 = (rect[3] * full.height).roundToInt().coerceIn(oy0 + 1, full.height)
-                            try { Bitmap.createBitmap(full, ox0, oy0, ox1 - ox0, oy1 - oy0) } catch (e: Exception) { full }
-                        }
-                        kinds.add(h.kind)
-                        FitSlot(t, sub, h.fit.lut, rect, occSub, shade, h.fit.quad, shadeSrc)
-                    }
-                } else {
-                    val q = building?.let { docQuad(it.quad) } ?: emptyList()
-                    if (q.size == 4) targetLayers.take(2).map { FitSlot(it, q, null, null, null, null, null, null) }
-                    else emptyList()
-                }
-                for (slot in slots) {
-                    val t = slot.layer; val q = slot.quad; val lut = slot.lut
-                    if (doc.byId(t.id) == null) continue
-                    val (hu, rot) = DocGeo.estHuRot(q, t.bw, t.bh, t.skew)
-                    val cen = DocGeo.centroid(q)
-                    if (doc.edit(t.id) { x ->
-                            x.copy(quad = q, hu = hu, rot = rot, cx = cen.x / projectW, cy = cen.y / projectH)
-                        }) {
-                        if (lut != null) {
-                            surfaceLuts[t.id] = lut
-                            if (slot.rect != null) surfaceRects[t.id] = slot.rect else surfaceRects.remove(t.id)
-                            if (slot.occ != null) surfaceOccs[t.id] = slot.occ else surfaceOccs.remove(t.id)
-                            if (slot.shade != null) surfaceShades[t.id] = slot.shade else surfaceShades.remove(t.id)
-                            if (slot.photoQuad != null) photoQuads[t.id] = slot.photoQuad else photoQuads.remove(t.id)
-                            if (slot.shadeSrc != null) shadeSrcByLayer[t.id] = slot.shadeSrc else shadeSrcByLayer.remove(t.id)
-                        } else {
-                            surfaceLuts.remove(t.id); surfaceRects.remove(t.id)
-                            surfaceOccs.remove(t.id); surfaceShades.remove(t.id)
-                            photoQuads.remove(t.id); shadeSrcByLayer.remove(t.id)
-                        }
-                        ok++
-                    }
-                }
-                if (ok > 0) {
-                    pushBefore(before, "自动贴合 ${ok} 个图层")
-                    notifyUi()
-                    val kindName = when {
-                        kinds.contains("face") && kinds.contains("clothes") -> "人脸 + 衣物"
-                        kinds.contains("face") -> "人脸 3D"
-                        kinds.contains("clothes") -> "衣物曲面"
-                        else -> when (building?.type) { "fold" -> "折角"; "ground" -> "地面"; else -> "单平面" }
-                    }
-                    android.util.Log.i("Decal", "autofit applied ok=$ok kind=$kindName targets=${targetLayers.joinToString { it.name }}")
-                    toast?.invoke("已自动贴合 $ok 个图层（$kindName · 可继续拖动/缩放）" + if (cached) " · 复用缓存" else "")
-                } else {
-                    toast?.invoke("未识别到人物/衣物或可用平面 · 可手动摆好贴花再调四角")
-                }
-            }
-        }.start()
-    }
-
-    // ---- 手动贴合（半手搓）：5×5 控制网格变形 + 手动画遮挡笔 ----
-    var cutBrushOn: Boolean = false
-        private set
-    var cutBrushRadius: Float = 0.035f
-    private val gridN = 5
-
-    fun isFittedLayer(l: Layer?): Boolean = l != null && surfaceLuts.containsKey(l.id)
-
-    fun setCutBrush(on: Boolean) {
-        cutBrushOn = on
-        onStageInvalidate?.invoke()
-    }
-
-    /** 5×5 控制点（局部框 0..1）：图层没有手动变形时为规则网格。 */
-    fun warpPointsOf(l: Layer): List<Pt> {
-        l.warp?.takeIf { it.size == gridN * gridN }?.let { return it }
-        val out = ArrayList<Pt>(gridN * gridN)
-        for (j in 0 until gridN) for (i in 0 until gridN) {
-            out.add(Pt(i.toDouble() / (gridN - 1), j.toDouble() / (gridN - 1)))
+        if (visibleImageLayers().size < 2) {
+            toast?.invoke("先导入底图照片 + 至少一张贴图，再识别场景")
+            return
         }
-        return out
-    }
-
-    /** 拖控制点：移动控制网格的某个顶点（局部框归一化坐标），贴花在这个点周围被「拽」过去。 */
-    fun moveWarpPoint(idx: Int, unit: Pt): Boolean {
-        val l = activeElement() ?: return false
-        if (!isFittedLayer(l) || idx !in 0 until gridN * gridN) return false
-        val pts = warpPointsOf(l).toMutableList()
-        pts[idx] = Pt(unit.x.coerceIn(-0.25, 1.25), unit.y.coerceIn(-0.25, 1.25))
-        if (!doc.edit(l.id) { it.copy(warp = pts) }) return false
-        onStageInvalidate?.invoke()
-        return true
-    }
-
-    /** 松手时把控制点吸附到 12px 内最近的一条强明暗边（褶皱脊线 / 衣领边）。 */
-    fun snapWarpPoint(idx: Int) {
-        val l = activeElement() ?: return
-        val src = shadeSrcByLayer[l.id] ?: return
-        val pq = photoQuads[l.id] ?: return
-        val rect = surfaceRects[l.id] ?: return
-        val pts = warpPointsOf(l).toMutableList()
-        if (idx !in pts.indices) return
-        val cur = pts[idx]
-        val hb = Homography.solve(pq) ?: return
-        val uBox = rect[0] + cur.x * (rect[2] - rect[0])
-        val vBox = rect[1] + cur.y * (rect[3] - rect[1])
-        val ph = hb.map(uBox.toDouble(), vBox.toDouble()) ?: return
-        val gx0 = ph.x.toFloat() * src.gw / src.photoW - 0.5f
-        val gy0 = ph.y.toFloat() * src.gh / src.photoH - 0.5f
-        val cx = (gx0 + 0.5f).roundToInt()
-        val cy = (gy0 + 0.5f).roundToInt()
-        val rad = (12f * src.gw / src.photoW).toInt().coerceAtLeast(2)
-        var bestX = -1; var bestY = -1; var best = 0f
-        for (dy in -rad..rad) for (dx in -rad..rad) {
-            val x = (cx + dx).coerceIn(1, src.gw - 2)
-            val y = (cy + dy).coerceIn(1, src.gh - 2)
-            val gx = src.lum[y * src.gw + x + 1] - src.lum[y * src.gw + x - 1]
-            val gy = src.lum[(y + 1) * src.gw + x] - src.lum[(y - 1) * src.gw + x]
-            val g = gx * gx + gy * gy
-            if (g > best) { best = g; bestX = x; bestY = y }
-        }
-        if (best < 0.0004f || bestX < 0) return
-        val edgePx = Pt((bestX + 0.5) * src.photoW / src.gw, (bestY + 0.5) * src.photoH / src.gh)
-        val inv = hb.inverse ?: return
-        val ub = inv.map(edgePx) ?: return
-        val u = ((ub.x - rect[0]) / (rect[2] - rect[0])).toFloat()
-        val v = ((ub.y - rect[1]) / (rect[3] - rect[1])).toFloat()
-        if (u !in -0.25f..1.25f || v !in -0.25f..1.25f) return
-        pts[idx] = Pt(u.toDouble(), v.toDouble())
-        if (doc.edit(l.id) { it.copy(warp = pts) }) onStageInvalidate?.invoke()
-    }
-
-    /** 手动遮挡笔：在贴花上涂抹（局部框 0..1 坐标），涂过的地方露出底图（衣领/褶皱在前）。 */
-    fun cutStroke(points: List<Pt>, newStroke: Boolean) {
-        val l = activeElement() ?: return
-        if (!isFittedLayer(l)) return
-        val pts = points.map { Pt(it.x.coerceIn(-0.05, 1.05), it.y.coerceIn(-0.05, 1.05)) }
-        val list = if (newStroke || l.cut.isEmpty()) l.cut + CutStroke(pts, cutBrushRadius)
-        else l.cut.dropLast(1) + CutStroke(pts, l.cut.last().r)
-        doc.edit(l.id) { it.copy(cut = list) }
-        onStageInvalidate?.invoke()
-    }
-
-    /** 清除当前图层的手动变形与遮挡（一步撤销）。 */
-    fun clearManualEdits() {
-        val l = activeElement() ?: return
-        if (l.warp == null && l.cut.isEmpty()) { toast?.invoke("当前图层没有手动贴合修改"); return }
-        val before = doc.snapshot()
-        doc.edit(l.id) { it.copy(warp = null, cut = emptyList()) }
-        pushBefore(before, "重置手动贴合「${l.name}」")
-        notifyUi()
-        toast?.invoke("已清除「${l.name}」的手动变形与遮挡")
+        toast?.invoke("正在识别底图光影与凹凸… 首次约几秒")
+        ensureSceneField(force = sceneField == null)
+        if (sceneField != null) toast?.invoke("场景已识别 · 直接拖动元素即可实时贴合")
     }
 
     // ---------------------------------------------------------------- 文字
@@ -1274,6 +980,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         pushBefore(before, "添加 ${loaded.size} 张图片")
         // 新导入的图片成为美颜目标：后台先做一次人像分析，打开美颜面板时即可用
         ids.firstOrNull()?.let { id -> doc.byId(id)?.let { ensureLayerBeauty(it) } }
+        // 有底图 + 贴图时，后台识别一次底图场景场；之后拖动元素实时贴合
+        if (visibleImageLayers().size >= 2) ensureSceneField()
         notifyUi()
     }
 
@@ -1289,12 +997,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             layerBeautyCache = null
             hasLayerBeauty = false
         }
-        surfaceLuts.keys.removeAll { doc.byId(it) == null }
-        surfaceRects.keys.removeAll { doc.byId(it) == null }
-        surfaceOccs.keys.removeAll { doc.byId(it) == null }
-        surfaceShades.keys.removeAll { doc.byId(it) == null }
-        photoQuads.keys.removeAll { doc.byId(it) == null }
-        shadeSrcByLayer.keys.removeAll { doc.byId(it) == null }
+        synchronized(sceneFitCache) { sceneFitCache.clear() }
         val layer = beautyLayer()
         if (layer != null) ensureLayerBeauty(layer)
         if (!doc.retouch.isIdentity) scheduleRetouch()

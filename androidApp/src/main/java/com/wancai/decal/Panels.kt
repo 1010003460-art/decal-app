@@ -79,7 +79,6 @@ class SheetHost(
     private lateinit var swOccl: SwitchView
     private lateinit var swDepth: SwitchView
     private lateinit var swBlack: SwitchView
-    private lateinit var swCut: SwitchView
 
     // ---------------- 混合 ----------------
     private lateinit var blendCurrentTv: TextView
@@ -425,20 +424,11 @@ class SheetHost(
         body.addView(listRow("black", "贴图去黑", "均匀黑底商品图 · 手动处理，透明 PNG 不受影响", trailing = swBlack))
         body.addView(divider())
 
-        val fitBtn = host.miniButton("自动贴合") {
+        val fitBtn = host.miniButton("识别场景") {
             ctrl.autoFitLayers()
             cb.onRequestClose()
         }
-        body.addView(listRow("fit", "自动贴合", "人体（人脸 3D + 衣物曲面）优先，建筑平面兜底 · 最多 2 张贴图层", trailing = fitBtn))
-        body.addView(divider())
-        swCut = SwitchView(host, ctrl.cutBrushOn) { on ->
-            ctrl.setCutBrush(on)
-            refreshEffects()
-        }
-        body.addView(listRow("cut", "手动遮挡笔", "开启后在贴花上涂抹：衣领/褶皱压住贴花的地方露出底图", trailing = swCut))
-        body.addView(divider())
-        val resetManual = host.miniButton("清除") { ctrl.clearManualEdits(); refreshEffects() }
-        body.addView(listRow("manual", "手动贴合", "拖贴花上的金色控制点拽进褶皱，松手自动吸到最近的明暗边", trailing = resetManual))
+        body.addView(listRow("fit", "场景贴合", "识别底图光影/凹凸/缝隙/褶皱/转角/物体一次 · 之后任意元素自由拖动实时贴合", trailing = fitBtn))
         return root
     }
 
@@ -448,7 +438,6 @@ class SheetHost(
         val idx = (l?.blend ?: 0).coerceIn(0, BlendModes.COUNT - 1)
         fxBlendVal.text = BlendModes.NAMES[idx]
         swOccl.checked = ctrl.occlOn
-        if (::swCut.isInitialized) swCut.checked = ctrl.cutBrushOn
         swDepth.checked = ctrl.depthPreviewOn
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
     }

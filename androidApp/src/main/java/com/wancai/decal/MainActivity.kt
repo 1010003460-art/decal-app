@@ -874,8 +874,7 @@ class MainActivity : ComponentActivity() {
             ctrl.doc.layers.none { !it.isFolder } -> "画布为空 · 「图层 → ＋ 添加图片」或点撤销恢复"
             ctrl.activeLayer()?.isFolder == true -> "已选文件夹「${ctrl.activeLayer()?.name}」· 可拖动整理 / 长按重命名"
             !ctrl.doc.selected -> "点元素重新选中 · 按住可直接拖动"
-            ctrl.cutBrushOn -> "遮挡笔 · 在贴花上涂抹：涂过的地方露出底图（衣领/褶皱在前）· 效果→手动遮挡笔可关"
-            ctrl.isFittedLayer(ctrl.activeElement()) -> "手动贴合：拖金色控制点拽出褶皱（松手吸到明暗边）· 效果→手动遮挡笔可擦衣领"
+            ctrl.isFittedLayer(ctrl.activeElement()) -> "场景贴合中 · 自由拖动/缩放/旋转元素，自动跟随底图光影、凹凸、褶皱与物体边缘"
             else -> "拖「${ctrl.activeElement()?.name ?: "元素"}」移动 · 四角变形 · 圆点旋转"
         }
         hintPill.text = text

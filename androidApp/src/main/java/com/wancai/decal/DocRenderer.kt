@@ -17,7 +17,6 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import com.wancai.decal.shared.Bg
 import com.wancai.decal.shared.BgKind
-import com.wancai.decal.shared.CutStroke
 import com.wancai.decal.shared.DecalDoc
 import com.wancai.decal.shared.Layer
 import com.wancai.decal.shared.LayerKind
@@ -253,7 +252,7 @@ object DocRenderer {
             if (!m.setPolyToPoly(src, 0, dst, 0, 4)) continue
             val lut = assets.surfaceLut(l)
             canvas.save()
-            if (lut != null && lut.usable && l.kind == LayerKind.IMAGE) {
+            if (lut != null && l.kind == LayerKind.IMAGE) {
                 canvas.concat(m)
                 drawSurfaceLutLayer(canvas, l, bw, bh, lut, assets, preview)
             } else {
@@ -384,7 +383,6 @@ object DocRenderer {
     ) {
         val bmp = assets.bitmapFor(l) ?: return
         val (occMask, shadowMask) = lutBitmaps(lut)
-        // 贴图按自身比例内接在贴合框里时，只取贴合框中间一块 LUT 子矩形
         val sr = assets.surfaceRect(l) ?: floatArrayOf(0f, 0f, 1f, 1f)
         val n = if (preview) MESH_PREVIEW else MESH_EXPORT
         val src4 = FloatArray(8)
@@ -394,36 +392,13 @@ object DocRenderer {
         val maskPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
         }
-        // ---- 手动贴合：5×5 控制网格位移（局部框坐标）----
-        val warp = l.warp?.takeIf { it.size == 25 }
-        fun warped(s: Float, t: Float): Pair<Float, Float> {
-            if (warp == null) return s to t
-            val gx = s * 4f; val gy = t * 4f
-            val ix = gx.toInt().coerceIn(0, 3); val iy = gy.toInt().coerceIn(0, 3)
-            val fx = gx - ix; val fy = gy - iy
-            val p00 = warp[iy * 5 + ix]; val p10 = warp[iy * 5 + ix + 1]
-            val p01 = warp[(iy + 1) * 5 + ix]; val p11 = warp[(iy + 1) * 5 + ix + 1]
-            val x = (p00.x + (p10.x - p00.x) * fx) * (1 - fy) + (p01.x + (p11.x - p01.x) * fx) * fy
-            val y = (p00.y + (p10.y - p00.y) * fx) * (1 - fy) + (p01.y + (p11.y - p01.y) * fx) * fy
-            return x.toFloat() to y.toFloat()
-        }
         val pad = 2f
-        // 有手动位移时离屏范围取所有控制点的外接框，避免拖出原框的部分被裁掉
-        val bounds: RectF = if (warp != null) {
-            var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
-            for (p in warp) {
-                val px = p.x.toFloat() * bw; val py = p.y.toFloat() * bh
-                if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py
-            }
-            RectF(minOf(x0, 0f) - pad, minOf(y0, 0f) - pad, maxOf(x1, bw) + pad, maxOf(y1, bh) + pad)
-        } else RectF(-pad, -pad, bw + pad, bh + pad)
-        val sc = canvas.saveLayer(bounds, layerPaint)
+        val sc = canvas.saveLayer(RectF(-pad, -pad, bw + pad, bh + pad), layerPaint)
         try {
             for (j in 0 until n) {
                 val t0 = j.toFloat() / n; val t1 = (j + 1).toFloat() / n
                 for (i in 0 until n) {
                     val s0 = i.toFloat() / n; val s1 = (i + 1).toFloat() / n
-                    // 局部 (s,t) → 框内坐标 → LUT 坐标（源 uv 始终按「未位移」的规则网格取，位移只改目标位置）
                     fun lx(s: Float) = sr[0] + s * (sr[2] - sr[0])
                     fun ly(t: Float) = sr[1] + t * (sr[3] - sr[1])
                     val p00 = sampleLut(lut, lx(s0), ly(t0))
@@ -435,28 +410,14 @@ object DocRenderer {
                     src4[2] = p10[0] * bmp.width; src4[3] = p10[1] * bmp.height
                     src4[4] = p11[0] * bmp.width; src4[5] = p11[1] * bmp.height
                     src4[6] = p01[0] * bmp.width; src4[7] = p01[1] * bmp.height
-                    if (warp == null) {
-                        dst4[0] = s0 * bw; dst4[1] = t0 * bh
-                        dst4[2] = s1 * bw; dst4[3] = t0 * bh
-                        dst4[4] = s1 * bw; dst4[5] = t1 * bh
-                        dst4[6] = s0 * bw; dst4[7] = t1 * bh
-                    } else {
-                        val d00 = warped(s0, t0); val d10 = warped(s1, t0)
-                        val d11 = warped(s1, t1); val d01 = warped(s0, t1)
-                        dst4[0] = d00.first * bw; dst4[1] = d00.second * bh
-                        dst4[2] = d10.first * bw; dst4[3] = d10.second * bh
-                        dst4[4] = d11.first * bw; dst4[5] = d11.second * bh
-                        dst4[6] = d01.first * bw; dst4[7] = d01.second * bh
-                    }
+                    dst4[0] = s0 * bw; dst4[1] = t0 * bh
+                    dst4[2] = s1 * bw; dst4[3] = t0 * bh
+                    dst4[4] = s1 * bw; dst4[5] = t1 * bh
+                    dst4[6] = s0 * bw; dst4[7] = t1 * bh
                     val tileM = Matrix()
                     if (!tileM.setPolyToPoly(src4, 0, dst4, 0, 4)) continue
                     canvas.save()
-                    // clip 取位移后四角的外接框 + 0.75px 外扩（压掉相邻片抗锯齿细缝；有位移时不能再用原位矩形）
-                    val cx0 = minOf(dst4[0], dst4[2], dst4[4], dst4[6]) - 0.75f
-                    val cy0 = minOf(dst4[1], dst4[3], dst4[5], dst4[7]) - 0.75f
-                    val cx1 = maxOf(dst4[0], dst4[2], dst4[4], dst4[6]) + 0.75f
-                    val cy1 = maxOf(dst4[1], dst4[3], dst4[5], dst4[7]) + 0.75f
-                    canvas.clipRect(cx0, cy0, cx1, cy1)
+                    canvas.clipRect(s0 * bw - 0.75f, t0 * bh - 0.75f, s1 * bw + 0.75f, t1 * bh + 0.75f)
                     canvas.concat(tileM)
                     canvas.drawBitmap(bmp, 0f, 0f, cellPaint)
                     canvas.restore()
@@ -470,67 +431,23 @@ object DocRenderer {
                 ((sr[3] * lrow).roundToInt() + 1).coerceIn(1, lut.rows),
             )
             val dstRect = RectF(0f, 0f, bw, bh)
-            // ---- A. 表面光照融合：把底图的高频明暗（褶皱/凹凸/阴影）映到贴花上 ----
-            // 蒙版按全强度存好（暗=黑 alpha，亮=白 alpha），按图层「表面融合」强度(0..1)整体缩放
+            // 表面光照融合：底图高频明暗（褶皱/缝隙/凹凸）映到贴花，强度由「表面融合」滑杆控制
             val sh = assets.surfaceShade(l)
             if (sh != null && l.shade > 0.001) {
                 val sa = (l.shade.coerceIn(0.0, 1.0) * 255).toInt()
-                val dp = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = sa }
-                canvas.drawBitmap(sh.first, null, dstRect, dp)
-                val lp = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                    alpha = sa
-                    blendMode = BlendMode.SCREEN
-                }
-                canvas.drawBitmap(sh.second, null, dstRect, lp)
+                canvas.drawBitmap(sh.first, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = sa })
+                canvas.drawBitmap(sh.second, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = sa; blendMode = BlendMode.SCREEN
+                })
             }
-            // ---- B. 轮廓：衣物用高分辨率蒙版（160×160，贴真实衣边）；否则用 LUT 自带 occ（已 3×3 平滑）----
+            // 轮廓/物体遮挡：按当前位置从场景场重算的高分辨率蒙版
             val customOcc = assets.surfaceOcc(l)
             if (customOcc != null) canvas.drawBitmap(customOcc, null, dstRect, maskPaint)
             else canvas.drawBitmap(occMask, srcRect, dstRect, maskPaint)
-            // 接触阴影（LUT A 通道）：在这些位置让贴花透出底图，等效压暗
             canvas.drawBitmap(shadowMask, srcRect, dstRect, maskPaint)
-            // 手动遮挡笔画：衣领 / 翻折 / 褶皱压住贴花的地方涂掉，露出底图
-            if (l.cut.isNotEmpty()) {
-                cutMaskFor(l, bw, bh)?.let { canvas.drawBitmap(it, null, dstRect, maskPaint) }
-            }
         } finally {
             canvas.restoreToCount(sc)
         }
-    }
-
-    // 手动遮挡蒙版缓存（按图层 id + 笔画列表对象身份；每次拖笔画生成新列表，自动失效）
-    private class CutMaskEntry(val strokes: List<CutStroke>, val w: Float, val h: Float, val bmp: Bitmap)
-    private val cutMasks = HashMap<String, CutMaskEntry>()
-
-    private fun cutMaskFor(l: Layer, bw: Float, bh: Float): Bitmap? {
-        val hit = cutMasks[l.id]
-        if (hit != null && hit.strokes === l.cut && hit.w == bw && hit.h == bh) return hit.bmp
-        val w = 192
-        val h = (192 * bh / bw).roundToInt().coerceIn(16, 512)
-        val bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val cv = Canvas(bm)
-        cv.drawColor(Color.WHITE)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-        }
-        for (s in l.cut) {
-            p.strokeWidth = s.r * min(w, h) * 2f
-            if (s.pts.isEmpty()) continue
-            val path = Path()
-            val x0 = s.pts[0].x.toFloat() * w; val y0 = s.pts[0].y.toFloat() * h
-            path.moveTo(x0, y0)
-            if (s.pts.size == 1) path.lineTo(x0 + 0.01f, y0)
-            else for (k in 1 until s.pts.size) {
-                path.lineTo(s.pts[k].x.toFloat() * w, s.pts[k].y.toFloat() * h)
-            }
-            cv.drawPath(path, p)
-        }
-        if (cutMasks.size > 8) cutMasks.clear()
-        cutMasks[l.id] = CutMaskEntry(l.cut, bw, bh, bm)
-        return bm
     }
 
     private fun drawImageLayer(canvas: Canvas, l: Layer, bw: Float, bh: Float, corner: Float, assets: LayerAssets, paint: Paint) {

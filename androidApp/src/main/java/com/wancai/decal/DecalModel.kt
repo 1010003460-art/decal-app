@@ -946,6 +946,9 @@ class DecalModel(
         return analyzeBeautySync(bmp, pts)
     }
 
+    /** 底图场景场识别（深度 + 衣物/皮肤语义 + 折角），只跑一次；后台线程调用。 */
+    fun analyzeScene(bmp: Bitmap): SceneField = SceneField.analyze(bmp, depthModel, skinSeg)
+
     /** 遮挡开关（对应 iOS Editor.toggleOcclusion）。没有分割结果时说清楚，否则像坏了。 */
     fun toggleOcclusion() {
         val s = state
