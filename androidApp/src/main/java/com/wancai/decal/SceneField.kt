@@ -237,9 +237,9 @@ class SceneField(
                     // 边界渐隐为 0，防止位移把贴花拖出框/出现接缝
                     val fade = (minOf(s, 1 - s, t, 1 - t, 0.10f) / 0.10f).coerceIn(0f, 1f)
                     val i = (r * cols + c) * 2
-                    // 只取平滑后的大褶皱坡度；幅度上限 1%（自然弯曲，不是撕裂）
-                    out[i] = (-0.010f * kotlin.math.tanh(gs * 0.10f) * fade)
-                    out[i + 1] = (-0.010f * kotlin.math.tanh(gt * 0.10f) * fade)
+                    // 只取平滑后的大褶皱坡度；幅度上限 1.6%（比上一版更明显，但仍是平滑弯曲不是撕裂）
+                    out[i] = (-0.016f * kotlin.math.tanh(gs * 0.13f) * fade)
+                    out[i + 1] = (-0.016f * kotlin.math.tanh(gt * 0.13f) * fade)
                 }
             }
             // 3×3 加权平滑，去掉相邻顶点间的毛刺，笔画弯曲才顺
@@ -279,7 +279,8 @@ class SceneField(
                     val low = (mean / sh.anchor).toDouble().coerceIn(0.15, 1.6).pow(0.6).toFloat().coerceIn(0.42f, 1.2f)
                     val factor = (low * hf).coerceIn(0.32f, 1.45f)
                     if (factor < 1f) {
-                        dark[j * mw + i] = Color.argb(((1f - factor) * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
+                        // 阴影对比 ×1.65：之前的暗沟压得不够，褶皱看起来「若有若无」
+                        dark[j * mw + i] = Color.argb(((1f - factor) * 1.65f * 255f).toInt().coerceIn(0, 255), 0, 0, 0)
                     } else {
                         // 高光用底布颜色（按通道最大值归一成「色温」）：暖黄衬衫的反光会给贴花带暖高光，不再是纯白提亮
                         val bc = base.getPixel(
@@ -288,7 +289,7 @@ class SceneField(
                         val cr = ((bc ushr 16) and 0xFF).toFloat(); val cg = ((bc ushr 8) and 0xFF).toFloat(); val cb = (bc and 0xFF).toFloat()
                         val cm = maxOf(cr, cg, cb, 30f)
                         light[j * mw + i] = Color.argb(
-                            ((factor - 1f) * 255f).toInt().coerceIn(0, 255),
+                            ((factor - 1f) * 1.55f * 255f).toInt().coerceIn(0, 255),
                             (cr / cm * 255f).toInt().coerceIn(0, 255),
                             (cg / cm * 255f).toInt().coerceIn(0, 255),
                             (cb / cm * 255f).toInt().coerceIn(0, 255),

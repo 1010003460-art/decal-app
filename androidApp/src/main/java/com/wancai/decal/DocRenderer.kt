@@ -469,7 +469,7 @@ object DocRenderer {
             val tint = assets.surfaceTint(l)
             if (tint != null && l.shade > 0.001) {
                 canvas.drawBitmap(tint, null, dstRect, Paint(Paint.FILTER_BITMAP_FLAG).apply {
-                    alpha = (l.shade.coerceIn(0.0, 1.0) * 0.45f * 255).toInt()
+                    alpha = (l.shade.coerceIn(0.0, 1.0) * 0.55f * 255).toInt()
                     blendMode = BlendMode.SOFT_LIGHT
                 })
             }
