@@ -686,8 +686,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         }.start()
     }
 
-    /** 文字编辑中（输入框开着）：这层文字暂按普通平面显示，避免边打字边扭曲。 */
-    override fun isTextEditing(layer: Layer): Boolean = textEntrySnap != null && doc.activeId == layer.id
+    /** 文字始终走贴合（包括输入中），保证所见即所得。 */
+    override fun isTextEditing(layer: Layer): Boolean = false
 
     /** 当前图层是否参与实时贴合（有场景场、且不是底图本身；图片和文字都可以）。 */
     fun isFittedLayer(l: Layer?): Boolean =
@@ -742,15 +742,15 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     /** 当前图层能否直接承载文字：图片层 / 文件夹不行（图片层的文字字段不参与绘制），需要新建文字图层。 */
     fun canEditTextOn(l: Layer?): Boolean = l != null && !l.isFolder && l.kind != LayerKind.IMAGE
 
-    /** 新建一个独立的文字图层（居中，白字+深色描边），设为当前选中并进入文字编辑。 */
+    /** 新建一个独立的文字图层（居中，青色印刷字、无硬黑描边、框够大以跨过褶皱），设为当前选中并进入文字编辑。 */
     fun addTextLayer(): String? {
         val before = doc.snapshot()
-        val spec = defaultSpec(null).copy(text = "新文字", strokeMode = 1)
+        val spec = textPrintSpec("新文字")
         val id = doc.addElement(
             LayerKind.TEXT, uniqueName("文字"),
             text = spec,
             photoW = projectW.toDouble(), photoH = projectH.toDouble(),
-            cx = 0.5, cy = 0.5, hu = 0.30, rot = 0.0,
+            cx = 0.5, cy = 0.5, hu = 0.55, rot = 0.0,
         )
         pushBefore(before, "新建文字图层")
         doc.selected = true
@@ -769,6 +769,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             LayerKind.SHAPE -> "色块"
             else -> "贴花"
         }
+        if (l?.kind == LayerKind.TEXT) return textPrintSpec(content)
         val plain = l?.kind == LayerKind.BADGE || l?.kind == LayerKind.SHAPE
         return TextSpec(
             text = content, fontSize = 80.0, bold = true,
@@ -777,6 +778,14 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             strokeAngle = 90.0, strokeWidth = 8.0,
         )
     }
+
+    /** 贴合专用文字样式：中明度青色压印、无硬描边，光影/褶皱/布色渗透看得见；用户仍可任意改字改色。 */
+    private fun textPrintSpec(content: String) = TextSpec(
+        text = content, fontSize = 80.0, bold = true,
+        fillGradient = false, fillColor = 0xFF00BED6L, fillColor2 = 0xFF00BED6L, fillAngle = 90.0,
+        strokeMode = 0, strokeColor = 0xFF111827L, strokeColor2 = 0xFF31A8FFL,
+        strokeAngle = 90.0, strokeWidth = 0.0,
+    )
 
     fun enterTextMode() {
         textEntrySnap = doc.snapshot()

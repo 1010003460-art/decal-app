@@ -393,15 +393,42 @@ object DocRenderer {
         val key = l.id
         val hit = textBmps[key]
         if (hit != null && hit.spec == l.text && hit.w == bw && hit.h == bh) return hit.bmp
-        val tw = bw.roundToInt().coerceIn(16, 1600)
-        val th = bh.roundToInt().coerceIn(16, 1600)
+        // 2× 超采样，放大文字时笔画不糊；字号公式按传入尺寸等比缩放，视觉大小不变
+        val tw = (bw * 2f).roundToInt().coerceIn(32, 2048)
+        val th = (bh * 2f).roundToInt().coerceIn(32, 2048)
         val b = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         drawTextLayer(c, l, tw.toFloat(), th.toFloat(), p)
+        // 裁掉文字四周的透明留白并铺满图层框：让 24×24 贴合网格全部作用在笔画上，
+        // 文字跨过更多褶皱，弯曲/明暗/布纹才和贴花一样明显（仍可随时改字）。
+        val px = IntArray(tw * th)
+        b.getPixels(px, 0, tw, 0, 0, tw, th)
+        var x0 = tw; var y0 = th; var x1 = -1; var y1 = -1
+        for (y in 0 until th) for (x in 0 until tw) {
+            if (((px[y * tw + x] ushr 24) and 0xFF) > 24) {
+                if (x < x0) x0 = x; if (x > x1) x1 = x
+                if (y < y0) y0 = y; if (y > y1) y1 = y
+            }
+        }
+        val filled = if (x1 > x0 && y1 > y0) {
+            val cw = x1 - x0 + 1; val ch = y1 - y0 + 1
+            val pad = (maxOf(cw, ch) * 0.06f).toInt().coerceAtLeast(2)
+            val sx = (x0 - pad).coerceAtLeast(0); val sy = (y0 - pad).coerceAtLeast(0)
+            val sw = (cw + pad * 2).coerceAtMost(tw - sx); val sh = (ch + pad * 2).coerceAtMost(th - sy)
+            val src = Bitmap.createBitmap(b, sx, sy, sw, sh)
+            val out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+            val scale = min(tw.toFloat() / sw, th.toFloat() / sh)
+            val dw = sw * scale; val dh = sh * scale
+            val oc = Canvas(out)
+            oc.drawBitmap(src, Rect(0, 0, sw, sh),
+                RectF((tw - dw) / 2f, (th - dh) / 2f, (tw + dw) / 2f, (th + dh) / 2f), p)
+            if (src !== b) src.recycle()
+            out
+        } else b
         if (textBmps.size > 6) textBmps.clear()
-        textBmps[key] = TextBmpEntry(l.text, bw, bh, b)
-        return b
+        textBmps[key] = TextBmpEntry(l.text, bw, bh, filled)
+        return filled
     }
 
     // 描边弱化副本缓存（按源位图身份；只改副本，不碰用户原图）
