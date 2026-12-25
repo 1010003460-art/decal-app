@@ -80,6 +80,7 @@ class SheetHost(
     private lateinit var swDepth: SwitchView
     private lateinit var swBlack: SwitchView
     private lateinit var swOutline: SwitchView
+    private lateinit var swOccClip: SwitchView
 
     // ---------------- 混合 ----------------
     private lateinit var blendCurrentTv: TextView
@@ -432,6 +433,13 @@ class SheetHost(
         body.addView(listRow("outline", "柔化描边", "把贴花自带深色外描边融入图案 · 不改原图，可随时关回", trailing = swOutline))
         body.addView(divider())
 
+        swOccClip = SwitchView(host, ctrl.occClipOn) { on ->
+            ctrl.setOccClip(on)
+            refreshEffects()
+        }
+        body.addView(listRow("occclip", "遮挡裁切", "按衣物/皮肤轮廓与折边裁掉贴花溢出 · 关掉则完整盖过衣领，仍保留光影/褶皱贴合", trailing = swOccClip))
+        body.addView(divider())
+
         val fitBtn = host.miniButton("识别场景") {
             ctrl.autoFitLayers()
             cb.onRequestClose()
@@ -449,6 +457,7 @@ class SheetHost(
         swDepth.checked = ctrl.depthPreviewOn
         swBlack.checked = l != null && ctrl.isBlackOn(l.id)
         if (::swOutline.isInitialized) swOutline.checked = ctrl.softOutlineOn
+        if (::swOccClip.isInitialized) swOccClip.checked = ctrl.occClipOn
     }
 
     // ================================================================ 美颜与五官

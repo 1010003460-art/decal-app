@@ -657,6 +657,15 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         onStageInvalidate?.invoke()
     }
     override fun surfaceHighlight(layer: Layer): Bitmap? = sceneFitFor(layer)?.light
+    /** 遮挡裁切：默认开（按衣物/皮肤掩码与折边裁掉贴花溢出部分）；关掉则贴花完整盖过衣领/物体边缘。 */
+    var occClipOn: Boolean = true
+        private set
+    fun setOccClip(on: Boolean) {
+        if (occClipOn == on) return
+        occClipOn = on
+        synchronized(sceneFitCache) { sceneFitCache.clear() }
+        onStageInvalidate?.invoke()
+    }
 
     /** 底图场景识别（后台一次），完成后重绘画布；换底图才重算。 */
     fun ensureSceneField(force: Boolean = false) {
@@ -689,7 +698,8 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val sf = sceneField ?: return null
         val base = visibleImageLayers().firstOrNull() ?: return null
         if (l.id == base.id || l.quad.size != 4 || base.quad.size != 4) return null
-        val key = l.quad.joinToString("|") { "${it.x.roundToInt()},${it.y.roundToInt()}" } + "|" + gestureActive
+        val key = l.quad.joinToString("|") { "${it.x.roundToInt()},${it.y.roundToInt()}" } +
+            "|" + gestureActive + "|" + l.shade + "|" + occClipOn
         synchronized(sceneFitCache) {
             sceneFitCache[key]?.let { return it }
         }
@@ -700,7 +710,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             Pt(uv.x * sf.photoW, uv.y * sf.photoH)
         }
         if (photoQuad.size != 4) return null
-        val fit = sf.fit(photoQuad, gestureActive, l.shade.coerceIn(0.0, 1.0).toFloat()) ?: return null
+        val fit = sf.fit(photoQuad, gestureActive, l.shade.coerceIn(0.0, 1.0).toFloat(), occClipOn) ?: return null
         synchronized(sceneFitCache) {
             if (sceneFitCache.size > 6) sceneFitCache.clear()
             sceneFitCache[key] = fit

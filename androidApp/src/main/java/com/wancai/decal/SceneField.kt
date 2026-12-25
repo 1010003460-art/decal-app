@@ -210,7 +210,7 @@ class SceneField(
      * 按元素当前在**底图像素坐标系**里的四角 photoQuad（TL,TR,BR,BL）实时重算贴合。
      * @param fast 拖动中=true（低密度保证跟手），松手/导出=false（精算）
      */
-    fun fit(photoQuad: List<Pt>, fast: Boolean, shadeStrength: Float): Fit? {
+    fun fit(photoQuad: List<Pt>, fast: Boolean, shadeStrength: Float, clip: Boolean = true): Fit? {
         if (photoQuad.size != 4) return null
         val h = Homography.solve(photoQuad) ?: return null
         val cols = if (fast) 17 else 65
@@ -226,7 +226,7 @@ class SceneField(
         // 轮廓：有衣物/皮肤语义时取并集，贴花不溢出人物主体；两者都无（建筑/静物）则全保留
         val hasSem = cloth != null || skin != null
         fun occAt(px: Double, py: Double): Float {
-            if (!hasSem) return 1f
+            if (!clip || !hasSem) return 1f
             val u = (px / photoW).toFloat()
             val v = (py / photoH).toFloat()
             return maxOf(cloth?.sample(u, v) ?: 0f, skin?.sample(u, v) ?: 0f)
@@ -329,7 +329,7 @@ class SceneField(
                     // 表面融合滑杆：0 → 1.0（纯贴花），1 → 全强度
                     val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.08f, 1.95f)
                     // 折边投影：前层布压在图案上的那条边下面投一道贴边暗影（不只是把 alpha 削掉）
-                    val foldShadow = if (fc != null) 1f - sampleField(fc, sx, sy) * 0.32f * shadeStrength else 1f
+                    val foldShadow = if (clip && fc != null) 1f - sampleField(fc, sx, sy) * 0.32f * shadeStrength else 1f
                     // 布纹/细褶皱高频残差（2px 局部均值）
                     val fine = boxMean(sh, sx, sy, radFine).coerceAtLeast(0.03f)
                     val grain = (1f + ((lum / fine - 1f) * 0.55f).coerceIn(-0.30f, 0.30f) * shadeStrength)
@@ -370,7 +370,7 @@ class SceneField(
                     val s = (i + 0.5) / os
                     val p = h.map(s, t) ?: continue
                     var occ = occAt(p.x, p.y)
-                    if (fc != null && shd != null) {
+                    if (clip && fc != null && shd != null) {
                         val sx = p.x.toFloat() * shd.gw / photoW - 0.5f
                         val sy = p.y.toFloat() * shd.gh / photoH - 0.5f
                         // 投影已压暗，这里只做轻微削 alpha 露底（避免把图案抠出大洞）
