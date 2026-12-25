@@ -313,18 +313,6 @@ object DocRenderer {
         }
         canvas.restore()
 
-        // 表面融合渐变（在元素之上，按 shade 决定压暗强度）
-        if (l.shade < 0.999) {
-            val k = (1.0 - l.shade).coerceIn(0.0, 1.0).toFloat() * 0.85f
-            if (k > 0.005f) {
-                val sh = Paint(Paint.ANTI_ALIAS_FLAG).apply { applyBlend(this, l) }
-                val maxA = (k * 0.90f * 255).toInt().coerceIn(0, 255)
-                sh.shader = LinearGradient(0f, 0f, bw, bh, intArrayOf(Color.argb(0, 5, 6, 10), Color.argb(maxA, 5, 6, 10)), null, Shader.TileMode.CLAMP)
-                val p = Path()
-                p.addRoundRect(RectF(0f, 0f, bw, bh), corner, corner, Path.Direction.CW)
-                canvas.drawPath(p, sh)
-            }
-        }
     }
 
     // ---- 曲面贴合 LUT 网格分片（目标网格 → 查 LUT 得源四边形 → setPolyToPoly）----
@@ -436,14 +424,14 @@ object DocRenderer {
             val g = ((c ushr 8) and 0xFF).toFloat()
             val b = (c and 0xFF).toFloat()
             val lum = 0.2126f * r + 0.7152f * g + 0.0722f * b
-            // 比主体暗 25% 以上视为描边：色向主体靠 80%，alpha 降到 45%，像印上去的深墨边而非贴纸边
+            // 比主体暗 25% 以上视为描边：色向主体靠 80%，保持原有不透明度
             val t = ((mainLum * 0.75f - lum) / (mainLum * 0.55f)).coerceIn(0f, 1f)
             if (t <= 0f) continue
             val nr = r + (mr - r) * 0.80f * t
             val ng = g + (mg - g) * 0.80f * t
             val nb = b + (mb - b) * 0.80f * t
-            val na = (a * (1f - 0.55f * t)).toInt().coerceIn(0, 255)
-            px[i] = (na shl 24) or ((nr.toInt().coerceIn(0, 255)) shl 16) or ((ng.toInt().coerceIn(0, 255)) shl 8) or nb.toInt().coerceIn(0, 255)
+            // 只柔化描边颜色，不动 alpha：否则图片里的深色阴影/轮廓会一起变半透明
+            px[i] = (a shl 24) or ((nr.toInt().coerceIn(0, 255)) shl 16) or ((ng.toInt().coerceIn(0, 255)) shl 8) or nb.toInt().coerceIn(0, 255)
         }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(px, 0, w, 0, 0, w, h) }
         softSrc = src; softOut = out
@@ -639,9 +627,9 @@ object DocRenderer {
 
         // 标题文字
         val spec = l.text ?: when {
-            isBadge -> TextSpec(text = "NEW", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
-            isShape -> TextSpec(text = "色块", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
-            else -> TextSpec(text = "小图", fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+            isBadge -> TextSpec(text = "NEW", fontSize = 100.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+            isShape -> TextSpec(text = "色块", fontSize = 100.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
+            else -> TextSpec(text = "小图", fontSize = 100.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = 0)
         }
         drawTextSpec(canvas, spec, bw, bh, paint, l.blend, titleBox = !isShape)
         if (!isBadge && !isShape) {
@@ -660,7 +648,7 @@ object DocRenderer {
                 LayerKind.BADGE -> "NEW"
                 else -> "小图"
             },
-            fontSize = 80.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = if (l.kind == LayerKind.TEXT) 1 else 0,
+            fontSize = 100.0, fillGradient = false, fillColor = 0xFFFFFFFFL, strokeMode = if (l.kind == LayerKind.TEXT) 1 else 0,
             strokeWidth = 6.0, strokeColor = 0xFF111827,
         )
         drawTextSpec(canvas, spec, bw, bh, paint, l.blend, titleBox = false)
@@ -674,7 +662,7 @@ object DocRenderer {
         val txt = spec.text.trim()
         if (txt.isEmpty()) return
         val k = if (titleBox) min(bw / 190f, bh / 84f) else min(bw / 190f, bh / 84f)
-        var fontPx = (22f + (spec.fontSize.toFloat() / 200f) * 28f) * k.coerceAtLeast(0.45f)
+        var fontPx = (spec.fontSize.toFloat().coerceIn(0f, 500f) * 0.332f) * k.coerceAtLeast(0.45f)
         val fill = Paint(basePaint).apply {
             blendMode = blendModeOf(blend)
             textAlign = Paint.Align.CENTER

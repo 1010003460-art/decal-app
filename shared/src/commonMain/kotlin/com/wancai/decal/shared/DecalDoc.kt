@@ -50,7 +50,7 @@ data class Layer(
     val cy: Double = 0.5,
     val hu: Double = 0.30,
     val rot: Double = 0.0,
-    val shade: Double = 0.75,
+    val shade: Double = 0.20,
     val contact: Double = 0.0,
     val blend: Int = 0,
     val bw: Double = 190.0,

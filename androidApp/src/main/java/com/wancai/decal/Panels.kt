@@ -358,8 +358,8 @@ class SheetHost(
         val (scroll, body) = makeScroll()
         root.addView(scroll, LinearLayout.LayoutParams(MP, WC))
 
-        adjHu = SliderRow(host, "大小", 20, 500, 100, { "$it%" },
-            onChange = { v -> ctrl.setActiveHu(v * 0.30 / 100.0) },
+        adjHu = SliderRow(host, "大小", 0, 200, 100, { "${sizeFromSeek(it)}%" },
+            onChange = { v -> ctrl.setActiveHu(sizeFromSeek(v) * 0.30 / 100.0) },
             onStart = { ctrl.beginContinuous("调整「大小」", "range:hu") },
             onEnd = { ctrl.endContinuous() },
             onReset = { ctrl.endContinuous(); ctrl.resetActiveParam("hu") },
@@ -370,7 +370,7 @@ class SheetHost(
             onEnd = { ctrl.endContinuous() },
             onReset = { ctrl.endContinuous(); ctrl.resetActiveParam("rot") },
             icon = "reset", labelWidthDp = 58f)
-        adjShade = SliderRow(host, "表面融合", 0, 100, 75, { "$it%" },
+        adjShade = SliderRow(host, "表面融合", 0, 100, 20, { "$it%" },
             onChange = { v -> ctrl.setActiveShade(v / 100.0) },
             onStart = { ctrl.beginContinuous("调整「表面融合」", "range:shade") },
             onEnd = { ctrl.endContinuous() },
@@ -389,12 +389,16 @@ class SheetHost(
         return root
     }
 
+    // 内部 0..200 映射到显示 0..500%：0..100 线性，100..200 放大到 500%，让 100% 落在长条正中
+    private fun sizeFromSeek(p: Int) = if (p <= 100) p else 100 + (p - 100) * 4
+    private fun sizeToSeek(v: Int) = if (v <= 100) v.coerceIn(0, 100) else 100 + ((v - 100) / 4).coerceIn(0, 100)
+
     private fun refreshAdjust() {
         if (!::adjHu.isInitialized) return
         val l = ctrl.activeElement()
-        adjHu.setValue(if (l != null) (l.hu / 0.30 * 100).roundToInt() else 100)
+        adjHu.setValue(if (l != null) sizeToSeek((l.hu / 0.30 * 100).roundToInt()) else 100)
         adjRot.setValue(if (l != null) l.rot.roundToInt() else 0)
-        adjShade.setValue(if (l != null) (l.shade * 100).roundToInt() else 75)
+        adjShade.setValue(if (l != null) (l.shade * 100).roundToInt() else 20)
         adjContact.setValue(if (l != null) (l.contact * 100).roundToInt() else 0)
     }
 
@@ -826,7 +830,7 @@ class SheetHost(
         }
         val plain = l.kind == LayerKind.BADGE || l.kind == LayerKind.SHAPE
         return TextSpec(
-            text = content, fontSize = 80.0, bold = true,
+            text = content, fontSize = 100.0, bold = true,
             fillGradient = !plain, fillColor = 0xFFFFFFFFL, fillColor2 = 0xFFFFD166L, fillAngle = 90.0,
             strokeMode = if (l.kind == LayerKind.TEXT) 1 else 0,
             strokeColor = 0xFF111827L, strokeColor2 = 0xFF31A8FFL, strokeAngle = 90.0, strokeWidth = 8.0,
@@ -900,7 +904,7 @@ class SheetHost(
         body.addView(contentRow, lp(MP, WC))
 
         // 字号
-        fontSizeRow = SliderRow(host, "字号", 40, 200, 80, { "$it" },
+        fontSizeRow = SliderRow(host, "字号", 0, 500, 100, { "$it" },
             onChange = { v ->
                 tstate = tstate.copy(fontSize = v.toDouble())
                 pushText("调整文字字号", "text:size")
@@ -1054,7 +1058,7 @@ class SheetHost(
         val prev = textLoading
         textLoading = true
         if (!keepInput) txtInput.setText(tstate.text)
-        fontSizeRow.setValue(tstate.fontSize.roundToInt().coerceIn(40, 200))
+        fontSizeRow.setValue(tstate.fontSize.roundToInt().coerceIn(0, 500))
         swBold.checked = tstate.bold
         segFill.select(if (tstate.fillGradient) "gradient" else "solid")
         fillAngleRow.setValue(tstate.fillAngle.roundToInt().coerceIn(0, 360))

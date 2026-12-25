@@ -327,9 +327,11 @@ class SceneField(
                     val mean = boxMean(sh, sx, sy, rad).coerceAtLeast(0.03f)
                     val hf = (lum / mean).coerceIn(0.30f, 1.85f)
                     val low = (mean / sh.anchor).toDouble().coerceIn(0.12, 1.8).pow(0.7).toFloat().coerceIn(0.35f, 1.35f)
-                    val f0 = (1f + (low * hf - 1f) * 1.85f).coerceIn(0.14f, 1.75f)
+                    // 高频明暗增益 0.9（原 1.85）：增益过高会把底图纹理几乎原样乘到贴花上，看着像半透明透出底图
+                    val f0 = (1f + (low * hf - 1f) * 0.9f).coerceIn(0.14f, 1.75f)
                     // 表面融合滑杆：0 → 1.0（纯贴花），1 → 全强度
-                    val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.08f, 1.95f)
+                    // 下限 0.45：暗处仍留足贴花自身颜色，避免压到接近全黑而看成「透出底图」
+                    val factor = (1f + (f0 - 1f) * shadeStrength).coerceIn(0.45f, 1.75f)
                     // 折边投影：前层布压在图案上的那条边下面投一道贴边暗影（不只是把 alpha 削掉）
                     val foldShadow = if (clip && fc != null) 1f - sampleField(fc, sx, sy) * 0.32f * shadeStrength else 1f
                     // 布纹/细褶皱高频残差（2px 局部均值）
@@ -342,7 +344,7 @@ class SceneField(
                     // 超过 1 的高光单独进 SCREEN（底布色温），MODULATE 只负责压暗
                     if (factor > 1f) {
                         lightPx[j * mw + i] = Color.argb(
-                            ((factor - 1f) * 1.5f * 255f).toInt().coerceIn(0, 255),
+                            ((factor - 1f) * 0.7f * 255f).toInt().coerceIn(0, 90),
                             (cr / cm * 255f).toInt().coerceIn(0, 255),
                             (cg / cm * 255f).toInt().coerceIn(0, 255),
                             (cb / cm * 255f).toInt().coerceIn(0, 255),
@@ -350,9 +352,9 @@ class SceneField(
                     }
                     val tw = (maxOf(factor - 1f, 0f) * 0.55f).coerceIn(0f, 0.25f)
                     val m0 = factor * grain * foldShadow
-                    val br = (m0 * (1f + (cr / cm - 1f) * tw)).coerceIn(0.06f, 1f)
-                    val bg = (m0 * (1f + (cg / cm - 1f) * tw)).coerceIn(0.06f, 1f)
-                    val bb = (m0 * (1f + (cb / cm - 1f) * tw)).coerceIn(0.06f, 1f)
+                    val br = (m0 * (1f + (cr / cm - 1f) * tw)).coerceIn(0.45f, 1f)
+                    val bg = (m0 * (1f + (cg / cm - 1f) * tw)).coerceIn(0.45f, 1f)
+                    val bb = (m0 * (1f + (cb / cm - 1f) * tw)).coerceIn(0.45f, 1f)
                     modPx[j * mw + i] = Color.rgb((br * 255f).toInt(), (bg * 255f).toInt(), (bb * 255f).toInt())
                 }
             }
