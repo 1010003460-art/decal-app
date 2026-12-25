@@ -167,7 +167,9 @@ class SceneField(
             }
         }
         val sorted = lum.copyOf().also { it.sort() }
-        val anchor = sorted[(sorted.size * 0.9).toInt().coerceIn(0, sorted.size - 1)].coerceAtLeast(0.05f)
+        // 用中位数而非 90 分位：90 分位几乎总大于局部均值，乘性光照会把贴花整体压暗 20~40%，
+        // 看着像半透明；中位数让明暗围绕 1 上下对称，褶皱对比保留、整体不透明度不变。
+        val anchor = sorted[(sorted.size * 0.5).toInt().coerceIn(0, sorted.size - 1)].coerceAtLeast(0.05f)
         return Shade(lum, gw, gh, integ, anchor)
     }
 
