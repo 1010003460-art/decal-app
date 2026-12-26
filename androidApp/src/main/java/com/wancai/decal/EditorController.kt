@@ -544,7 +544,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val l = activeElement() ?: return
         val before = doc.snapshot()
         doc.edit(l.id) { x ->
-            x.copy(hu = 0.30, rot = 0.0, shade = 0.20, contact = 0.0,
+            x.copy(hu = 0.30, rot = 0.0, shade = 0.65, contact = 0.0,
                 quad = DocGeo.buildQuad(x.cx, x.cy, 0.30, 0.0, x.bw, x.bh, projectW.toDouble(), projectH.toDouble(), x.skew))
         }
         pushBefore(before, "重置调整")
@@ -559,7 +559,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val before = doc.snapshot()
         val hu = if (which == "hu") 0.30 else l.hu
         val rot = if (which == "rot") 0.0 else l.rot
-        val shade = if (which == "shade") 0.20 else l.shade
+        val shade = if (which == "shade") 0.65 else l.shade
         val contact = if (which == "contact") 0.0 else l.contact
         doc.edit(l.id) { x ->
             x.copy(hu = hu, rot = rot, shade = shade, contact = contact,
@@ -569,7 +569,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         onTransformLive?.invoke()
         notifyUi()
         val defText = when (which) {
-            "hu" -> "100%"; "rot" -> "0°"; "shade" -> "20%"; else -> "0%"
+            "hu" -> "100%"; "rot" -> "0°"; "shade" -> "65%"; else -> "0%"
         }
         toast?.invoke("已恢复默认 $defText")
     }

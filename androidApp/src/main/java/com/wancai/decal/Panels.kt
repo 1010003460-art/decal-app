@@ -370,7 +370,7 @@ class SheetHost(
             onEnd = { ctrl.endContinuous() },
             onReset = { ctrl.endContinuous(); ctrl.resetActiveParam("rot") },
             icon = "reset", labelWidthDp = 58f)
-        adjShade = SliderRow(host, "表面融合", 0, 100, 20, { "$it%" },
+        adjShade = SliderRow(host, "表面融合", 0, 100, 65, { "$it%" },
             onChange = { v -> ctrl.setActiveShade(v / 100.0) },
             onStart = { ctrl.beginContinuous("调整「表面融合」", "range:shade") },
             onEnd = { ctrl.endContinuous() },
@@ -398,7 +398,7 @@ class SheetHost(
         val l = ctrl.activeElement()
         adjHu.setValue(if (l != null) sizeToSeek((l.hu / 0.30 * 100).roundToInt()) else 100)
         adjRot.setValue(if (l != null) l.rot.roundToInt() else 0)
-        adjShade.setValue(if (l != null) (l.shade * 100).roundToInt() else 20)
+        adjShade.setValue(if (l != null) (l.shade * 100).roundToInt() else 65)
         adjContact.setValue(if (l != null) (l.contact * 100).roundToInt() else 0)
     }
 

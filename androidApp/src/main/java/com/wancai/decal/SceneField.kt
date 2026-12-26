@@ -378,7 +378,8 @@ class SceneField(
                         val sx = p.x.toFloat() * shd.gw / photoW - 0.5f
                         val sy = p.y.toFloat() * shd.gh / photoH - 0.5f
                         // 投影已压暗，这里只做轻微削 alpha 露底（避免把图案抠出大洞）
-                        val cut = sampleField(fc, sx, sy) * 0.18f * shadeStrength
+                        // 遮挡裁切由「遮挡」开关独立控制，不跟表面融合强度变弱
+                        val cut = sampleField(fc, sx, sy) * 0.18f
                         occ *= (1f - cut.coerceIn(0f, 0.18f))
                     }
                     occPx[j * os + i] = Color.argb((occ * 255f).toInt().coerceIn(0, 255), 255, 255, 255)
