@@ -714,6 +714,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         val sf = sceneField ?: return null
         val base = baseImageLayer() ?: return null
         if (l.id == base.id || l.quad.size != 4 || base.quad.size != 4) return null
+        if (sceneFor !== bitmaps[base.id]) return null
         val key = l.quad.joinToString("|") { "${it.x.roundToInt()},${it.y.roundToInt()}" } +
             "|" + gestureActive + "|" + l.shade + "|" + occClipOn
         synchronized(sceneFitCache) {
@@ -737,8 +738,16 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
     private fun visibleImageLayers(): List<Layer> =
         doc.renderOrder().filter { it.kind == LayerKind.IMAGE && isVisibleEffective(it) && bitmaps.containsKey(it.id) }
 
-    /** 底图 = 最底层可见图片图层；可用「图层 → 置底」切换。 */
-    fun baseImageLayer(): Layer? = visibleImageLayers().firstOrNull()
+    /** 手动指定的底图 id（跨文件夹生效）；未指定时取最底层可见图片图层。 */
+    private var baseLayerId: String? = null
+
+    fun baseImageLayer(): Layer? {
+        val pinned = baseLayerId?.let { doc.byId(it) }
+        if (pinned != null && pinned.kind == LayerKind.IMAGE && isVisibleEffective(pinned) && bitmaps.containsKey(pinned.id)) {
+            return pinned
+        }
+        return visibleImageLayers().firstOrNull()
+    }
 
     /** 底图之上是否已有可贴合的元素（图片或文字）。 */
     private fun hasFittableElement(): Boolean {
@@ -760,7 +769,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
         ensureSceneField(force = true)
     }
 
-    /** 手动指定底图：把选中的图片图层移到最底层并重跑场景识别。 */
+    /** 手动指定底图：记住底图图层 id（不移动层级、跨文件夹生效），并重跑场景识别。 */
     fun setBaseImage(id: String?) {
         val l = id?.let { doc.byId(it) }
         if (l == null || l.kind != LayerKind.IMAGE || !bitmaps.containsKey(l.id)) {
@@ -776,13 +785,12 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             ensureSceneField(force = true)
             return
         }
-        val before = doc.snapshot()
-        doc.dragMove(l.id, null, into = false)
+        baseLayerId = l.id
         doc.activeId = l.id
         doc.selected = true
-        pushBefore(before, "设「${l.name}」为底图")
+        synchronized(sceneFitCache) { sceneFitCache.clear() }
         notifyUi()
-        toast?.invoke("已把「${l.name}」设为底图 · 正在识别场景")
+        toast?.invoke("已把「${l.name}」设为底图 · 文件夹内外都贴合，正在识别")
         ensureSceneField(force = true)
     }
 
@@ -1090,6 +1098,7 @@ class EditorController(val app: Context, val model: DecalModel) : LayerAssets {
             hasLayerBeauty = false
         }
         synchronized(sceneFitCache) { sceneFitCache.clear() }
+        ensureSceneField()
         val layer = beautyLayer()
         if (layer != null) ensureLayerBeauty(layer)
         if (!doc.retouch.isIdentity) scheduleRetouch()

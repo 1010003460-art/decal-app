@@ -463,7 +463,7 @@ class SheetHost(
         return if (base == null)
             "底图 = 最底层图片图层 · 导入底图照片后，再放贴图或文字"
         else
-            "当前底图「${base.name}」· 上方贴图/文字实时贴合，可点「设为底图」更换"
+            "当前底图「${base.name}」· 文件夹内外元素都实时贴合，点「设为底图」可更换"
     }
 
     private fun refreshEffects() {
